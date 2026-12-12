@@ -28,7 +28,8 @@ class LineReader:
     def __init__(self, stream) -> None:
         self._q: queue.Queue = queue.Queue()
         self._eof = False
-        threading.Thread(target=self._pump, args=(stream,), daemon=True).start()
+        self._thread = threading.Thread(target=self._pump, args=(stream,), daemon=True)
+        self._thread.start()
 
     def _pump(self, stream) -> None:
         try:
