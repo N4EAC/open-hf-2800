@@ -638,28 +638,29 @@ fn civ_kenwood_caps_freq_parser_and_resampler_helpers() {
 
 #[test]
 fn udp_audio_backends_run_two_station_l2_session_end_to_end() {
-    // Bind two ephemeral UDP sockets first to reserve ports, then create paired backends
-    let probe_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let probe_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port_a = probe_a.local_addr().unwrap().port();
-    let port_b = probe_b.local_addr().unwrap().port();
-    drop(probe_a);
-    drop(probe_b);
+    // Bind two ephemeral UDP sockets to reserve ports, retrying on a transient AddrInUse race.
+    let (be_a, be_b) = (0..4)
+        .find_map(|_| {
+            let probe_a = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+            let probe_b = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+            let port_a = probe_a.local_addr().ok()?.port();
+            let port_b = probe_b.local_addr().ok()?.port();
+            drop(probe_a);
+            drop(probe_b);
 
-    let be_a = Arc::new(
-        UdpAudioBackend::bind(
-            &format!("127.0.0.1:{port_a}"),
-            &format!("127.0.0.1:{port_b}"),
-        )
-        .unwrap(),
-    );
-    let be_b = Arc::new(
-        UdpAudioBackend::bind(
-            &format!("127.0.0.1:{port_b}"),
-            &format!("127.0.0.1:{port_a}"),
-        )
-        .unwrap(),
-    );
+            let a = UdpAudioBackend::bind(
+                &format!("127.0.0.1:{port_a}"),
+                &format!("127.0.0.1:{port_b}"),
+            )
+            .ok()?;
+            let b = UdpAudioBackend::bind(
+                &format!("127.0.0.1:{port_b}"),
+                &format!("127.0.0.1:{port_a}"),
+            )
+            .ok()?;
+            Some((Arc::new(a), Arc::new(b)))
+        })
+        .expect("bind paired UdpAudioBackend sockets");
 
     let mut cfg_a = EngineConfig::new("NT7S");
     cfg_a.cw_id_enabled = false;

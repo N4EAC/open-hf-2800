@@ -173,6 +173,56 @@ impl RunningDaemon {
         panic!("daemon {callsign} did not emit OHF_READY after 4 attempts");
     }
 
+    /// Spawn a paired set of UDP-linked daemons under `spawn_lock()`, allocating fresh UDP and
+    /// Winlink/KISS TCP ports on each attempt so a transient kernel ephemeral-port bind collision
+    /// on wide `ip_local_port_range` hosts (e.g. Azure Ubuntu CI runners) cannot flake the test.
+    fn spawn_udp_pair_auto(
+        callsign_a: &str,
+        rx_dir_a: &str,
+        callsign_b: &str,
+        rx_dir_b: &str,
+        enable_tnc: bool,
+        enable_kiss: bool,
+    ) -> (Self, Self) {
+        let _guard = spawn_lock();
+        for _ in 0..4 {
+            let udp_a = free_udp_port();
+            let udp_b = free_udp_port();
+            let addr_a = format!("127.0.0.1:{udp_a}");
+            let addr_b = format!("127.0.0.1:{udp_b}");
+            let tnc_ctrl_a = if enable_tnc { free_tcp_port() } else { 0 };
+            let tnc_data_a = if enable_tnc { free_tcp_port() } else { 0 };
+            let kiss_a = if enable_kiss { free_tcp_port() } else { 0 };
+            let Some(d_a) = Self::try_spawn(
+                callsign_a,
+                &addr_a,
+                &addr_b,
+                rx_dir_a,
+                tnc_ctrl_a,
+                tnc_data_a,
+                kiss_a,
+            ) else {
+                continue;
+            };
+            let tnc_ctrl_b = if enable_tnc { free_tcp_port() } else { 0 };
+            let tnc_data_b = if enable_tnc { free_tcp_port() } else { 0 };
+            let kiss_b = if enable_kiss { free_tcp_port() } else { 0 };
+            if let Some(d_b) = Self::try_spawn(
+                callsign_b,
+                &addr_b,
+                &addr_a,
+                rx_dir_b,
+                tnc_ctrl_b,
+                tnc_data_b,
+                kiss_b,
+            ) {
+                return (d_a, d_b);
+            }
+            drop(d_a);
+        }
+        panic!("paired daemons {callsign_a}/{callsign_b} did not emit OHF_READY after 4 attempts");
+    }
+
     fn shutdown_via_stdin_eof(mut self) {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -341,9 +391,6 @@ fn free_tcp_port() -> u16 {
 
 #[test]
 fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
-    let udp_a = free_udp_port();
-    let udp_b = free_udp_port();
-
     let tmp = std::env::temp_dir().join(format!("ohf_modemd_it_{}", std::process::id()));
     let inbox_a = tmp.join("inbox_a");
     let inbox_b = tmp.join("inbox_b");
@@ -351,18 +398,10 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     std::fs::create_dir_all(&inbox_a).unwrap();
     std::fs::create_dir_all(&inbox_b).unwrap();
 
-    let d_a = RunningDaemon::spawn_auto(
+    let (d_a, d_b) = RunningDaemon::spawn_udp_pair_auto(
         "NT7S",
-        &format!("127.0.0.1:{udp_a}"),
-        &format!("127.0.0.1:{udp_b}"),
         inbox_a.to_str().unwrap(),
-        true,
-        true,
-    );
-    let d_b = RunningDaemon::spawn_auto(
         "W1AW",
-        &format!("127.0.0.1:{udp_b}"),
-        &format!("127.0.0.1:{udp_a}"),
         inbox_b.to_str().unwrap(),
         true,
         true,
@@ -626,7 +665,8 @@ impl SignalTestDaemon {
         } else {
             Command::new(&bin)
         };
-        let (udp_a, udp_b) = (free_udp_port(), free_udp_port());
+        // Bind an OS-assigned ephemeral UDP port (`:0`) so there is no probe-drop-rebind
+        // TOCTOU window (especially under `nohup`, which adds an extra fork/exec before bind).
         let mut child = cmd
             .args([
                 "--supervised",
@@ -635,9 +675,9 @@ impl SignalTestDaemon {
                 "--backend",
                 "udp",
                 "--udp-bind",
-                &format!("127.0.0.1:{udp_a}"),
+                "127.0.0.1:0",
                 "--udp-peer",
-                &format!("127.0.0.1:{udp_b}"),
+                "127.0.0.1:9",
                 "--api-port",
                 "0",
                 "--telemetry-port",
@@ -782,8 +822,8 @@ fn api_rejects_non_boolean_flags_instead_of_defaulting() {
     std::fs::create_dir_all(&tmp).unwrap();
     let d = RunningDaemon::spawn(
         "N0BOOL",
-        &format!("127.0.0.1:{}", free_udp_port()),
-        &format!("127.0.0.1:{}", free_udp_port()),
+        "127.0.0.1:0",
+        "127.0.0.1:9",
         tmp.to_str().unwrap(),
         0,
         0,
@@ -878,8 +918,8 @@ fn api_and_winlink_ctrl_line_buffers_are_capped() {
     std::fs::create_dir_all(&tmp).unwrap();
     let d = RunningDaemon::spawn_auto(
         "N0CAP",
-        &format!("127.0.0.1:{}", free_udp_port()),
-        &format!("127.0.0.1:{}", free_udp_port()),
+        "127.0.0.1:0",
+        "127.0.0.1:9",
         tmp.to_str().unwrap(),
         true,
         false,
@@ -1064,8 +1104,8 @@ fn api_rejects_non_numeric_fields_instead_of_defaulting() {
     std::fs::create_dir_all(&tmp).unwrap();
     let d = RunningDaemon::spawn(
         "N0NUM",
-        &format!("127.0.0.1:{}", free_udp_port()),
-        &format!("127.0.0.1:{}", free_udp_port()),
+        "127.0.0.1:0",
+        "127.0.0.1:9",
         tmp.to_str().unwrap(),
         0,
         0,

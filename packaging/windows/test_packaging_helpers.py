@@ -298,15 +298,18 @@ class SmokeTestHelperTests(unittest.TestCase):
         r_fd, w_fd = os.pipe()
         reader_stream = os.fdopen(r_fd, "r")
         writer = os.fdopen(w_fd, "w")
+        lr = LineReader(reader_stream)
         try:
             writer.write("first\npartial-without-newline")
             writer.flush()
             start = time.monotonic()
-            got = list(LineReader(reader_stream).lines_until(start + 1.0))
+            got = list(lr.lines_until(start + 1.0))
             self.assertEqual(got, ["first\n"])
             self.assertLess(time.monotonic() - start, 3.0)
         finally:
             writer.close()
+            lr._thread.join(timeout=2.0)
+            reader_stream.close()
 
     def test_windows_bundle_rejects_legacy_pyinstaller_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
