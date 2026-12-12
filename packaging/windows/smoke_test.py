@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -494,10 +495,37 @@ def check_list_audio_api_stable_ids(app_dir: Path) -> None:
 
 def smoke_test_gui_launch(app_dir: Path) -> None:
     gui = app_dir / "ohf-gui.exe"
-    print("=== ohf-gui.exe launch-without-crash check ===", flush=True)
-    proc = subprocess.Popen([str(gui)], cwd=app_dir)
+    print("=== ohf-gui.exe launch-without-crash & DX12-default check ===", flush=True)
+    env = dict(os.environ)
+    env.pop("WGPU_BACKEND", None)
+    proc = subprocess.Popen(
+        [str(gui)],
+        cwd=app_dir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    stderr_lines: list[str] = []
+    adapter_lines: list[str] = []
+    adapter_ready = threading.Event()
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            clean = line.rstrip("\r\n")
+            stderr_lines.append(clean)
+            if "[ohf-gui] graphics adapter:" in clean:
+                adapter_lines.append(clean)
+                adapter_ready.set()
+
+    drain = threading.Thread(target=_drain_stderr, daemon=True)
+    drain.start()
     try:
-        time.sleep(3.0)
+        adapter_ready.wait(timeout=10.0)
+        time.sleep(2.0)
         rc = proc.poll()
         if rc is None:
             print(f"ohf-gui.exe launched and remained running for 3s (PID={proc.pid}); terminating cleanly.", flush=True)
@@ -516,6 +544,16 @@ def smoke_test_gui_launch(app_dir: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        drain.join(timeout=2.0)
+
+    if not adapter_lines:
+        tail = "\n".join(stderr_lines[-20:])
+        raise RuntimeError(f"ohf-gui.exe did not log a graphics adapter line.\nStderr:\n{tail}")
+    print(f"  {adapter_lines[0]}", flush=True)
+    if "(Dx12" not in adapter_lines[0]:
+        raise RuntimeError(
+            f"Expected Windows ohf-gui.exe to default to DX12 (#47), got: {adapter_lines[0]}"
+        )
 
 
 def smoke_test_resource_budgets(app_dir: Path) -> None:

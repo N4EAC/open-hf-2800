@@ -17,6 +17,58 @@ use ohf_app::{AppController, ClientConfig};
 use crate::ui::OhfGuiApp;
 use crate::waterfall_gpu::WaterfallGpuResources;
 
+/// Resolve which wgpu backends to enable on startup.
+///
+/// On Windows, default exclusively to DirectX 12 (which covers all Windows 10/11
+/// hardware GPUs plus the built-in Microsoft WARP fallback) so `ohf-gui` does not
+/// load `vulkan-1.dll` / legacy Vulkan ICDs such as Intel `igvk64.dll` that can
+/// access-violate during startup (#47). Operators can still override via
+/// `WGPU_BACKEND` (e.g. `WGPU_BACKEND=vulkan`, `gl`, or `all`).
+fn resolve_instance_backends(
+    is_windows: bool,
+    env_override: Option<wgpu::Backends>,
+    default_backends: wgpu::Backends,
+) -> wgpu::Backends {
+    if let Some(backends) = env_override {
+        return backends;
+    }
+    if is_windows {
+        wgpu::Backends::DX12
+    } else {
+        default_backends
+    }
+}
+
+/// Rank a graphics adapter by device tier and backend preference (lower is better).
+fn adapter_rank(
+    device_type: wgpu::DeviceType,
+    backend: wgpu::Backend,
+    prefer_dx12: bool,
+) -> (u8, u8) {
+    let dev_rank = match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        wgpu::DeviceType::Other => 4,
+    };
+    let backend_rank = if prefer_dx12 {
+        match backend {
+            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Metal | wgpu::Backend::Vulkan => 1,
+            wgpu::Backend::Gl => 2,
+            _ => 3,
+        }
+    } else {
+        match backend {
+            wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Gl => 1,
+            _ => 2,
+        }
+    };
+    (dev_rank, backend_rank)
+}
+
 /// Select the best surface-compatible GPU adapter, falling back cleanly to
 /// software rasterizers (Windows WARP / Linux llvmpipe) on RDP, VMs, and older rigs.
 fn select_wgpu_adapter(
@@ -31,19 +83,7 @@ fn select_wgpu_adapter(
             }
         }
         let info = adapter.get_info();
-        let dev_rank = match info.device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Cpu => 3,
-            wgpu::DeviceType::Other => 4,
-        };
-        let backend_rank = match info.backend {
-            wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
-            wgpu::Backend::Gl => 1,
-            _ => 2,
-        };
-        let key = (dev_rank, backend_rank);
+        let key = adapter_rank(info.device_type, info.backend, cfg!(windows));
         if best.map(|(k, _)| key < k).unwrap_or(true) {
             best = Some((key, adapter));
         }
@@ -113,10 +153,15 @@ fn main() -> eframe::Result<()> {
         None => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
     };
 
-    let wgpu_setup = WgpuSetupCreateNew {
+    let mut wgpu_setup = WgpuSetupCreateNew {
         native_adapter_selector: Some(Arc::new(select_wgpu_adapter)),
         ..WgpuSetupCreateNew::without_display_handle()
     };
+    wgpu_setup.instance_descriptor.backends = resolve_instance_backends(
+        cfg!(windows),
+        wgpu::Backends::from_env(),
+        wgpu_setup.instance_descriptor.backends,
+    );
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_app_id("open-hf-2800")
@@ -219,5 +264,42 @@ mod icon_tests {
         assert_eq!(icon.rgba[3], 0, "top-left corner should be transparent");
         let center_alpha = icon.rgba[(128 * 256 + 128) * 4 + 3];
         assert_eq!(center_alpha, 255, "center of icon badge should be opaque");
+    }
+
+    #[test]
+    fn windows_defaults_to_dx12_only_to_avoid_vulkan_icd_crashes() {
+        let defaults = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+        assert_eq!(
+            resolve_instance_backends(true, None, defaults),
+            wgpu::Backends::DX12
+        );
+        assert_eq!(
+            resolve_instance_backends(false, None, defaults),
+            defaults
+        );
+    }
+
+    #[test]
+    fn windows_honors_explicit_wgpu_backend_env_override() {
+        let defaults = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+        assert_eq!(
+            resolve_instance_backends(true, Some(wgpu::Backends::VULKAN), defaults),
+            wgpu::Backends::VULKAN
+        );
+        assert_eq!(
+            resolve_instance_backends(true, Some(wgpu::Backends::all()), defaults),
+            wgpu::Backends::all()
+        );
+    }
+
+    #[test]
+    fn windows_adapter_ranking_prefers_dx12_over_vulkan_for_same_gpu_tier() {
+        let igpu_dx12 = adapter_rank(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Dx12, true);
+        let igpu_vk = adapter_rank(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan, true);
+        let dgpu_dx12 = adapter_rank(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12, true);
+        let cpu_warp = adapter_rank(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12, true);
+        assert!(igpu_dx12 < igpu_vk, "Windows must prefer DX12 over Vulkan on same GPU");
+        assert!(dgpu_dx12 < igpu_dx12, "Discrete GPU should outrank integrated GPU");
+        assert!(igpu_dx12 < cpu_warp, "Hardware DX12 should outrank CPU WARP");
     }
 }

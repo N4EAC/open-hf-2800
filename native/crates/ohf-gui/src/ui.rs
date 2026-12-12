@@ -1097,123 +1097,153 @@ impl OhfGuiApp {
         let chat_w = (avail - file_w - 12.0).max(260.0);
         // TX queue panel goes in first, docked at the bottom, so the columns get only the space left over.
         self.show_tx_queues_bottom(ui, "chat");
-        let body_h = ui.available_height().max(160.0);
 
-        ui.horizontal_top(|ui| {
-            // CHAT COLUMN
-            ui.vertical(|ui| {
-                ui.set_width(chat_w);
-                ui.set_height(body_h);
-                let scroll_h = (body_h - 36.0).max(80.0);
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(13, 17, 24))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("chat_scroll")
-                            .stick_to_bottom(true)
-                            .max_height(scroll_h)
-                            .show(ui, |ui| {
-                                ui.set_min_width(chat_w - 16.0);
-                                for m in &chat_msgs {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(m.utc.format("%H:%M:%S").to_string())
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(105, 120, 140)),
+        // Lay out the two columns inside a frameless CentralPanel over the exact rect remaining above
+        // `txq_bottom` so neither column (nor the Send box) can ever overlap Pending TX / Sent (#46).
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let body_h = ui.available_height().max(0.0);
+
+                ui.horizontal_top(|ui| {
+                    // CHAT COLUMN: dock the Send bar at the bottom of the column first, then give
+                    // the framed chat ScrollArea whatever height remains above it.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(chat_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::Panel::bottom("chat_send_bar")
+                                .resizable(false)
+                                .show_separator_line(false)
+                                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                                    top: 4,
+                                    ..Default::default()
+                                }))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let can_stream_chat = daemon_connected && is_conn;
+                                        let resp = ui.add_enabled(
+                                            can_stream_chat,
+                                            egui::TextEdit::singleline(&mut self.chat_input)
+                                                .id(egui::Id::unique("chat_send_input"))
+                                                .desired_width((chat_w - 70.0).max(120.0))
+                                                .hint_text(if can_stream_chat {
+                                                    "Type UTF-8 / emoji message (URGENT Stream #1)..."
+                                                } else {
+                                                    "Connect to a peer above for Stream #1 chat (or use Send CQ / Rapid QSO)..."
+                                                }),
                                         );
-                                        let from_col = if m.is_system {
-                                            Color32::from_rgb(240, 190, 85)
-                                        } else if m.is_local {
-                                            Color32::from_rgb(95, 225, 175)
-                                        } else {
-                                            Color32::from_rgb(95, 200, 250)
-                                        };
-                                        ui.label(
-                                            RichText::new(format!("<{}>", m.from))
-                                                .monospace()
-                                                .strong()
-                                                .color(from_col),
-                                        );
-                                        ui.label(&m.text);
-                                        if !m.is_local && !m.is_system && daemon_connected && !is_conn {
-                                            if let Some(peer_cs) = m.reply_callsign.as_deref() {
-                                                let conn_btn = egui::Button::new(
-                                                    RichText::new(format!("Connect {peer_cs}"))
-                                                        .small()
-                                                        .strong()
-                                                        .color(Color32::from_rgb(165, 255, 195)),
-                                                )
-                                                .fill(Color32::from_rgb(22, 86, 52));
-                                                if ui
-                                                    .add(conn_btn)
-                                                    .on_hover_text(format!(
-                                                        "One-click connect to {peer_cs} using {}",
-                                                        self.connect_gear
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    self.connect_peer_input = peer_cs.to_owned();
-                                                    let rx_slot = m.reply_carrier_hz.unwrap_or(active_slot);
-                                                    let tx_carrier =
-                                                        effective_tx_carrier_hz(&self.connect_gear, rx_slot);
-                                                    self.ctrl.connect_peer(
-                                                        peer_cs.to_owned(),
-                                                        Some(self.connect_gear.clone()),
-                                                        Some(tx_carrier),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        if m.is_local {
-                                            if let Some((state, reason, left, hover)) =
-                                                m.tx_badge(link_status_for_chat.as_ref())
-                                            {
-                                                let (txt, col) = tx_state_style(&state, &reason);
-                                                let cd = left.map(|s| format!(" ({s:.0}s)")).unwrap_or_default();
-                                                ui.label(RichText::new(format!("[{txt}{cd}]")).small().strong().color(col))
-                                                    .on_hover_text(hover);
-                                            }
+                                        let send_now = ui
+                                            .add_enabled(can_stream_chat, egui::Button::new("Send"))
+                                            .on_disabled_hover_text(
+                                                "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)",
+                                            )
+                                            .clicked()
+                                            || (can_stream_chat
+                                                && resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                        if send_now && !self.chat_input.trim().is_empty() {
+                                            let msg = std::mem::take(&mut self.chat_input);
+                                            self.ctrl.send_chat(&msg);
+                                            resp.request_focus();
                                         }
                                     });
-                                }
+                                });
+
+                            let chat_frame = egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(13, 17, 24));
+                            let frame_v = chat_frame.inner_margin.sum().y
+                                + chat_frame.outer_margin.sum().y
+                                + 2.0 * chat_frame.stroke.width;
+                            let scroll_h = (ui.available_height() - frame_v).max(16.0);
+                            chat_frame.show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("chat_scroll")
+                                    .stick_to_bottom(true)
+                                    .auto_shrink([false, false])
+                                    .max_height(scroll_h)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width((chat_w - 16.0).max(80.0));
+                                        for m in &chat_msgs {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(m.utc.format("%H:%M:%S").to_string())
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(105, 120, 140)),
+                                                );
+                                                let from_col = if m.is_system {
+                                                    Color32::from_rgb(240, 190, 85)
+                                                } else if m.is_local {
+                                                    Color32::from_rgb(95, 225, 175)
+                                                } else {
+                                                    Color32::from_rgb(95, 200, 250)
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("<{}>", m.from))
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(from_col),
+                                                );
+                                                ui.label(&m.text);
+                                                if !m.is_local && !m.is_system && daemon_connected && !is_conn {
+                                                    if let Some(peer_cs) = m.reply_callsign.as_deref() {
+                                                        let conn_btn = egui::Button::new(
+                                                            RichText::new(format!("Connect {peer_cs}"))
+                                                                .small()
+                                                                .strong()
+                                                                .color(Color32::from_rgb(165, 255, 195)),
+                                                        )
+                                                        .fill(Color32::from_rgb(22, 86, 52));
+                                                        if ui
+                                                            .add(conn_btn)
+                                                            .on_hover_text(format!(
+                                                                "One-click connect to {peer_cs} using {}",
+                                                                self.connect_gear
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            self.connect_peer_input = peer_cs.to_owned();
+                                                            let rx_slot = m.reply_carrier_hz.unwrap_or(active_slot);
+                                                            let tx_carrier =
+                                                                effective_tx_carrier_hz(&self.connect_gear, rx_slot);
+                                                            self.ctrl.connect_peer(
+                                                                peer_cs.to_owned(),
+                                                                Some(self.connect_gear.clone()),
+                                                                Some(tx_carrier),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if m.is_local {
+                                                    if let Some((state, reason, left, hover)) =
+                                                        m.tx_badge(link_status_for_chat.as_ref())
+                                                    {
+                                                        let (txt, col) = tx_state_style(&state, &reason);
+                                                        let cd = left.map(|s| format!(" ({s:.0}s)")).unwrap_or_default();
+                                                        ui.label(
+                                                            RichText::new(format!("[{txt}{cd}]"))
+                                                                .small()
+                                                                .strong()
+                                                                .color(col),
+                                                        )
+                                                        .on_hover_text(hover);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
                             });
-                    });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let can_stream_chat = daemon_connected && is_conn;
-                    let resp = ui.add_enabled(
-                        can_stream_chat,
-                        egui::TextEdit::singleline(&mut self.chat_input)
-                            .desired_width((chat_w - 70.0).max(120.0))
-                            .hint_text(if can_stream_chat {
-                                "Type UTF-8 / emoji message (URGENT Stream #1)..."
-                            } else {
-                                "Connect to a peer above for Stream #1 chat (or use Send CQ / Rapid QSO)..."
-                            }),
+                        },
                     );
-                    let send_now = ui
-                        .add_enabled(can_stream_chat, egui::Button::new("Send"))
-                        .on_disabled_hover_text(
-                            "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)",
-                        )
-                        .clicked()
-                        || (can_stream_chat && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if send_now && !self.chat_input.trim().is_empty() {
-                        let msg = std::mem::take(&mut self.chat_input);
-                        self.ctrl.send_chat(&msg);
-                        resp.request_focus();
-                    }
-                });
-            });
 
-            ui.add_space(6.0);
+                    ui.add_space(6.0);
 
-            // FILES & INBOX COLUMN
-            ui.vertical(|ui| {
-                ui.set_width(file_w);
-                ui.set_height(body_h);
+                    // FILES & INBOX COLUMN
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(file_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                 let rx_dir = self.ctrl.state.lock().unwrap().config.rx_dir.clone();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Resumable Files & Inbox").strong());
@@ -1279,7 +1309,7 @@ impl OhfGuiApp {
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("files_scroll")
-                    .max_height((body_h - 94.0).max(80.0))
+                    .max_height(ui.available_height().max(16.0))
                     .show(ui, |ui| {
                         if transfers.is_empty() {
                             ui.label(
@@ -1381,8 +1411,10 @@ impl OhfGuiApp {
                             ui.add_space(3.0);
                         }
                     });
+                        },
+                    );
+                });
             });
-        });
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
@@ -1575,32 +1607,37 @@ impl OhfGuiApp {
         let left_w = (avail * 0.48).max(260.0);
         let right_w = (avail - left_w - 10.0).max(240.0);
         self.show_tx_queues_bottom(ui, "rapid");
-        let h = ui.available_height().max(120.0);
 
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Heard Stations ({}) — double-click to populate Work & Peer",
-                            heard.len()
-                        ))
-                        .strong(),
-                    );
-                    if ui
-                        .add_enabled(!heard.is_empty(), egui::Button::new("Clear").small())
-                        .on_hover_text("Clear the Heard Stations list")
-                        .clicked()
-                    {
-                        self.ctrl.clear_heard();
-                        self.selected_heard = None;
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("heard_scroll")
-                    .max_height((h - 24.0).max(80.0))
-                    .show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let h = ui.available_height().max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Heard Stations ({}) — double-click to populate Work & Peer",
+                                        heard.len()
+                                    ))
+                                    .strong(),
+                                );
+                                if ui
+                                    .add_enabled(!heard.is_empty(), egui::Button::new("Clear").small())
+                                    .on_hover_text("Clear the Heard Stations list")
+                                    .clicked()
+                                {
+                                    self.ctrl.clear_heard();
+                                    self.selected_heard = None;
+                                }
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("heard_scroll")
+                                .max_height(ui.available_height().max(16.0))
+                                .show(ui, |ui| {
                         egui::Grid::new("heard_grid")
                             .striped(true)
                             .min_col_width(48.0)
@@ -1656,18 +1693,24 @@ impl OhfGuiApp {
                                 }
                             });
                     });
-            });
+                        },
+                    );
 
-            ui.add_space(6.0);
+                    ui.add_space(6.0);
 
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                ui.label(RichText::new(format!("Live 4-Slot Activity & Logged QSOs ({})", qso_log.len())).strong());
-                egui::ScrollArea::vertical()
-                    .id_salt("qso_feed_scroll")
-                    .stick_to_bottom(true)
-                    .max_height((h - 24.0).max(80.0))
-                    .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("Live 4-Slot Activity & Logged QSOs ({})", qso_log.len()))
+                                    .strong(),
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("qso_feed_scroll")
+                                .stick_to_bottom(true)
+                                .max_height(ui.available_height().max(16.0))
+                                .show(ui, |ui| {
                         for item in &feed {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -1708,8 +1751,10 @@ impl OhfGuiApp {
                             });
                         }
                     });
+                        },
+                    );
+                });
             });
-        });
     }
 
     fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
@@ -3649,15 +3694,20 @@ impl OhfGuiApp {
 
     /// Dock the TX queue panel at the bottom of `ui`; the caller lays out its columns in what remains.
     fn show_tx_queues_bottom(&mut self, ui: &mut egui::Ui, id_salt: &str) {
-        egui::Panel::bottom(("txq_bottom", id_salt))
+        let scroll_max_h = txq_scroll_max_height(ui.available_height());
+        let _resp = egui::Panel::bottom(("txq_bottom", id_salt))
             .resizable(false)
             .show_separator_line(true)
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
-            .show(ui, |ui| self.show_tx_queues_panel(ui, id_salt));
+            .show(ui, |ui| self.show_tx_queues_panel(ui, id_salt, scroll_max_h));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique(("txq_rect", id_salt)), _resp.response.rect);
+        });
     }
 
     /// Pending TX queue and Sent TX list, shown in both Chat & Files and Rapid QSO.
-    fn show_tx_queues_panel(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+    fn show_tx_queues_panel(&mut self, ui: &mut egui::Ui, id_salt: &str, scroll_max_h: f32) {
         let (pending, history, tx_hold, timeout) = {
             let st = self.ctrl.state.lock().unwrap();
             match st.link_status.as_ref() {
@@ -3713,7 +3763,7 @@ impl OhfGuiApp {
                 });
                 egui::ScrollArea::vertical()
                     .id_salt(("tx_pending", id_salt))
-                    .max_height(140.0)
+                    .max_height(scroll_max_h)
                     .show(&mut cols[0], |ui| {
                         if pending.is_empty() {
                             ui.label(RichText::new("Nothing pending.").color(Color32::from_rgb(140, 150, 165)));
@@ -3740,7 +3790,7 @@ impl OhfGuiApp {
                 cols[1].label(RichText::new("Recent TX log").strong());
                 egui::ScrollArea::vertical()
                     .id_salt(("tx_history", id_salt))
-                    .max_height(140.0)
+                    .max_height(scroll_max_h)
                     .stick_to_bottom(true)
                     .show(&mut cols[1], |ui| {
                         let rows: Vec<_> = history
@@ -3976,6 +4026,95 @@ mod pending_tx_ui_tests {
         assert_eq!(fmt_elapsed(59.4), "59s");
         assert_eq!(fmt_elapsed(60.0), "1m 00s");
         assert_eq!(fmt_elapsed(3725.0), "62m 05s");
+    }
+
+    #[test]
+    fn chat_send_box_never_overlaps_pending_tx_panel() {
+        // Regression test for #46: with a full chat log and Pending TX/Sent either
+        // collapsed or expanded across compact and normal heights, the Send TextEdit
+        // must stay strictly above the bottom Pending TX / Sent panel.
+        for expanded in [false, true] {
+            for tab_height in [220.0_f32, 300.0, 450.0] {
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+                let ctrl = Arc::new(AppController::with_profile(
+                    ohf_app::ClientConfig::default(),
+                    None,
+                    wake,
+                ));
+                {
+                    let mut st = ctrl.state.lock().unwrap();
+                    crate::demo_seed::seed_demo_state(&mut st);
+                    for i in 0..40_u64 {
+                        st.chat.push_back(ohf_app::ChatMessage {
+                            id: 1000 + i,
+                            utc: Utc::now(),
+                            from: "W7AW".into(),
+                            text: format!("Test chat line #{i} filling the scrollback buffer"),
+                            is_local: i % 2 == 0,
+                            is_system: false,
+                            tx_seq: None,
+                            tx_status: None,
+                            reply_callsign: None,
+                            reply_carrier_hz: None,
+                        });
+                    }
+                    if let Some(ls) = st.link_status.as_mut() {
+                        if expanded {
+                            ls.tx_pending = vec![item("waiting", "channel busy", 12.0, None)];
+                        } else {
+                            ls.tx_pending.clear();
+                        }
+                        ls.tx_history = vec![ohf_proto::TxHistoryItem {
+                            utc: "2026-12-12T21:00:00Z".into(),
+                            state: "sent".into(),
+                            kind: "DGRAM/CHAT".into(),
+                            seq: 1,
+                            gear: "G4".into(),
+                            bytes: 24,
+                            held_sec: 0.0,
+                            dur_sec: Some(0.85),
+                            reason: String::new(),
+                        }];
+                    }
+                }
+                let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+                let ctx = egui::Context::default();
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1240.0, tab_height),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            app.show_chat_files_tab(ui);
+                        });
+                    });
+                    out.textures_delta.clear();
+                }
+                let send_rect = ctx
+                    .read_response(egui::Id::unique("chat_send_input"))
+                    .expect("chat_send_input should have a layout rect")
+                    .rect;
+                let txq_rect: egui::Rect = ctx
+                    .data(|d| d.get_temp(egui::Id::unique(("txq_rect", "chat"))))
+                    .expect("txq_bottom should record its layout rect");
+                assert!(
+                    txq_rect.height() >= 18.0,
+                    "expanded={expanded} tab_height={tab_height}: txq_bottom panel should be visible ({txq_rect:?})"
+                );
+                assert!(
+                    send_rect.top() >= 0.0 && send_rect.height() >= 16.0,
+                    "expanded={expanded} tab_height={tab_height}: send box rect invalid ({send_rect:?})"
+                );
+                assert!(
+                    send_rect.bottom() <= txq_rect.top() + 0.5,
+                    "expanded={expanded} tab_height={tab_height}: Send box ({send_rect:?}) overlaps Pending TX/Sent panel ({txq_rect:?})"
+                );
+            }
+        }
     }
 }
 
@@ -4266,6 +4405,12 @@ fn pending_wait_note(item: &ohf_proto::TxQueueItem) -> String {
         (None, "waiting") => format!("  waited {}", fmt_elapsed(item.held_sec)),
         _ => String::new(),
     }
+}
+
+/// Cap the Pending TX / Sent scroll areas proportionally on compact windows so expanding
+/// the TX queue drawer never starves the Chat & Files / Rapid QSO columns above it.
+fn txq_scroll_max_height(avail_h: f32) -> f32 {
+    (avail_h * 0.28).clamp(48.0, 140.0)
 }
 
 /// Label and color for a TX item state.
