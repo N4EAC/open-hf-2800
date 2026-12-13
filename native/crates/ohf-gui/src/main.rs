@@ -19,11 +19,12 @@ use crate::waterfall_gpu::WaterfallGpuResources;
 
 /// Resolve which wgpu backends to enable on startup.
 ///
-/// On Windows, default exclusively to DirectX 12 (which covers all Windows 10/11
-/// hardware GPUs plus the built-in Microsoft WARP fallback) so `ohf-gui` does not
-/// load `vulkan-1.dll` / legacy Vulkan ICDs such as Intel `igvk64.dll` that can
-/// access-violate during startup (#47). Operators can still override via
-/// `WGPU_BACKEND` (e.g. `WGPU_BACKEND=vulkan`, `gl`, or `all`).
+/// On Windows, enable DirectX 12 and OpenGL (`DX12 | GL`) while excluding Vulkan
+/// unless explicitly requested via `WGPU_BACKEND`. That keeps `vulkan-1.dll` and
+/// legacy Intel Vulkan ICDs such as `igvk64.dll` from being loaded on startup (#47),
+/// while still allowing older hardware GPUs that `wgpu` skips on DX12 (e.g. 5th-gen
+/// Intel Iris 6100, #52) to run hardware-accelerated on OpenGL instead of falling
+/// back to the CPU `Microsoft Basic Render Driver`.
 fn resolve_instance_backends(
     is_windows: bool,
     env_override: Option<wgpu::Backends>,
@@ -33,7 +34,7 @@ fn resolve_instance_backends(
         return backends;
     }
     if is_windows {
-        wgpu::Backends::DX12
+        wgpu::Backends::DX12 | wgpu::Backends::GL
     } else {
         default_backends
     }
@@ -267,11 +268,13 @@ mod icon_tests {
     }
 
     #[test]
-    fn windows_defaults_to_dx12_only_to_avoid_vulkan_icd_crashes() {
+    fn windows_defaults_to_dx12_and_gl_excluding_vulkan() {
         let defaults = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
-        assert_eq!(
-            resolve_instance_backends(true, None, defaults),
-            wgpu::Backends::DX12
+        let win = resolve_instance_backends(true, None, defaults);
+        assert_eq!(win, wgpu::Backends::DX12 | wgpu::Backends::GL);
+        assert!(
+            !win.contains(wgpu::Backends::VULKAN),
+            "Windows default must exclude Vulkan to avoid legacy igvk64.dll crashes (#47)"
         );
         assert_eq!(
             resolve_instance_backends(false, None, defaults),
@@ -293,13 +296,17 @@ mod icon_tests {
     }
 
     #[test]
-    fn windows_adapter_ranking_prefers_dx12_over_vulkan_for_same_gpu_tier() {
+    fn windows_adapter_ranking_prefers_dx12_over_gl_and_hardware_gl_over_cpu_warp() {
         let igpu_dx12 = adapter_rank(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Dx12, true);
         let igpu_vk = adapter_rank(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan, true);
+        let igpu_gl = adapter_rank(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Gl, true);
         let dgpu_dx12 = adapter_rank(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12, true);
         let cpu_warp = adapter_rank(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12, true);
+        let cpu_gl = adapter_rank(wgpu::DeviceType::Cpu, wgpu::Backend::Gl, true);
         assert!(igpu_dx12 < igpu_vk, "Windows must prefer DX12 over Vulkan on same GPU");
+        assert!(igpu_dx12 < igpu_gl, "Windows must prefer DX12 over GL when both support hardware GPU");
         assert!(dgpu_dx12 < igpu_dx12, "Discrete GPU should outrank integrated GPU");
-        assert!(igpu_dx12 < cpu_warp, "Hardware DX12 should outrank CPU WARP");
+        assert!(igpu_gl < cpu_warp, "Hardware OpenGL (e.g. Iris 6100, #52) must outrank CPU WARP");
+        assert!(cpu_warp < cpu_gl, "Software fallback should prefer DX12 WARP over software GL");
     }
 }
