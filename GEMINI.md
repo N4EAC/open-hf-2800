@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-13, after Claude's review of `ohf-tui` (PR #51, `238aa65` on `feat/v0.5.1-ohf-tui`) and the fixes in `5039588` and `dea5720`.
+Last updated 2026-12-13, after Claude's review of the v0.5.1 telemetry and docs PR (PR #55, `efafe70` on `feat/v0.5.1-telemetry-and-docs`) and the fixes in `0248756`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -277,6 +277,25 @@ Reviewed `238aa65` (Claude, 2026-12-13) against Gemini's focus list: terminal an
 - Anything that restarts the program must know which frontend it is restarting, and a terminal program can't be relaunched by a detached helper.
 - Scroll limits must count rendered (wrapped) rows.
 - Single keys that transmit, install or drop a link need a confirmation.
+
+## v0.5.1 telemetry & docs (PR #55, `feat/v0.5.1-telemetry-and-docs`) — review results
+
+Reviewed `efafe70` (Claude, 2026-12-13) against Gemini's focus list: FLRIG `rig.get_xcvr` probing, the telemetry schema and Python parity, the diagnostics `cat_rig_name` fallback, and the v0.5.1 / v0.5.2 docs split. All fixes are in `0248756`.
+
+**Verified correct:** `tx_check_report` only logs valid wide-gear reports, with the same bounds as `TxQualityMonitor::record`; the `f64` rounding of `best_evm_db` (via `f32`) gives one decimal; the scorecard `rig_model` fallback; the roadmap's v0.5.1 / v0.5.2 split.
+
+**Fixed:**
+1. **TUI docs listed commands that don't exist (important).** `docs/16` and `docs/08` documented `/qsl`, `/report`, `/gear`, `/slot` and `/override`; README/WINDOWS said `/update install`. The list now matches `ohf-tui/src/commands.rs` (`/update-install`, `/diag`, `/busy`, `/ignore-busy`, `/tx-gain`, `/tx-expire`, `/cancel`, `/clear-heard`, `/ptt-test`, ...). When you change slash commands, update docs/16 §5a from the `match` arms.
+2. **Setup `u` was documented as "Calibrate TX".** It installs an available update. The text now also says `s` asks for confirmation only while a link is up.
+3. **CI-V map.** 0x8E is the IC-7850/7851 and 0x96 the IC-R8600 (was 0x96 → IC-7850/7851). Please re-check the rest of the table against Icom's or Hamlib's defaults if you have a better source.
+4. **Rig identity reported with CAT down.** CI-V and Kenwood names come from settings, so a radio that was off still got labelled (default 0x94 → "IC-7300"), and diagnostics auto-filled `rig_model` with it. `CatPoller::status` (Rust and Python) now returns `cat_rig_*` only while CAT is live, and diagnostics auto-fill only from a live link. Tests: `flrig_rig_name_retries_failed_probes_and_follows_reconnects` (end), `diagnostics_bundle_falls_back_to_cat_rig_name_and_exports_tx_check` (CAT-down half).
+5. **`startup` `cat_rig_*` was always null** (logged before the first CAT poll). Removed from `startup`; `tx_check_*` and `shutdown` carry it, and the docs say so.
+6. **FLRIG probe.** One failed `get_vfo` cleared the name (logs flapped to null) and a timed-out `get_xcvr` was never retried. Now any answer, even a fault, settles the probe; Err is retried up to `FLRIG_XCVR_MAX_TRIES` (3) per connection; a `get_vfo` failure only re-arms the probe. Tests: `flrig_xcvr_reply_parsing_rejects_faults_numbers_and_non_strings`, `flrig_rig_name_retries_failed_probes_and_follows_reconnects`.
+7. **Python parity.** Python now has the FLRIG `get_xcvr` probe, `civ_addr_rig_name` / `CivPtt.rig_info`, `narrow_only` in `startup`, and the shutdown summary fields (`cli.shutdown_summary`). Rust `dial_freq_hz` in `tx_check_*`/`shutdown` is now an integer like Python's. Tests: `test_flrig_rig_name_probe_civ_names_and_cat_gating`, `test_shutdown_summary_matches_modemd_fields`.
+
+**Status:** workspace clippy clean and 258/258 workspace tests on `random`; the seven Python suites from the ground rules plus `test_tx_check.py` pass locally. Fixes 4 and 6 were checked by undoing them and confirming their tests fail.
+
+**Open items:** check the rig names on real hardware (FLRIG with a Yaesu, CI-V IC-7300/IC-705, rigctld) in a beta report; consider a one-time `cat_identified` event if analysis needs the rig before the first `tx_check_report`.
 
 ## Ground rules that apply to all of the above
 
