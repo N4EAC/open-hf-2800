@@ -709,4 +709,151 @@ winlink_enabled = true
             assert_eq!(freq_to_band(hz), expected, "freq_hz={hz}");
         }
     }
+
+    #[test]
+    fn diagnostics_bundle_falls_back_to_cat_rig_name_and_exports_tx_check() {
+        use std::io::Read;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ohf_app_diag_cat_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut st = AppState::new(
+            ClientConfig {
+                callsign: "NT7S".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        let ls = ohf_proto::LinkStatus {
+            callsign: "NT7S".into(),
+            state: "IDLE".into(),
+            peer: None,
+            session_id: 0,
+            last_disconnect_reason: None,
+            tx_gear: "G4".into(),
+            tx_bps: 5400,
+            narrow_only: false,
+            narrow_locked: false,
+            unattended: false,
+            regulatory_blocks: 0,
+            channel_busy: false,
+            ignore_busy: false,
+            session_carrier_hz: 1500.0,
+            narrow_slots_hz: vec![],
+            monitor_dgrams: false,
+            dial_freq_hz: Some(14_115_000.0),
+            cat_live: Some(true),
+            cat_rig_model: Some(3073),
+            cat_rig_name: Some("Icom IC-7300".into()),
+            tx_waiting_busy: false,
+            tx_waiting_desc: None,
+            tx_waiting_sec: None,
+            tx_hold: false,
+            tx_expire_sec: None,
+            busy_sensitivity: None,
+            busy_threshold_offset_db: None,
+            tx_pending: vec![],
+            tx_history: vec![],
+            rx_snr_db: Some(20.0),
+            rx_evm_db: Some(-25.0),
+            tx_check: ohf_proto::TxCheckStatus {
+                state: "confirmed".into(),
+                reports: 4,
+                best_evm_db: Some(-27.5),
+                best_peer: Some("W7AW".into()),
+                best_gear: Some("G4".into()),
+                best_utc: None,
+                hint: None,
+            },
+            rx_cfo_hz: 0.0,
+            hum_freq_hz: 0.0,
+            delay_spread_ms: 0.2,
+            doppler_coherence: 0.99,
+            tx_queue_bytes: 0,
+            pending_dgrams: 0,
+            pending_beacons: 0,
+            heard_count: 1,
+            in_flight_seq: None,
+            in_flight_rv: None,
+            frames_tx: 4,
+            frames_rx: 4,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 120,
+            bytes_rx_app: 120,
+            bytes_tx_wire: 200,
+            stream_tx_acked: Default::default(),
+            stream_tx_queued: Default::default(),
+            stream_tx_unacked: Default::default(),
+            capabilities: vec![],
+            peer_capabilities: vec![],
+            beacon_enabled: false,
+            beacon_grid: String::new(),
+            beacon_interval_sec: 0.0,
+            id_count: 1,
+            id_due_in_sec: 540.0,
+            cw_id_enabled: true,
+            cw_id_tx_count: 0,
+            calibrating_tx: false,
+            tx_gain: Some(0.5),
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
+        };
+        st.link_status = Some(ls);
+
+        let dlogs = std::collections::VecDeque::new();
+        let input = DiagnosticReportInput {
+            kind: ReportKind::TrialReport,
+            rig_model: String::new(), // blank: should auto-fill from CAT
+            band_power: "20m 50W".into(),
+            summary: "Clean skywave trial".into(),
+            include_failed_wavs: false,
+        };
+
+        let out = export_diagnostics_bundle_to(&tmp, &st, &dlogs, &input).unwrap();
+        let f = std::fs::File::open(&out.zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        let mut rtxt = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut rtxt).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rtxt).unwrap();
+        assert_eq!(v["rig_model"], "Icom IC-7300");
+        assert_eq!(v["cat_rig_model"], 3073);
+        assert_eq!(v["cat_rig_name"], "Icom IC-7300");
+        assert_eq!(v["tx_check"]["state"], "confirmed");
+        assert_eq!(v["tx_check"]["reports"], 4);
+
+        let plain = format_plain_summary(&st, &input, Some(&out.zip_path));
+        assert!(plain.contains("Rig: Icom IC-7300 (CAT)"));
+        let gh_url = build_github_issue_url(&st, &input);
+        assert!(gh_url.contains("Icom%20IC-7300"));
+
+        // With CAT down, a leftover rig name must not fill in the report.
+        st.link_status.as_mut().unwrap().cat_live = Some(false);
+        let out = export_diagnostics_bundle_to(&tmp, &st, &dlogs, &input).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&out.zip_path).unwrap()).unwrap();
+        let mut rtxt = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut rtxt).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rtxt).unwrap();
+        assert_eq!(v["rig_model"], "");
+        assert!(v["cat_rig_name"].is_null());
+        assert!(v["cat_rig_model"].is_null());
+        assert!(format_plain_summary(&st, &input, None).contains("Rig: (specify)"));
+        assert!(!build_github_issue_url(&st, &input).contains("IC-7300"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

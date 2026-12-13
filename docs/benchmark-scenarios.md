@@ -106,12 +106,13 @@ The `*` marks the 4 scenarios included in `--suite fast` (at half payload size f
 
 ---
 
-## Deferred Client & Operator UX Roadmap (Target: v0.5.1)
+## Live Client & Operator Coaching (Shipped in v0.5.0 / v0.5.1)
 
-The P0 telemetry hooks already emitted by v0.5.0 (`h_profile_db`, `doppler_hz`, `blanked_frac`, `noise_var`, `evm_db`, `delay_spread_ms`) enable the following operator-facing `ohf-app` / `ohf-gui` enhancements, intentionally deferred until **v0.5.1** to keep the v0.5.0 native-core & packaging release focused:
+The P0 telemetry hooks emitted by `ohf-modemd` (`h_profile_db`, `doppler_hz`, `blanked_frac`, `noise_var`, `evm_db`, `delay_spread_ms`) power four operator-facing coaching features in `ohf-app::coaching`, **shipped in `v0.5.0`** (and available in both `ohf-gui` and `ohf-tui` as of `v0.5.1`):
 
-1. **Live "TX ALC / Audio Drive Too Hot" Coaching Pill:** When the peer's SACK reports flat-channel EVM ≥ 3.5 dB worse than SNR (`delay_spread_ms < 0.10 ms`), surface a non-intrusive status hint (*"Peer reports TX EVM -19 dB at +25 dB SNR — back off TX drive / ALC"*).
-2. **Live "Narrow Rig IF Filter" Detector + 16-Bar Passband Sparkline:** Inspect `ch_h_profile_db` across consecutive decoded bursts; warn operators when passband outer bins (`-1200..-900 Hz` / `+900..+1200 Hz`) stay consistently 6–10 dB down (*"Passband edges rolled off — check rig IF filter is ≥ 2.8 kHz"*) and optionally render a compact 16-bin channel-response strip near the waterfall.
-3. **Live Channel-Health Strip:** Display live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` in the link status bar so operators immediately see *why* ACM is holding `G2`/`G3` vs. climbing to `G5`/`G7`.
-4. **In-App Post-QSO Gap-to-Capacity Summary:** Compute a lightweight post-QSO efficiency line (*"Achieved X% of channel ceiling, L2 Eb/N0 = +Y dB"*) inside the QSO log / exported `ohf-report-*.zip` summary using `ohf-bench`'s pure-Rust capacity math.
-5. **Future L1 v3 / v0.6 PHY Notes:** Optional QSB oscillation-damping heuristic (if field trials show cyclic HARQ churn under strong periodic Faraday QSB) and revisiting wide-mode `l_post` span if L1 wire geometry is ever revised beyond v2.
+1. **Live "TX ALC / Audio Drive Too Hot" Coaching Pill *(Shipped in v0.5.0)*:** When the peer's SACK reports flat-channel EVM worse than SNR beyond the linearity guard (`delay_spread_ms < 0.15 ms`), surfaces a non-intrusive `TX DRIVE HOT` status hint (*"Peer reports TX EVM -19 dB at +25 dB SNR — back off TX drive / ALC"*).
+2. **Live "Narrow Rig IF Filter" Detector + 16-Bar Passband Sparkline *(Shipped in v0.5.0)*:** Inspects `ch_h_profile_db` across a rolling burst window, alerts operators (`NARROW IF FILTER`) when outer passband edges stay monotonically rolled off while the center stays flat, and renders a live 16-bin `H(f)` passband sparkline in the GUI/TUI RF deck.
+3. **Live Channel-Health Strip *(Shipped in v0.5.0)*:** Displays live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` in the HUD so operators immediately see *why* ACM is holding `G2`/`G3` vs. climbing to `G5`/`G7`.
+4. **In-App Post-QSO Gap-to-Capacity Summary *(Shipped in v0.5.0)*:** Computes a post-QSO efficiency line (*"Achieved X% of channel ceiling, L2 Eb/N0 = +Y dB"*) directly in `ohf-app` and includes it in exported `ohf-report-*.zip` bundles.
+5. **Multi-Radio EVM Calibration Telemetry *(Shipped in v0.5.1)*:** `tx_check_report`, `tx_check_confirmed`, `startup`, `shutdown`, and `report.json` automatically record live CAT transceiver identity (`cat_rig_model`, `cat_rig_name`) alongside dial frequency and peer-reported EVM so field reports across Yaesu, Kenwood, Elecraft, FlexRadio, and Icom rigs build a multi-radio EVM-to-splatter dataset automatically.
+6. **Future L1 v3 / v0.6 PHY Notes:** Optional QSB oscillation-damping heuristic (if field trials show cyclic HARQ churn under strong periodic Faraday QSB) and revisiting wide-mode `l_post` span if L1 wire geometry is ever revised beyond v2.

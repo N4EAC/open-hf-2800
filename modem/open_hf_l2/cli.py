@@ -535,6 +535,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 tx_timeout=args.tx_timeout,
                 save_failed_wavs=args.save_failed_wavs,
                 tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
+                narrow_only=bool(args.narrow_only),
                 openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"),
                 omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 mkl_threads=os.environ.get("MKL_NUM_THREADS"),
@@ -803,7 +804,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             # after teardown (audio, CAT, rigctld) could be lost and a normal exit would look like a crash.
             if logger is not None:
                 try:
-                    logger.log_event("shutdown", reason=stop_reason or "stopped", status=engine.get_status())
+                    logger.log_event("shutdown", **shutdown_summary(stop_reason or "stopped", engine.get_status()))
                 except Exception:
                     try:
                         logger.log_event("shutdown", reason=stop_reason or "stopped")
@@ -827,6 +828,31 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     finally:
         if managed_rigctld is not None:
             managed_rigctld.stop()
+
+
+_SHUTDOWN_SUMMARY_KEYS = (
+    "cat_rig_model",
+    "cat_rig_name",
+    "tx_check",
+    "frames_tx",
+    "frames_rx",
+    "harq_repairs_tx",
+    "harq_repairs_rx",
+    "bytes_tx_app",
+    "bytes_rx_app",
+    "bytes_tx_wire",
+    "narrow_only",
+)
+
+
+def shutdown_summary(reason: str, status: dict[str, Any]) -> dict[str, Any]:
+    """Fields of the `shutdown` session-log event (same keys as ohf-modemd's)."""
+    dial = status.get("dial_freq_hz")
+    fields: dict[str, Any] = {"reason": reason}
+    fields.update({k: status.get(k) for k in _SHUTDOWN_SUMMARY_KEYS})
+    fields["dial_freq_hz"] = round(float(dial)) if dial is not None else None
+    fields["status"] = status
+    return fields
 
 
 # ---------------------------------------------------------------------------

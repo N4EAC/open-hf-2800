@@ -52,7 +52,7 @@ from .regulatory import (
 )
 from .rig_io import AUDIO_FS_HZ, BaseRigBackend, RxBurstPacket, busy_levels, format_busy_levels
 from .telemetry import FieldTrialLogger
-from .tx_quality import TxQualityMonitor
+from .tx_quality import TxQualityMonitor, WIDE_GEARS
 
 
 def build_calibration_waveform(
@@ -1931,15 +1931,50 @@ class OpenHFLinkEngine:
             self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=False)
 
     def _record_tx_quality(self, peer_evm: float | None, gear_id: str, peer: str) -> None:
-        """Feed a peer's EVM report on our burst to the transmitter check; log and trace the first confirmation."""
-        if self.tx_quality.record(peer_evm, gear_id, peer):
-            st = self.tx_quality.status()
+        """Feed a peer's EVM report on our burst to the transmitter check; log reports and first confirmation."""
+        valid_wide = (
+            gear_id in WIDE_GEARS
+            and peer_evm is not None
+            and math.isfinite(float(peer_evm))
+            and (-64.0 < float(peer_evm) < 0.0)
+        )
+        newly_confirmed = self.tx_quality.record(peer_evm, gear_id, peer)
+        if not valid_wide and not newly_confirmed:
+            return
+        st = self.tx_quality.status()
+        cat_status = getattr(self.backend, "cat_status", None)
+        cat = cat_status() if callable(cat_status) else {}
+        dial_hz = self.backend.get_dial_freq_hz()
+        dial_rounded = round(float(dial_hz)) if dial_hz is not None else None
+        if self.logger is not None and valid_wide and peer_evm is not None:
+            self.logger.log_event(
+                "tx_check_report",
+                peer=peer,
+                gear=gear_id,
+                evm_db=round(float(peer_evm), 1),
+                best_evm_db=st["best_evm_db"],
+                reports=st["reports"],
+                state=st["state"],
+                cat_rig_model=cat.get("cat_rig_model"),
+                cat_rig_name=cat.get("cat_rig_name"),
+                dial_freq_hz=dial_rounded,
+            )
+        if newly_confirmed:
             self._trace(
                 f"[TX-CHECK] Transmitter confirmed clean: {peer} measured {st['best_evm_db']} dB EVM on {gear_id} "
                 "(splatter about -31.5 dBc or better)"
             )
             if self.logger is not None:
-                self.logger.log_event("tx_check_confirmed", peer=peer, gear=gear_id, evm_db=st["best_evm_db"])
+                self.logger.log_event(
+                    "tx_check_confirmed",
+                    peer=peer,
+                    gear=gear_id,
+                    evm_db=st["best_evm_db"],
+                    reports=st["reports"],
+                    cat_rig_model=cat.get("cat_rig_model"),
+                    cat_rig_name=cat.get("cat_rig_name"),
+                    dial_freq_hz=dial_rounded,
+                )
 
     def get_status(self) -> dict[str, Any]:
         dial_hz = self.backend.get_dial_freq_hz()

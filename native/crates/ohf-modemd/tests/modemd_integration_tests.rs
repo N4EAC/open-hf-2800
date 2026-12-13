@@ -510,6 +510,8 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     kiss_s_b
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
+    // Let d_b's KISS accept thread register kiss_s_b before d_a transmits.
+    std::thread::sleep(Duration::from_millis(100));
     // FEND 0x00 "APRS-TEST" FEND
     let mut kiss_frame = vec![0xC0, 0x00];
     kiss_frame.extend_from_slice(b"APRS-TEST");
@@ -1151,5 +1153,103 @@ fn api_rejects_non_numeric_fields_instead_of_defaulting() {
 
     drop(api);
     d.shutdown_via_stdin_eof();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn modemd_session_log_writes_startup_and_shutdown_calibration_summary() {
+    let _guard = spawn_lock();
+    let tmp = std::env::temp_dir().join(format!("ohf_modemd_logtest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let log_dir = tmp.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    let udp_a = free_udp_port();
+    let udp_b = free_udp_port();
+    let mut child = Command::new(modemd_bin())
+        .args([
+            "--callsign",
+            "NT7S-9",
+            "--backend",
+            "udp",
+            "--udp-bind",
+            &format!("127.0.0.1:{udp_a}"),
+            "--udp-peer",
+            &format!("127.0.0.1:{udp_b}"),
+            "--ptt",
+            "vox",
+            "--supervised",
+            "--api-port",
+            "0",
+            "--telemetry-port",
+            "0",
+            "--tnc-ctrl-port",
+            "0",
+            "--tnc-data-port",
+            "0",
+            "--rx-dir",
+            "",
+            "--log-dir",
+            log_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ohf-modemd with --log-dir");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.starts_with("OHF_READY ") {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "ohf-modemd never emitted OHF_READY");
+
+    // Clean shutdown via stdin EOF
+    drop(stdin.flush());
+    drop(stdin);
+    let st = child.wait().expect("wait ohf-modemd");
+    assert!(st.success(), "ohf-modemd exited non-zero: {st}");
+
+    let jsonl = std::fs::read_dir(&log_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("expected a session .jsonl file");
+    let raw = std::fs::read_to_string(&jsonl).unwrap();
+    let events: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+
+    let startup = events
+        .iter()
+        .find(|e| e["kind"] == "startup")
+        .expect("startup event");
+    assert_eq!(startup["callsign"], json!("NT7S-9"));
+    assert_eq!(startup["daemon_core"], json!("native-rust"));
+    assert_eq!(startup["narrow_only"], json!(false));
+
+    let shutdown = events
+        .iter()
+        .find(|e| e["kind"] == "shutdown")
+        .expect("shutdown event");
+    assert!(shutdown.get("tx_check").is_some());
+    assert!(shutdown.get("cat_rig_model").is_some());
+    assert!(shutdown.get("cat_rig_name").is_some());
+    assert_eq!(shutdown["status"]["callsign"], json!("NT7S-9"));
+
+    assert!(
+        events.iter().any(|e| e["kind"] == "shutdown_complete"),
+        "expected shutdown_complete event"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

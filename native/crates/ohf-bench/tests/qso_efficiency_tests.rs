@@ -309,7 +309,7 @@ fn scorecard_loads_and_grades_ohf_report_zip_bundles_directly() {
     );
     let zip_b = make_zip(
         "w7aw.zip",
-        r#"{"rig_model":"IC-705","band_power":"20m 10W","station":{"callsign":"W7AW","grid":"CN87uq","narrow_only":false}}"#,
+        r#"{"rig_model":"","cat_rig_name":"Yaesu FT-710","band_power":"20m 10W","station":{"callsign":"W7AW","grid":"CN87uq","narrow_only":false}}"#,
         "ohf_session_20261210_180000Z.jsonl",
         "{\"ts_utc\":\"2026-12-10T18:00:00.000Z\",\"kind\":\"startup\",\"callsign\":\"W7AW\",\"narrow_only\":false,\"dial_freq_hz\":14105000.0}\n\
 {\"ts_utc\":\"2026-12-10T18:00:07.500Z\",\"kind\":\"rx\",\"detected\":true,\"hdr_ok\":true,\"pay_ok\":true,\"ftype\":\"DATA_BURST\",\"src\":\"NT7S\",\"dst\":\"W7AW\",\"gear\":\"G4\",\"seq\":10,\"rv\":0,\"harq_rvs\":1,\"payload_bytes\":3240,\"snr_db\":16.0,\"evm_db\":-22.0,\"delay_spread_ms\":0.5,\"coherence\":0.992,\"doppler_hz\":0.3,\"blanked_frac\":0.0,\"h_profile_db\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n",
@@ -324,6 +324,8 @@ fn scorecard_loads_and_grades_ohf_report_zip_bundles_directly() {
     assert_eq!(lb.callsign, "W7AW");
     assert_eq!(ha.as_ref().and_then(|h| h.grid.as_deref()), Some("CN85ic"));
     assert_eq!(hb.as_ref().and_then(|h| h.grid.as_deref()), Some("CN87uq"));
+    assert_eq!(ha.as_ref().and_then(|h| h.rig_model.as_deref()), Some("IC-7300"));
+    assert_eq!(hb.as_ref().and_then(|h| h.rig_model.as_deref()), Some("Yaesu FT-710"));
 
     let auto_meta = synthesize_metadata_from_hints(&la, ha.as_ref(), Some(&lb), hb.as_ref())
         .expect("auto-synthesized QsoMetadata from report.json grids");

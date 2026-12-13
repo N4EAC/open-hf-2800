@@ -181,9 +181,21 @@ Pick whichever PTT method matches your station (the legacy Python `ohf-daemon` a
 
 ---
 
-## 5. Operating `open-hf-2800` (Multi-Client Architecture, Pat P2P & Headless Workflows)
+## 5. Operating `open-hf-2800` (Multi-Client Architecture, Native `ohf-tui`, Pat P2P & Headless Workflows)
 
-`ohf-modemd` is a **multi-client local TCP server** (`:7350` JSON-lines L2 API, `:7351` `OHFT` telemetry, `:8300/:8301` Winlink TNC shim, optional `:8100` KISS). You can connect `ohf-gui` (local or remote over LAN/Tailscale), Pat/Winlink, and optional terminal CLI tools (`ohf-chat`, `ohf-file`, `ohf-qso` from the legacy Python package) **all at the same time**. Because Layer 2 multiplexes independent streams over one RF link, interactive chat (`Stream #1`, `URGENT`) automatically preempts background file transfers (`Stream #2`).
+`ohf-modemd` is a **multi-client local TCP server** (`:7350` JSON-lines L2 API, `:7351` `OHFT` telemetry, `:8300/:8301` Winlink TNC shim, optional `:8100` KISS). You can connect `ohf-gui` (local or remote over LAN/Tailscale), the bundled native terminal UI **`ohf-tui`** (over SSH or locally), Pat/Winlink, and legacy Python CLI scripts (`ohf-chat`, `ohf-file`, `ohf-qso`) **all at the same time**. Because Layer 2 multiplexes independent streams over one RF link, interactive chat (`Stream #1`, `URGENT`) automatically preempts background file transfers (`Stream #2`).
+
+### A0. Native Terminal UI (`ohf-tui` — Recommended for SSH, Raspberry Pi & Headless Rigs)
+Every native package installs **`ohf-tui`** alongside `ohf-modemd` and `ohf-gui` — zero Python or GUI display required:
+```bash
+# Attach over SSH to a running ohf-modemd (leaves daemon running when you quit!)
+ohf-tui
+ohf-tui --host 100.64.0.12            # Remote LAN / Tailscale daemon
+
+# Or run standalone, spawning & supervising ohf-modemd from your saved profile:
+ohf-tui --local
+```
+Use `1`–`5` to switch tabs (Chat & Files, Rapid QSO, Queue & Logs, Setup, Help), `F2` to toggle the live RF spectrum/meter deck, `F10`/`Ctrl+A` for instant Abort, `F8`/`Ctrl+T` for TX Hold, `F9` for CW ID, and slash commands (`/connect`, `/cq`, `/qsy`, `/file`, `/log`, `/diag`, `/update`). See **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)** for the full `ohf-tui` reference.
 
 ### A. Always-On Auto-Receive Inbox (Zero Receiver Coordination Required!)
 By default, `ohf-modemd` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):
@@ -347,10 +359,10 @@ ohf-modemd --callsign NT7S --backend sounddevice \
 ```
 
 What gets saved inside `./ohf_logs/` (contains **no passwords or secrets**):
-1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording daemon version/core, rig config, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `h_profile_db`, `doppler_hz`, `delay_spread_ms`, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, audio driver xruns/drops, watchdog events, and file SHA-256 outcomes.
+1. **`ohf_session_<CALL>_<YYYYMMDD_HHMMSSZ>.jsonl`** — One compact UTC-timestamped JSON line per TX/RX burst recording daemon version/core, live CAT transceiver identity (`cat_rig_model` / `cat_rig_name` from `rigctld`, FLRIG, CI-V, or Kenwood/Flex CAT), startup/shutdown summaries, startup RX audio levels, `Z`, `SNR`, `EVM`, `CFO`, `SRO`, detected mains hum, `h_profile_db`, `doppler_hz`, `delay_spread_ms`, `rx_peak`/`rx_rms`, ACM gear, HARQ RV count, per-burst `tx_check_report` / `tx_check_confirmed` EVM calibration records, audio driver xruns/drops, watchdog events, and file SHA-256 outcomes.
 2. **`failed_bursts/*.wav`** *(when `--save-failed-wavs` is set, capped at 20 WAVs per session so disk usage stays tiny)* — Whenever a real preamble triggers (`Z ≥ 28`) and either the header or payload CRC fails, saves that ~1–2 s 48 kHz mono WAV snippet so we can run offline RF forensics on the exact waveform!
 
 **Reporting an issue or sharing an on-air field trial:** Please attach your `ohf-report-*.zip` (or the `.jsonl` log + 1–2 `.wav` files from `failed_bursts/` if packets failed unexpectedly) and include:
-- **Transceiver model, OS, and PTT method** (e.g., Yaesu FT-710, Windows 11, `flrig`)
+- **Transceiver model, OS, and PTT method** (auto-populated from live CAT in `report.json` and `tx_check_*` logs when CAT is connected; mention manually if using VOX/RTS)
 - **Band, dial frequency, RF power setting, and ALC reading**
-- **`TX CHECK` badge / `/status` `tx_check` result** (especially your best peer-reported EVM on a strong path — this helps calibrate the EVM pass threshold across more radio models; see [docs/14](14-part97-spectrum-compliance.md))
+- **`TX CHECK` badge / `/status` `tx_check` result** (especially your best peer-reported EVM on a strong path — `tx_check_report` and `shutdown` logs automatically tag your CAT rig model so multi-radio beta reports calibrate the EVM pass threshold across Yaesu, Kenwood, Elecraft, FlexRadio, and Icom rigs; see [docs/14](14-part97-spectrum-compliance.md))

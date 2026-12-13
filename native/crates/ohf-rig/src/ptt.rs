@@ -316,8 +316,10 @@ impl CatPoller {
         if !self.ptt.supports_cat() {
             return CatStatusSnapshot::default();
         }
-        let (model, name) = self.ptt.rig_info();
         let live = self.state.lock().unwrap().freq_hz.is_some();
+        // Report the rig's identity only while CAT is actually answering: some drivers (CI-V,
+        // Kenwood) derive the name from settings, which says nothing when the radio is off.
+        let (model, name) = if live { self.ptt.rig_info() } else { (None, None) };
         CatStatusSnapshot {
             cat_live: Some(live),
             cat_rig_model: model,
@@ -612,7 +614,16 @@ pub struct FlrigPtt {
     port: u16,
     timeout: Duration,
     possibly_keyed: AtomicBool,
+    rig_name: Mutex<Option<String>>,
+    /// `rig.get_xcvr` got an answer (or gave up): don't ask again until the link drops.
+    rig_probed: AtomicBool,
+    /// Failed `rig.get_xcvr` calls (timeouts, HTTP errors) since the link came up.
+    rig_probe_failures: std::sync::atomic::AtomicU8,
 }
+
+/// Give up on `rig.get_xcvr` after this many failed calls, so a FLRIG that hangs on it costs at
+/// most a few poll timeouts per connection.
+const FLRIG_XCVR_MAX_TRIES: u8 = 3;
 
 impl FlrigPtt {
     pub fn new(host: impl Into<String>, port: u16) -> Self {
@@ -621,6 +632,9 @@ impl FlrigPtt {
             port,
             timeout: Duration::from_millis(1500),
             possibly_keyed: AtomicBool::new(false),
+            rig_name: Mutex::new(None),
+            rig_probed: AtomicBool::new(false),
+            rig_probe_failures: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -677,6 +691,50 @@ impl FlrigPtt {
         }
         None
     }
+
+    /// The transceiver name in a `rig.get_xcvr` reply: `None` for a fault, an empty or numeric
+    /// value, or a non-string type.
+    pub(crate) fn extract_xml_string(resp: &str) -> Option<String> {
+        if resp.contains("<fault>") {
+            return None;
+        }
+        for tag in ["string", "value"] {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            if let Some(s) = resp.find(&open) {
+                let start = s + open.len();
+                if let Some(e) = resp[start..].find(&close) {
+                    let inner = resp[start..start + e].trim();
+                    if !inner.is_empty()
+                        && !inner.starts_with('<')
+                        && !inner.chars().all(|c| c.is_ascii_digit())
+                    {
+                        return Some(inner.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn probe_rig_name_once(&self) {
+        if self.rig_probed.load(Ordering::Relaxed) {
+            return;
+        }
+        match self.xmlrpc_call("rig.get_xcvr", "") {
+            Ok(resp) => {
+                // An answer, even a fault (older FLRIG without get_xcvr), settles it.
+                *self.rig_name.lock().unwrap() = Self::extract_xml_string(&resp);
+                self.rig_probed.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {
+                let tries = self.rig_probe_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if tries >= FLRIG_XCVR_MAX_TRIES {
+                    self.rig_probed.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 impl PttDriver for FlrigPtt {
@@ -715,14 +773,25 @@ impl PttDriver for FlrigPtt {
     }
 
     fn get_dial_freq_hz(&self) -> Option<f64> {
-        let resp = self.xmlrpc_call("rig.get_vfo", "").ok()?;
+        let Ok(resp) = self.xmlrpc_call("rig.get_vfo", "") else {
+            // Ask for the rig name again once FLRIG answers (the operator may have switched rigs).
+            // The old name stays until then; CatPoller hides it while CAT is offline.
+            self.rig_probed.store(false, Ordering::Relaxed);
+            self.rig_probe_failures.store(0, Ordering::Relaxed);
+            return None;
+        };
         let val_s = Self::extract_xml_value(&resp)?;
         let hz = val_s.parse::<f64>().ok()?;
         if hz.is_finite() && hz > 0.0 {
+            self.probe_rig_name_once();
             Some(hz)
         } else {
             None
         }
+    }
+
+    fn rig_info(&self) -> (Option<i64>, Option<String>) {
+        (None, self.rig_name.lock().unwrap().clone())
     }
 
     fn set_dial_freq_hz(&self, freq_hz: f64) -> bool {
@@ -965,9 +1034,30 @@ impl PttDriver for CivPtt {
         }
     }
 
+    fn rig_info(&self) -> (Option<i64>, Option<String>) {
+        (None, Some(civ_addr_rig_name(self.rig_addr)))
+    }
+
     fn close(&self) {
         let _ = self.set_ptt(false);
         *self.ser.lock().unwrap() = None;
+    }
+}
+
+/// Map common Icom CI-V default transceiver addresses to a descriptive rig label for telemetry.
+pub fn civ_addr_rig_name(rig_addr: u8) -> String {
+    match rig_addr {
+        0x94 => "Icom IC-7300 (CI-V 0x94)".to_owned(),
+        0xA4 => "Icom IC-705 (CI-V 0xA4)".to_owned(),
+        0x98 => "Icom IC-7610 (CI-V 0x98)".to_owned(),
+        0x88 => "Icom IC-7100 (CI-V 0x88)".to_owned(),
+        0x70 => "Icom IC-7000 (CI-V 0x70)".to_owned(),
+        0x76 => "Icom IC-7200 (CI-V 0x76)".to_owned(),
+        0x7A => "Icom IC-7600 (CI-V 0x7A)".to_owned(),
+        0x8E => "Icom IC-7850/7851 (CI-V 0x8E)".to_owned(),
+        0x96 => "Icom IC-R8600 (CI-V 0x96)".to_owned(),
+        0xA2 => "Icom IC-9700 (CI-V 0xA2)".to_owned(),
+        other => format!("Icom CI-V (0x{other:02X})"),
     }
 }
 
@@ -1179,6 +1269,27 @@ pub fn list_serial_ports() -> Vec<SerialPortInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flrig_xcvr_reply_parsing_rejects_faults_numbers_and_non_strings() {
+        let wrap = |v: &str| {
+            format!("<?xml version=\"1.0\"?><methodResponse><params><param><value>{v}</value></param></params></methodResponse>")
+        };
+        assert_eq!(
+            FlrigPtt::extract_xml_string(&wrap("<string>Yaesu FT-710</string>")).as_deref(),
+            Some("Yaesu FT-710")
+        );
+        // XML-RPC's default type is string, so a bare value counts.
+        assert_eq!(
+            FlrigPtt::extract_xml_string(&wrap("IC-7300")).as_deref(),
+            Some("IC-7300")
+        );
+        assert_eq!(FlrigPtt::extract_xml_string(&wrap("<i4>0</i4>")), None);
+        assert_eq!(FlrigPtt::extract_xml_string(&wrap("<string>14070000</string>")), None);
+        assert_eq!(FlrigPtt::extract_xml_string(&wrap("<string>  </string>")), None);
+        let fault = "<?xml version=\"1.0\"?><methodResponse><fault><value><struct><member><name>faultString</name><value><string>rig.get_xcvr: unknown method</string></value></member></struct></value></fault></methodResponse>";
+        assert_eq!(FlrigPtt::extract_xml_string(fault), None);
+    }
 
     #[test]
     fn parse_rigctld_caps_handles_full_partial_dummy_and_malformed() {
