@@ -104,8 +104,36 @@ def test_serial_ports_open_with_lines_low() -> None:
     print("[PASS] Serial PTT ports open with DTR and RTS low")
 
 
+def test_tx_check_logs_include_cat_rig_metadata() -> None:
+    import json
+    import tempfile
+    from open_hf_l2.telemetry import FieldTrialLogger
+
+    hub = SimHFChannelHub(HFChannelConditions(snr_db=40.0), seed=11)
+    rig_a = hub.register("W1AAA")
+    rig_a.set_dial_freq_hz(14_115_000.0)
+    rig_a.cat_status = lambda: {"cat_live": True, "cat_rig_model": 3073, "cat_rig_name": "Icom IC-7300"}  # type: ignore[method-assign]
+    with tempfile.TemporaryDirectory(prefix="ohf_py_txchk_") as tmp:
+        logger = FieldTrialLogger(tmp, callsign="W1AAA", save_failed_wavs=False)
+        a = OpenHFLinkEngine("W1AAA", rig_a, initial_gear="G3", max_gear="G4", ack_timeout_sec=1.5, logger=logger)
+        a._record_tx_quality(-22.4, "G4", "W2BBB")
+        a._record_tx_quality(-27.2, "G4", "W2BBB")
+        logger.close()
+        events = [json.loads(line) for line in Path(logger.log_path).read_text().splitlines() if line.strip()]
+    reports = [e for e in events if e.get("kind") == "tx_check_report"]
+    confirmed = [e for e in events if e.get("kind") == "tx_check_confirmed"]
+    assert len(reports) == 2, reports
+    assert len(confirmed) == 1, confirmed
+    for ev in (reports[0], confirmed[0]):
+        assert ev["cat_rig_model"] == 3073
+        assert ev["cat_rig_name"] == "Icom IC-7300"
+        assert ev["dial_freq_hz"] == 14115000
+    print("[PASS] Python tx_check_report/confirmed logs include CAT rig metadata")
+
+
 if __name__ == "__main__":
     test_monitor_states()
     test_monitor_hints_at_distortion_only_after_many_poor_reports()
     test_serial_ports_open_with_lines_low()
     test_session_reports_feed_the_check()
+    test_tx_check_logs_include_cat_rig_metadata()

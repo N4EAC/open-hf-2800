@@ -10,7 +10,7 @@
 
 ### Recommended — Prebuilt Native Packages (Zero Dependencies)
 
-Download the package for your OS from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**. Every release bundles both **`ohf-gui`** and the native Rust modem daemon **`ohf-modemd`** — no Python, NumPy, PortAudio, or Rust installation is required:
+Download the package for your OS from **[GitHub Releases](https://github.com/NT7S/open-hf-2800/releases)**. Every release bundles **`ohf-gui`**, the native terminal UI **`ohf-tui`**, and the native Rust modem daemon **`ohf-modemd`** — no Python, NumPy, PortAudio, or Rust installation is required:
 
 - **Windows 10 / 11 (x64):** Run `open-hf-2800-<version>-windows-x64-setup.exe` (per-user installer, no admin rights required, bundles Hamlib 4.7.2 `rigctld.exe`, upgrades cleanly over `v0.4.x`) or extract `-portable.zip`, then launch **open-hf-2800** from the Start Menu. *(Unsigned open-source build: click **More info → Run anyway** in SmartScreen; see **[WINDOWS.md](../WINDOWS.md)** for full Windows setup tips.)*
 - **Debian / Ubuntu (x86_64) & Raspberry Pi 4/5 (ARM64):**
@@ -28,10 +28,18 @@ Download the package for your OS from **[GitHub Releases](https://github.com/NT7
 
 Once installed, jump straight to **[Section 2](#2-first-run-setup--calibration-setup--calibration-tab)**.
 
+### One-Click In-App Auto-Updater (All Platforms)
+When a newer release is available on GitHub, `ohf-gui` displays an update banner in the Top HUD (and `ohf-tui` supports `/update` and `/update install`). Every update is **SHA-256 verified** against the release's `SHA256SUMS.txt` and cleanly stops any managed `ohf-modemd` before installing:
+- **Windows:** Runs the per-user setup `.exe` silently (or atomically swaps portable `.zip` binaries) and relaunches `ohf-gui`.
+- **Linux AppImage:** Atomically replaces the `.AppImage` file in place and relaunches.
+- **Debian / Ubuntu / Raspberry Pi (`.deb`) & Arch / Omarchy (`.pkg.tar.zst`):** Runs `apt`/`pacman` via `pkexec` (polkit authentication prompt), with a clear manual-command fallback if `pkexec` is unavailable or canceled.
+- **macOS (`.app` bundle):** Stages the verified `.tar.gz`, swaps `open-hf-2800.app` with automatic rollback on failure, and relaunches.
+
 - **Multiple Rigs / Station Profiles (`--profile <name>`):** Pass `--profile <name>` (or `-p <name>`) to run an independent configuration, inbox, log folder, and window title—ideal for switching between a home rig and a portable rig, or running two rigs side-by-side:
   ```bash
   ohf-gui                   # Default profile (client.toml)
   ohf-gui --profile ic705   # Named profile (client_ic705.toml, Winlink off by default)
+  ohf-tui --local -p ic705  # Native Terminal UI using the exact same profile
   ```
 
 ### Building from Source (Developers)
@@ -40,7 +48,7 @@ If you prefer to compile from git, install the standard [Rust toolchain](https:/
 ```bash
 git clone https://github.com/NT7S/open-hf-2800.git
 cd open-hf-2800/native
-cargo build --release --locked -p ohf-gui -p ohf-modemd
+cargo build --release --locked -p ohf-gui -p ohf-tui -p ohf-modemd
 cd ..
 ./native/target/release/ohf-gui
 ```
@@ -128,6 +136,10 @@ Choose your PTT driver:
     - Amber **`TX UNCONF (-21.0 dB)`**: Reports received, none yet ≤ −26 dB EVM (normal on noisy/fading paths).
     - Green **`TX CLEAN (-27.5 dB)`**: Peer measured ≤ −26 dB EVM — proves your transmitter splatter is well inside the 2.8 kHz Part 97 limit with margin.
     - Red **`CHECK ALC (-16.0 dB)`**: 10+ reports all worse than −20 dB EVM — check rig drive, ALC, or RF feedback.
+  - **Live Operator Coaching & Channel Health (`ohf-app::coaching`):**
+    - **Channel-Health Strip:** Shows live `Doppler (Hz)`, `Delay Spread (ms)`, and `QRN Blanked (%)` so you can see immediately why ACM is holding a lower gear vs. climbing.
+    - **`TX DRIVE HOT` & `NARROW IF FILTER` coaching pills:** Automatically flags flat-channel TX EVM/SNR divergence (ALC/drive too hot) or consistent outer-edge IF filter roll-off, paired with a compact **16-bin `H(f)` passband sparkline** next to the constellation.
+    - **Post-QSO Efficiency Summary:** Displays your achieved `% of channel ceiling` and effective L2 `Eb/N0` after connected transfers and records it inside `ohf-report-*.zip`.
 
 ### RF Instrument Deck (Drag the Horizontal Bar Below It to Resize)
 - **Spectrum Scope (top-left):**
@@ -242,6 +254,43 @@ You can test every feature end-to-end on your bench with two transceivers connec
    ohf-gui --profile ic705 & # Window 2: e.g. NT7S-2 on IC-705  (CI-V 0xA4)
    ```
 3. Configure each window's callsign+SSID, USB audio codec, and CI-V port in **Setup & Calibration**, click **Save & Start / Restart Modem** in both, verify **Test PTT**, and run live RF chat, file transfers, micro-beacons, and 4-slot QSOs side-by-side!
+
+---
+
+## 5a. Native Terminal UI (`ohf-tui`) for SSH, Headless & Modest PCs
+
+`ohf-tui` is a lightweight, keyboard-first native Rust terminal interface (`ratatui` / `crossterm`) bundled alongside `ohf-gui` and `ohf-modemd` on all five release platforms (Windows, Linux x86_64 `.deb`/`.AppImage`/`.tar.gz`, Arch/Omarchy, Raspberry Pi ARM64 `.deb`, and macOS ARM64). It shares the exact same `ohf-app` core and `client.toml` profiles as `ohf-gui` under a compiler-enforced **GUI ↔ TUI parity contract** (`ohf-app::parity`), with zero GPU or desktop environment required.
+
+### Launch Modes
+```bash
+# 1. Default (Attach): connects to an already-running ohf-modemd (e.g., over SSH on a Raspberry Pi)
+#    Quitting ohf-tui leaves ohf-modemd running uninterrupted!
+ohf-tui
+ohf-tui --host 100.64.0.12 --api-port 7350 --telemetry-port 7351
+
+# 2. Standalone Local: spawns & supervises ohf-modemd using your saved client.toml profile
+ohf-tui --local
+ohf-tui --local --profile ic705 --fps 15 --no-rf-deck
+
+# 3. Linux AppImage: pass --tui to launch ohf-tui directly from the single AppImage file
+./open-hf-2800-*-linux-x86_64.AppImage --tui --local
+```
+*(On Windows, launch **Start Menu → open-hf-2800 → open-hf-2800 Terminal UI (TUI)** or run `ohf-tui.exe` from PowerShell/Command Prompt.)*
+
+### Layout, Global Safety Hotkeys & Slash Commands
+- **Always-Active Global Safety Hotkeys:**
+  - **`F10` / `Ctrl+A`:** Immediate **Abort TX & Auto-CQ** (works from any tab or input field).
+  - **`F8` / `Ctrl+T`:** Toggle **TX Hold** (halts in-flight TX and pauses queued items).
+  - **`F9`:** Send explicit § 97.119 **CW / Station ID** now.
+  - **`F2`:** Collapse/expand the live ASCII/Braille **RF Spectrum, Passband `H(f)` & RX/TX Audio Meter Deck**.
+  - **`1`–`5` / `F1`:** Switch tabs (**`1` Chat & Files**, **`2` Rapid QSO**, **`3` Queue & Logs**, **`4` Setup**, **`5` Help & Parity**).
+  - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
+- **Command-Bar Slash Commands (in Chat & Files):**
+  - `/connect <CALL> [gear]`, `/disconnect`, `/abort`, `/cq [text]`, `/autocq [interval_s] [timeout_m] | stop`
+  - `/file <path>`, `/qsl [template]`, `/qsy <20m|14.115|+5|-3>`, `/gear <G0..G7|N1..N3>`, `/slot <1..4|wide>`
+  - `/beacon`, `/hold [on|off]`, `/override [on|off]`, `/id`, `/log <CALL> [grid] [S] [R] [note]`
+  - `/report [rig]`, `/update [check|install]`, `/help`, `/quit`
+- **Setup Tab (`4`):** Full keyboard configuration of callsign, grid, audio devices, CAT/PTT driver, BUSY sensitivity, mode toggles, plus 2-press safety-confirmed **Test PTT (`t`)**, **Calibrate TX (`u`)**, and **Save & Restart (`s`)**.
 
 ---
 

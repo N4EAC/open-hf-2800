@@ -736,3 +736,80 @@ fn engine_decodes_burst_with_180hz_frequency_offset() {
     eng_a.stop();
     eng_b.stop();
 }
+
+#[test]
+fn tx_check_logs_include_cat_rig_metadata_and_dial_freq() {
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7AW");
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+
+    let tmp_log = std::env::temp_dir().join(format!("ohf_l2_txchk_log_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_log);
+    let logger_a = Arc::new(ohf_l2::FieldTrialLogger::new(&tmp_log, "NT7S", false, 0).unwrap());
+
+    let mut cfg_a = EngineConfig::new("NT7S");
+    cfg_a.initial_gear = GearId::G4;
+    cfg_a.cw_id_enabled = false;
+    let mut cfg_b = EngineConfig::new("W7AW");
+    cfg_b.initial_gear = GearId::G4;
+    cfg_b.cw_id_enabled = false;
+
+    let eng_a = OpenHFLinkEngine::new(cfg_a, rig_a, None, Some(logger_a.clone())).unwrap();
+    let eng_b = OpenHFLinkEngine::new(cfg_b, rig_b, None, None).unwrap();
+    eng_a.start();
+    eng_b.start();
+
+    eng_a.connect("W7AW", Some(GearId::G4), None).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            eng_a.get_status().state == "CONNECTED" && eng_b.get_status().state == "CONNECTED"
+        }),
+        "stations should connect"
+    );
+    eng_a
+        .send_stream_data(
+            StreamId::Chat as u8,
+            b"Multi-radio EVM telemetry test",
+            true,
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            eng_a.get_status().tx_check.state == "confirmed"
+        }),
+        "clean baseband link should confirm tx_check"
+    );
+
+    eng_a.stop();
+    eng_b.stop();
+    logger_a.close();
+
+    let raw = std::fs::read_to_string(&logger_a.log_path).unwrap();
+    let events: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let reports: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e.get("kind").and_then(|v| v.as_str()) == Some("tx_check_report"))
+        .collect();
+    let confirmed: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e.get("kind").and_then(|v| v.as_str()) == Some("tx_check_confirmed"))
+        .collect();
+    assert!(!reports.is_empty(), "expected at least one tx_check_report event");
+    assert_eq!(confirmed.len(), 1, "expected exactly one tx_check_confirmed event");
+    for ev in [reports[0], confirmed[0]] {
+        assert_eq!(ev.get("peer").and_then(|v| v.as_str()), Some("W7AW"));
+        assert_eq!(ev.get("cat_rig_model").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(ev.get("cat_rig_name").and_then(|v| v.as_str()), Some("SimRig"));
+        assert_eq!(ev.get("dial_freq_hz").and_then(|v| v.as_f64()), Some(14_115_000.0));
+        assert!(ev.get("evm_db").and_then(|v| v.as_f64()).is_some());
+        assert!(ev.get("reports").and_then(|v| v.as_u64()).unwrap_or(0) >= 1);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_log);
+}

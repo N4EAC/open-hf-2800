@@ -22,10 +22,10 @@ pub use detector::{
 };
 pub use ohf_proto::{AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 pub use ptt::{
-    decode_civ_bcd_freq, encode_civ_bcd_freq, format_kenwood_fa_set, list_serial_ports,
-    parse_kenwood_fa_response, parse_rigctld_caps, CatPoller, CivPtt, FlrigPtt, KenwoodCatPtt,
-    KenwoodPttMode, PttDriver, PttError, PttWatchdog, RigctldPtt, SerialPin, SerialPtt, VoxPtt,
-    HAMLIB_DUMMY_MODELS,
+    civ_addr_rig_name, decode_civ_bcd_freq, encode_civ_bcd_freq, format_kenwood_fa_set,
+    list_serial_ports, parse_kenwood_fa_response, parse_rigctld_caps, CatPoller, CivPtt, FlrigPtt,
+    KenwoodCatPtt, KenwoodPttMode, PttDriver, PttError, PttWatchdog, RigctldPtt, SerialPin,
+    SerialPtt, VoxPtt, HAMLIB_DUMMY_MODELS,
 };
 pub use rigctld::{build_rigctld_args, find_rigctld, port_is_listening, ManagedRigctld};
 pub use udp::UdpAudioBackend;

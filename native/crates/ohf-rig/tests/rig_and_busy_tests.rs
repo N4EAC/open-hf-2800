@@ -18,10 +18,11 @@ use ohf_l2::{EngineConfig, LinkState, OpenHFLinkEngine};
 use ohf_phy::{DecodeMode, HarqPhyModem};
 use ohf_proto::{GearId, AUDIO_FS_HZ, USB_CARRIER_HZ};
 use ohf_rig::{
-    decode_civ_bcd_freq, encode_civ_bcd_freq, format_kenwood_fa_set, parse_freq_input_hz,
-    parse_kenwood_fa_response, parse_rigctld_caps, read_wav_mono, replay_busy, BusyDetectorConfig,
-    CatPoller, ChannelBusyDetector, FlrigPtt, MultiSlotBurstDetector, PttDriver, PttError,
-    PttWatchdog, RigctldPtt, SincResampler, StatBaseline, UdpAudioBackend,
+    civ_addr_rig_name, decode_civ_bcd_freq, encode_civ_bcd_freq, format_kenwood_fa_set,
+    parse_freq_input_hz, parse_kenwood_fa_response, parse_rigctld_caps, read_wav_mono,
+    replay_busy, BusyDetectorConfig, CatPoller, ChannelBusyDetector, FlrigPtt,
+    MultiSlotBurstDetector, PttDriver, PttError, PttWatchdog, RigctldPtt, SincResampler,
+    StatBaseline, UdpAudioBackend,
 };
 use realfft::RealFftPlanner;
 
@@ -582,6 +583,8 @@ fn rigctld_ptt_cat_poller_and_flrig_xmlrpc_work_against_mock_servers() {
                     let text = String::from_utf8_lossy(&req[..n]);
                     let body = if text.contains("rig.get_vfo") {
                         "<?xml version=\"1.0\"?><methodResponse><params><param><value><string>3581000</string></value></param></params></methodResponse>"
+                    } else if text.contains("rig.get_xcvr") {
+                        "<?xml version=\"1.0\"?><methodResponse><params><param><value><string>Yaesu FT-710</string></value></param></params></methodResponse>"
                     } else {
                         "<?xml version=\"1.0\"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>"
                     };
@@ -604,6 +607,7 @@ fn rigctld_ptt_cat_poller_and_flrig_xmlrpc_work_against_mock_servers() {
     assert!(fl.set_ptt(true).unwrap());
     assert!(fl.set_ptt(false).unwrap());
     assert_eq!(fl.get_dial_freq_hz(), Some(3_581_000.0));
+    assert_eq!(fl.rig_info(), (None, Some("Yaesu FT-710".to_owned())));
     assert!(fl.set_dial_freq_hz(5_357_000.0));
     stop_fl.store(true, Ordering::SeqCst);
     let _ = fl_thread.join();
@@ -613,6 +617,9 @@ fn rigctld_ptt_cat_poller_and_flrig_xmlrpc_work_against_mock_servers() {
 fn civ_kenwood_caps_freq_parser_and_resampler_helpers() {
     let bcd = encode_civ_bcd_freq(14_115_250.0).unwrap();
     assert_eq!(decode_civ_bcd_freq(&bcd), Some(14_115_250.0));
+    assert_eq!(civ_addr_rig_name(0x94), "Icom IC-7300 (CI-V 0x94)");
+    assert_eq!(civ_addr_rig_name(0xA4), "Icom IC-705 (CI-V 0xA4)");
+    assert_eq!(civ_addr_rig_name(0x42), "Icom CI-V (0x42)");
 
     let fa = format_kenwood_fa_set(7_088_000.0).unwrap();
     assert_eq!(fa, b"FA00007088000;");

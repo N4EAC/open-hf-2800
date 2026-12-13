@@ -342,13 +342,15 @@ To validate the Digital Twin and passive channel sounder against live ionospheri
 1. **Paired Two-Rig Skywave QSO (40m NVIS and 20m Mid-Latitude):** Two stations transfer an 8–16 KB incompressible test file (`zstd` off, or noted in analysis) over real transceivers, export `ohf-report-*.zip` from `ohf-gui`, record simultaneous local RX audio via `scripts/capture_field_trial.py` (which snapshots live NOAA SWPC `SFI/Kp/Dst`), and run `ohf-scorecard score`, `ohf-scorecard twin`, and `ohf-scorecard sound`.
 2. **One-Sided Solo Sounding via KiwiSDR / WebSDR:** A single operator transmits 3–5 brief CQ/CONNECT bursts (`--sound-via-api` with `--confirm-tx`) while capturing the skywave arrival on a remote KiwiSDR 300–1,500 km away, then extracts an `EmpiricalChannelTrace` with `ohf-scorecard sound` to benchmark `open-hf-2800` against authentic ionospheric CIRs and band noise.
 
-### 8.3 Deferred Client UX & Protocol Roadmap (v0.5.1+)
+### 8.3 Live Operator Coaching & Multi-Radio Calibration Telemetry (Shipped in v0.5.0 / v0.5.1)
 
-The P0 telemetry already emitted by v0.5.0 enables four high-value operator coaching features in `ohf-gui` targeted for v0.5.1 (documented in [benchmark-scenarios.md](benchmark-scenarios.md)):
-1. Live **"TX ALC / Audio Drive Too Hot"** coaching pill triggered by flat-channel EVM/SNR divergence.
-2. Live **"Narrow Rig IF Filter"** detector and compact 16-bin passband sparkline driven by `h_profile_db`.
+The P0 telemetry emitted by `ohf-modemd` now drives four operator-coaching features shared across `ohf-gui` and `ohf-tui` via `ohf-app::coaching` (**shipped in `v0.5.0`**, documented in [benchmark-scenarios.md](benchmark-scenarios.md)):
+1. Live **"TX ALC / Audio Drive Too Hot"** (`TX DRIVE HOT`) coaching pill triggered by flat-channel EVM/SNR divergence.
+2. Live **"Narrow Rig IF Filter"** (`NARROW IF FILTER`) windowed passband detector and compact 16-bin `H(f)` passband sparkline driven by `h_profile_db`.
 3. Live **Channel-Health Strip** (`Doppler Hz`, `Delay Spread ms`, `QRN Blanked %`) explaining ACM gear selection in real time.
-4. Built-in **Post-QSO Gap-to-Capacity Summary** inside the QSO log and `ohf-report-*.zip` using `ohf-bench`'s pure-Rust capacity engine.
+4. Built-in **Post-QSO Gap-to-Capacity Summary** inside the live session HUD and exported `ohf-report-*.zip` bundles using pure-Rust capacity math.
+
+In **`v0.5.1`**, session logs (`startup`, `tx_check_report`, `tx_check_confirmed`, `shutdown`) and `ohf-report-*.zip` (`report.json`) also attach live CAT transceiver identity (`cat_rig_model`, `cat_rig_name`) and dial frequency automatically so multi-operator trials across Yaesu, Kenwood, Elecraft, FlexRadio, and Icom rigs build an empirical multi-radio EVM-to-splatter calibration dataset.
 
 ---
 

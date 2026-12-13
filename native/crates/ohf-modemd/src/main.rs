@@ -756,9 +756,13 @@ fn main() -> ExitCode {
                         JsonValue::Null
                     },
                 );
+                fields.insert("narrow_only".into(), json!(cli.narrow_only));
                 fields.insert("busy_sensitivity".into(), json!(busy_preset));
                 fields.insert("busy_threshold_offset_db".into(), json!(busy_extra));
-                l.log_event("startup", fields);
+                let cat = backend.cat_status();
+                fields.insert("cat_rig_model".into(), json!(cat.cat_rig_model));
+                fields.insert("cat_rig_name".into(), json!(cat.cat_rig_name));
+                l.log_startup(fields);
                 if let Some(ref sc) = soundcard_backend {
                     let l_warn = Arc::clone(&l);
                     sc.set_audio_warning(Some(Arc::new(move |kind, info| {
@@ -1151,6 +1155,28 @@ fn main() -> ExitCode {
         }
     };
     println!("[ohf-modemd] Shutting down ({reason})...");
+    if let Some(ref l) = logger {
+        let st = engine.get_status();
+        let mut fields = JsonMap::new();
+        fields.insert("reason".into(), json!(reason));
+        fields.insert("cat_rig_model".into(), json!(st.cat_rig_model));
+        fields.insert("cat_rig_name".into(), json!(st.cat_rig_name));
+        fields.insert(
+            "dial_freq_hz".into(),
+            json!(st.dial_freq_hz.map(|f| f.round())),
+        );
+        fields.insert("tx_check".into(), json!(st.tx_check));
+        fields.insert("frames_tx".into(), json!(st.frames_tx));
+        fields.insert("frames_rx".into(), json!(st.frames_rx));
+        fields.insert("harq_repairs_tx".into(), json!(st.harq_repairs_tx));
+        fields.insert("harq_repairs_rx".into(), json!(st.harq_repairs_rx));
+        fields.insert("bytes_tx_app".into(), json!(st.bytes_tx_app));
+        fields.insert("bytes_rx_app".into(), json!(st.bytes_rx_app));
+        fields.insert("bytes_tx_wire".into(), json!(st.bytes_tx_wire));
+        fields.insert("narrow_only".into(), json!(st.narrow_only));
+        fields.insert("status".into(), json!(st));
+        l.log_event("shutdown", fields);
+    }
     engine.stop();
     api.stop();
     if let Some(ref k) = kiss {
@@ -1170,6 +1196,10 @@ fn main() -> ExitCode {
     }
     if let Some(ref m) = managed_rigctld {
         m.stop();
+    }
+    if let Some(ref l) = logger {
+        l.log_event("shutdown_complete", JsonMap::new());
+        l.close();
     }
     ExitCode::SUCCESS
 }

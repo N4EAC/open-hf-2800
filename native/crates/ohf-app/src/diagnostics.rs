@@ -169,6 +169,23 @@ pub struct DiagnosticsSnapshot {
     log_dir: String,
 }
 
+/// Effective rig name for diagnostics: user-supplied `rig_model` if non-empty,
+/// otherwise the live CAT-detected `cat_rig_name`.
+fn effective_rig_model(state: &AppState, input: &DiagnosticReportInput) -> String {
+    let manual = input.rig_model.trim();
+    if !manual.is_empty() {
+        return manual.to_owned();
+    }
+    state
+        .link_status
+        .as_ref()
+        .and_then(|s| s.cat_rig_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default()
+}
+
 /// Capture a [`DiagnosticsSnapshot`] while holding the state and log locks.
 pub fn capture_diagnostics_snapshot(
     state: &AppState,
@@ -183,6 +200,16 @@ pub fn capture_diagnostics_snapshot(
         .coaching
         .latest_efficiency(Instant::now())
         .map(|e| e.one_line_summary());
+    let cat_rig_model = state.link_status.as_ref().and_then(|s| s.cat_rig_model);
+    let cat_rig_name = state
+        .link_status
+        .as_ref()
+        .and_then(|s| s.cat_rig_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let rig_model = effective_rig_model(state, input);
+    let tx_check = state.link_status.as_ref().map(|s| &s.tx_check);
     let report = serde_json::json!({
         "schema_version": 1,
         "generated_utc": now.to_rfc3339(),
@@ -192,7 +219,9 @@ pub fn capture_diagnostics_snapshot(
         "arch": std::env::consts::ARCH,
         "profile": state.profile_name,
         "report_kind": input.kind,
-        "rig_model": input.rig_model.trim(),
+        "rig_model": rig_model,
+        "cat_rig_model": cat_rig_model,
+        "cat_rig_name": cat_rig_name,
         "band_power": input.band_power.trim(),
         "summary": input.summary.trim(),
         "station": {
@@ -208,6 +237,7 @@ pub fn capture_diagnostics_snapshot(
             "waterfall_fps": state.config.waterfall_fps,
             "winlink_enabled": state.config.winlink_enabled,
         },
+        "tx_check": tx_check,
         "link_status": state.link_status,
         "channel_health": channel_health,
         "coaching": coaching_snap,
@@ -343,6 +373,20 @@ pub fn format_plain_summary(
         .gpu_adapter_info
         .as_deref()
         .unwrap_or("unknown");
+    let rig_display = match (
+        input.rig_model.trim(),
+        state
+            .link_status
+            .as_ref()
+            .and_then(|s| s.cat_rig_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (m, Some(c)) if !m.is_empty() && !m.eq_ignore_ascii_case(c) => format!("{m} [CAT: {c}]"),
+        (m, _) if !m.is_empty() => m.to_owned(),
+        (_, Some(c)) => format!("{c} (CAT)"),
+        _ => "(specify)".to_owned(),
+    };
     let mut s = format!(
         "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nGraphics: {}\nRig: {}\nBand/Power: {} (CAT: {})\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
         state.config.callsign,
@@ -350,7 +394,7 @@ pub fn format_plain_summary(
         std::env::consts::OS,
         std::env::consts::ARCH,
         gpu,
-        if input.rig_model.trim().is_empty() { "(specify)" } else { input.rig_model.trim() },
+        rig_display,
         if input.band_power.trim().is_empty() { "(specify)" } else { input.band_power.trim() },
         dial,
         state.config.ptt_kind.label(),
@@ -375,9 +419,10 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    let rig_label = effective_rig_model(state, input);
     let rig = format!(
         "{} ({})",
-        input.rig_model.trim(),
+        rig_label,
         state.config.ptt_kind.label()
     );
     let tx_evm = state

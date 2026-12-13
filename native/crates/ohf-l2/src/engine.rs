@@ -4198,18 +4198,52 @@ impl EngineCore {
     }
 
     fn record_tx_quality(&self, peer_evm: Option<f64>, gear: GearId, peer: &str) {
-        if self.tx_quality.record(peer_evm, gear, Some(peer)) {
-            let st = self.tx_quality.status();
+        let valid_wide_evm = gear.is_wide()
+            && peer_evm.is_some_and(|e| e.is_finite() && -64.0 < e && e < 0.0);
+        let newly_confirmed = self.tx_quality.record(peer_evm, gear, Some(peer));
+        if !valid_wide_evm && !newly_confirmed {
+            return;
+        }
+        let st = self.tx_quality.status();
+        let best_evm_f64 = st.best_evm_db.map(|v| (f64::from(v) * 10.0).round() / 10.0);
+        let cat = self.backend.cat_status();
+        let dial_hz = self.backend.cached_dial_freq_hz();
+        if let Some(logger) = &self.logger {
+            if let Some(evm) = peer_evm.filter(|_| valid_wide_evm) {
+                let mut m = JsonMap::new();
+                m.insert("peer".to_owned(), json!(peer));
+                m.insert("gear".to_owned(), json!(gear.as_str()));
+                m.insert("evm_db".to_owned(), json!((evm * 10.0).round() / 10.0));
+                m.insert("best_evm_db".to_owned(), json!(best_evm_f64));
+                m.insert("reports".to_owned(), json!(st.reports));
+                m.insert("state".to_owned(), json!(st.state));
+                m.insert("cat_rig_model".to_owned(), json!(cat.cat_rig_model));
+                m.insert("cat_rig_name".to_owned(), json!(cat.cat_rig_name));
+                m.insert(
+                    "dial_freq_hz".to_owned(),
+                    json!(dial_hz.map(|f| f.round())),
+                );
+                logger.log_event("tx_check_report", m);
+            }
+        }
+        if newly_confirmed {
             self.trace(&format!(
                 "[TX-CHECK] Transmitter confirmed clean: {peer} measured {:?} dB EVM on {} (splatter about -31.5 dBc or better)",
-                st.best_evm_db,
+                best_evm_f64,
                 gear.as_str()
             ));
             if let Some(logger) = &self.logger {
                 let mut m = JsonMap::new();
                 m.insert("peer".to_owned(), json!(peer));
                 m.insert("gear".to_owned(), json!(gear.as_str()));
-                m.insert("evm_db".to_owned(), json!(st.best_evm_db));
+                m.insert("evm_db".to_owned(), json!(best_evm_f64));
+                m.insert("reports".to_owned(), json!(st.reports));
+                m.insert("cat_rig_model".to_owned(), json!(cat.cat_rig_model));
+                m.insert("cat_rig_name".to_owned(), json!(cat.cat_rig_name));
+                m.insert(
+                    "dial_freq_hz".to_owned(),
+                    json!(dial_hz.map(|f| f.round())),
+                );
                 logger.log_event("tx_check_confirmed", m);
             }
         }

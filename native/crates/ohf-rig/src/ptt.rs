@@ -612,6 +612,8 @@ pub struct FlrigPtt {
     port: u16,
     timeout: Duration,
     possibly_keyed: AtomicBool,
+    rig_name: Mutex<Option<String>>,
+    rig_probed: AtomicBool,
 }
 
 impl FlrigPtt {
@@ -621,6 +623,8 @@ impl FlrigPtt {
             port,
             timeout: Duration::from_millis(1500),
             possibly_keyed: AtomicBool::new(false),
+            rig_name: Mutex::new(None),
+            rig_probed: AtomicBool::new(false),
         }
     }
 
@@ -677,6 +681,40 @@ impl FlrigPtt {
         }
         None
     }
+
+    fn extract_xml_string(resp: &str) -> Option<String> {
+        if resp.contains("<fault>") {
+            return None;
+        }
+        for tag in ["string", "value"] {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            if let Some(s) = resp.find(&open) {
+                let start = s + open.len();
+                if let Some(e) = resp[start..].find(&close) {
+                    let inner = resp[start..start + e].trim();
+                    if !inner.is_empty()
+                        && !inner.starts_with('<')
+                        && !inner.chars().all(|c| c.is_ascii_digit())
+                    {
+                        return Some(inner.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn probe_rig_name_once(&self) {
+        if self.rig_probed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(resp) = self.xmlrpc_call("rig.get_xcvr", "") {
+            if let Some(name) = Self::extract_xml_string(&resp) {
+                *self.rig_name.lock().unwrap() = Some(name);
+            }
+        }
+    }
 }
 
 impl PttDriver for FlrigPtt {
@@ -715,14 +753,23 @@ impl PttDriver for FlrigPtt {
     }
 
     fn get_dial_freq_hz(&self) -> Option<f64> {
-        let resp = self.xmlrpc_call("rig.get_vfo", "").ok()?;
+        let Ok(resp) = self.xmlrpc_call("rig.get_vfo", "") else {
+            self.rig_probed.store(false, Ordering::Relaxed);
+            *self.rig_name.lock().unwrap() = None;
+            return None;
+        };
         let val_s = Self::extract_xml_value(&resp)?;
         let hz = val_s.parse::<f64>().ok()?;
         if hz.is_finite() && hz > 0.0 {
+            self.probe_rig_name_once();
             Some(hz)
         } else {
             None
         }
+    }
+
+    fn rig_info(&self) -> (Option<i64>, Option<String>) {
+        (None, self.rig_name.lock().unwrap().clone())
     }
 
     fn set_dial_freq_hz(&self, freq_hz: f64) -> bool {
@@ -965,9 +1012,29 @@ impl PttDriver for CivPtt {
         }
     }
 
+    fn rig_info(&self) -> (Option<i64>, Option<String>) {
+        (None, Some(civ_addr_rig_name(self.rig_addr)))
+    }
+
     fn close(&self) {
         let _ = self.set_ptt(false);
         *self.ser.lock().unwrap() = None;
+    }
+}
+
+/// Map common Icom CI-V default transceiver addresses to a descriptive rig label for telemetry.
+pub fn civ_addr_rig_name(rig_addr: u8) -> String {
+    match rig_addr {
+        0x94 => "Icom IC-7300 (CI-V 0x94)".to_owned(),
+        0xA4 => "Icom IC-705 (CI-V 0xA4)".to_owned(),
+        0x98 => "Icom IC-7610 (CI-V 0x98)".to_owned(),
+        0x88 => "Icom IC-7100 (CI-V 0x88)".to_owned(),
+        0x70 => "Icom IC-7000 (CI-V 0x70)".to_owned(),
+        0x76 => "Icom IC-7200 (CI-V 0x76)".to_owned(),
+        0x7A => "Icom IC-7600 (CI-V 0x7A)".to_owned(),
+        0x96 => "Icom IC-7850/7851 (CI-V 0x96)".to_owned(),
+        0xA2 => "Icom IC-9700 (CI-V 0xA2)".to_owned(),
+        other => format!("Icom CI-V (0x{other:02X})"),
     }
 }
 

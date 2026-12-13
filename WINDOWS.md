@@ -4,15 +4,16 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 
 `open-hf-2800` is created by **Jason Milldrum (NT7S)** under the MIT License ([NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800)). This Windows package bundles:
 
-- **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, and Setup Wizard)
-- **`ohf-modemd.exe`** — the native Rust Layer 1/Layer 2 modem daemon (launched and supervised automatically by `ohf-gui.exe` — no Python, NumPy, or PortAudio DLL required)
+- **`ohf-gui.exe`** — the native desktop operator interface (live GPU waterfall, constellation, live coaching HUD, Chat & Files, Auto-CQ timer, Template-Based ASCII QSL Studio, 4-Slot Rapid QSO, Winlink/Pat bridge, Setup Wizard, and one-click in-app updates)
+- **`ohf-tui.exe`** — the native keyboard-first terminal UI (launched via **Start Menu → open-hf-2800 → open-hf-2800 Terminal UI (TUI)** or from PowerShell/Command Prompt with `ohf-tui` / `ohf-tui --local`)
+- **`ohf-modemd.exe`** — the native Rust Layer 1/Layer 2 modem daemon (launched and supervised automatically by `ohf-gui.exe` or `ohf-tui.exe --local` — no Python, NumPy, or PortAudio DLL required)
 - **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#9-licenses--credits) below)
 
 ### PC Requirements (`v0.5.0` Native Rust Core)
 
 - **OS:** Windows 10 or Windows 11 (64-bit x64).
 - **CPU & RAM:** Any modern 64-bit dual-core or quad-core PC with 2+ GB RAM (older 2015–2017 shack laptops and VMs run comfortably with the native Rust `ohf-modemd` engine and default **30 Hz** waterfall). Keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**), and lower Waterfall FPS to **30 Hz** / **15 Hz** if needed.
-- **GPU:** DirectX 12 / Vulkan GPU recommended; falls back to Windows WARP software rendering automatically (use 30 Hz waterfall on software rendering).
+- **GPU:** DirectX 12 or hardware OpenGL GPU recommended (excludes legacy Vulkan drivers that crash on older Intel integrated graphics, and falls back to Windows WARP software rendering automatically if no hardware GPU is available; use 30 Hz or 15 Hz waterfall on software rendering).
 
 ---
 
@@ -32,6 +33,10 @@ These open-source releases are **not Authenticode code-signed**, so Windows Defe
 1. Click **More info** in the SmartScreen dialog.
 2. Verify the filename matches the release you downloaded (and optionally verify its SHA-256 hash against `SHA256SUMS-windows-x64.txt` in PowerShell: `Get-FileHash .\open-hf-2800-*.exe -Algorithm SHA256`).
 3. Click **Run anyway**.
+
+### One-Click In-App Updates
+
+When a new stable release is published on GitHub, `ohf-gui` displays a non-intrusive update banner in the Top HUD (and `ohf-tui` exposes `/update` / `/update install`). Clicking **Update Now** downloads the matching Windows package, verifies its SHA-256 checksum against the release's `SHA256SUMS.txt` (rejecting mismatched hashes or non-release URLs), cleanly stops `ohf-modemd.exe` so your rig unkeys safely, and launches the silent per-user installer upgrade (or swaps the portable ZIP binaries) automatically while keeping your config, inbox, logs, and ADIF intact.
 
 ---
 
@@ -286,7 +291,7 @@ It is built to err on the side of reading BUSY:
     rigctld --version
     ```
 - **Running over Remote Desktop, in a VM, or on older GPUs:**
-  - `ohf-gui` uses DirectX 12 / Vulkan via `wgpu` and automatically falls back to Windows' built-in DirectX 12 software renderer (Microsoft Basic Render Driver / WARP) if no hardware GPU is available. If graphics initialization ever fails, `ohf-gui` displays an error dialog with the exact adapter details; check that Windows Update / GPU drivers are current.
+  - `ohf-gui` uses DirectX 12 with hardware OpenGL fallback via `wgpu` (deliberately excluding older Vulkan drivers that can crash on some Intel integrated GPUs) and automatically falls back to Windows' built-in DirectX 12 software renderer (Microsoft Basic Render Driver / WARP) if no hardware GPU is available. If graphics initialization ever fails, `ohf-gui` displays an error dialog with the exact adapter details; check that Windows Update / GPU drivers are current. For ultra-low-overhead operation without a GPU, run **`ohf-tui.exe --local`** from the Start Menu (**open-hf-2800 Terminal UI (TUI)**) or PowerShell.
 - **Reporting issues:**
   - Click **Report** in the top-right corner of `ohf-gui` to export a privacy-safe diagnostics `.zip` bundle.
 

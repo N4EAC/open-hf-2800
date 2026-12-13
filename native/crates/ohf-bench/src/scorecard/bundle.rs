@@ -238,7 +238,18 @@ fn load_session_input_capped(
                         .get("rig_model")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
-                        .map(ToOwned::to_owned);
+                        .or_else(|| {
+                            v.get("cat_rig_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("link_status")
+                                .and_then(|ls| ls.get("cat_rig_name"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .map(|s| s.trim().to_owned());
                     hints.band_power = v
                         .get("band_power")
                         .and_then(Value::as_str)
