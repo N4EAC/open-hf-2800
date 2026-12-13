@@ -90,7 +90,8 @@ def build_native_binaries(crt_static: bool = True) -> tuple[Path, Path, Path]:
     if crt_static:
         existing = env.get("RUSTFLAGS", "").strip()
         flag = "-C target-feature=+crt-static"
-        env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
+        if flag not in existing:
+            env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
     run(
         ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd"],
         cwd=REPO_ROOT / "native",

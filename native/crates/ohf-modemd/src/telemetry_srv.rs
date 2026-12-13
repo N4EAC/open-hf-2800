@@ -375,6 +375,15 @@ impl OhftTelemetryServer {
         let mut fft_in = vec![0.0_f32; n];
         let idle_bins = vec![dbfs_to_u8(-110.0); inner.n_bins];
         let mut last_audio = Instant::now() - Duration::from_secs(1);
+        // Persistent RX hop accumulator + pacing clock across audio callbacks (#52).
+        // Without cross-block accumulation, 2400-sample (50 ms) blocks always emit >=20 Hz
+        // even when configured for 15 Hz, and multi-block DAX/backlog bursts emit frames
+        // <1 ms apart (inflating measured FPS to 800-2000 fps).
+        let mut rx_since_emit: usize = 0;
+        let mut rx_sum_sq: f64 = 0.0;
+        let mut rx_peak: f32 = 0.0;
+        let mut rx_meter_n: usize = 0;
+        let mut last_rx_emit: Option<Instant> = None;
 
         while inner.running.load(Ordering::Relaxed) {
             let item = {
@@ -415,13 +424,136 @@ impl OhftTelemetryServer {
             let fps = inner.fps.load(Ordering::Relaxed).max(15) as f64;
             let hop = (((inner.fs_hz as f64) / fps).round() as usize).max(200);
             let n_total = samples.len();
-            let pace_rx = !is_tx && n_total <= 4800;
-            let chunk_budget_sec = (n_total as f64) / (inner.fs_hz as f64);
+
+            if !is_tx {
+                let min_emit_interval = Duration::from_secs_f64(0.90 / fps);
+                let mut pos = 0usize;
+                while pos < n_total && inner.running.load(Ordering::Relaxed) {
+                    let need = hop.saturating_sub(rx_since_emit).max(1);
+                    let end = (pos + need).min(n_total);
+                    let seg = &samples[pos..end];
+                    let m = seg.len();
+                    if m >= n {
+                        ring.copy_from_slice(&seg[m - n..]);
+                    } else {
+                        ring.copy_within(m.., 0);
+                        ring[n - m..].copy_from_slice(seg);
+                    }
+                    for &s in seg {
+                        let a = s.abs();
+                        if a > rx_peak {
+                            rx_peak = a;
+                        }
+                        rx_sum_sq += (s as f64) * (s as f64);
+                    }
+                    rx_meter_n += m;
+                    rx_since_emit += m;
+                    pos = end;
+
+                    if rx_since_emit < hop {
+                        continue;
+                    }
+                    rx_since_emit = 0;
+
+                    // If a large RX backlog accumulated during a CPU stall, skip redundant
+                    // FFT emissions so we catch up to real time without firing an unpaced burst.
+                    let backlog_len = inner.pending_audio.lock().unwrap().len();
+                    if backlog_len > 6 {
+                        rx_sum_sq = 0.0;
+                        rx_peak = 0.0;
+                        rx_meter_n = 0;
+                        continue;
+                    }
+
+                    // Pace consecutive RX emissions when multi-block buffers arrive together
+                    // (e.g. FlexRadio DAX WASAPI 100-200 ms bursts) so the waterfall scrolls
+                    // smoothly at the requested FPS instead of bursting <1 ms apart.
+                    if let Some(prev) = last_rx_emit {
+                        if let Some(rem) = min_emit_interval.checked_sub(prev.elapsed()) {
+                            let deadline = Instant::now() + rem;
+                            while inner.running.load(Ordering::Relaxed) {
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                // Abort wait early if TX audio preempts RX.
+                                if inner
+                                    .pending_audio
+                                    .lock()
+                                    .unwrap()
+                                    .front()
+                                    .is_some_and(|(_, tx)| *tx)
+                                {
+                                    break;
+                                }
+                                thread::sleep((deadline - now).min(Duration::from_millis(8)));
+                            }
+                            if !inner.running.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+
+                    let rms = if rx_meter_n > 0 {
+                        (rx_sum_sq / (rx_meter_n as f64)).sqrt() as f32
+                    } else {
+                        0.0
+                    };
+                    let pk = rx_peak;
+                    rx_sum_sq = 0.0;
+                    rx_peak = 0.0;
+                    rx_meter_n = 0;
+
+                    for i in 0..n {
+                        fft_in[i] = ring[i] * win[i];
+                    }
+                    let _ = fft.process_with_scratch(&mut fft_in, &mut spec, &mut scratch);
+                    let mut bins = Vec::with_capacity(inner.n_bins);
+                    for c in spec.iter().take(inner.n_bins) {
+                        let mag = (c.re * c.re + c.im * c.im).sqrt() * win_scale;
+                        let db = 20.0 * mag.max(1e-6).log10();
+                        bins.push(dbfs_to_u8(db));
+                    }
+
+                    let mut flags = inner.state_flags_fn.as_ref().map_or(0, |f| f());
+                    if pk >= 0.96 {
+                        flags |= state_flags::RX_CLIP;
+                    }
+                    let rms_db = 20.0 * rms.max(1e-6).log10();
+                    let peak_db = 20.0 * pk.max(1e-6).log10();
+                    let ts_us = inner.now_us();
+                    last_audio = Instant::now();
+                    last_rx_emit = Some(last_audio);
+                    inner.broadcast(
+                        subscribe_mask::FFT_ROW,
+                        TelemetryFrame::FftRow(FftRow {
+                            ts_us,
+                            fs_hz: inner.fs_hz,
+                            fft_size: inner.fft_size as u16,
+                            bin_start: 0,
+                            state_flags: flags,
+                            rx_rms_dbfs: rms_db,
+                            rx_peak_dbfs: peak_db,
+                            tx_rms_dbfs: -120.0,
+                            bins,
+                        }),
+                    );
+                }
+                continue;
+            }
+
+            // TX audio path: reset RX hop accumulator so next RX starts clean.
+            rx_since_emit = 0;
+            rx_sum_sq = 0.0;
+            rx_peak = 0.0;
+            rx_meter_n = 0;
+            last_rx_emit = None;
+
             let chunk_t0 = Instant::now();
             let mut pos = 0usize;
 
             while pos < n_total && inner.running.load(Ordering::Relaxed) {
-                if is_tx {
+                {
                     let q = inner.pending_audio.lock().unwrap();
                     if q.front().is_some_and(|(_, tx)| !*tx) {
                         break;
@@ -462,19 +594,9 @@ impl OhftTelemetryServer {
                     bins.push(dbfs_to_u8(db));
                 }
 
-                let mut flags = inner.state_flags_fn.as_ref().map_or(0, |f| f());
-                if is_tx {
-                    flags |= state_flags::PTT;
-                }
-                if !is_tx && pk >= 0.96 {
-                    flags |= state_flags::RX_CLIP;
-                }
+                let flags = inner.state_flags_fn.as_ref().map_or(0, |f| f()) | state_flags::PTT;
                 let rms_db = 20.0 * rms.max(1e-6).log10();
                 let peak_db = 20.0 * pk.max(1e-6).log10();
-                let rx_rms = if is_tx { -120.0 } else { rms_db };
-                let rx_peak = if is_tx { -120.0 } else { peak_db };
-                let tx_rms = if is_tx { rms_db } else { -120.0 };
-                let tx_peak = if is_tx { peak_db } else { -120.0 };
                 let ts_us = inner.now_us();
 
                 last_audio = Instant::now();
@@ -486,50 +608,33 @@ impl OhftTelemetryServer {
                         fft_size: inner.fft_size as u16,
                         bin_start: 0,
                         state_flags: flags,
-                        rx_rms_dbfs: rx_rms,
-                        rx_peak_dbfs: rx_peak,
-                        tx_rms_dbfs: tx_rms,
+                        rx_rms_dbfs: -120.0,
+                        rx_peak_dbfs: -120.0,
+                        tx_rms_dbfs: rms_db,
                         bins,
                     }),
                 );
-                if is_tx {
-                    inner.broadcast(
-                        subscribe_mask::AUDIO_METER,
-                        TelemetryFrame::AudioMeter(AudioMeter {
-                            ts_us,
-                            rx_rms_dbfs: rx_rms,
-                            rx_peak_dbfs: rx_peak,
-                            tx_rms_dbfs: tx_rms,
-                            tx_peak_dbfs: tx_peak,
-                            state_flags: flags,
-                        }),
-                    );
-                }
+                inner.broadcast(
+                    subscribe_mask::AUDIO_METER,
+                    TelemetryFrame::AudioMeter(AudioMeter {
+                        ts_us,
+                        rx_rms_dbfs: -120.0,
+                        rx_peak_dbfs: -120.0,
+                        tx_rms_dbfs: rms_db,
+                        tx_peak_dbfs: peak_db,
+                        state_flags: flags,
+                    }),
+                );
 
                 pos = end;
                 if pos < n_total {
-                    if is_tx {
-                        let target_sec = (pos as f64) / (inner.fs_hz as f64);
-                        let rem = target_sec - chunk_t0.elapsed().as_secs_f64();
-                        if rem > 0.001 {
-                            let q = inner.pending_audio.lock().unwrap();
-                            let _ = inner
-                                .pending_cv
-                                .wait_timeout(q, Duration::from_secs_f64(rem));
-                        }
-                    } else if pace_rx {
-                        let has_backlog = !inner.pending_audio.lock().unwrap().is_empty();
-                        if !has_backlog {
-                            let target_sec = ((pos as f64) / (inner.fs_hz as f64))
-                                .min((chunk_budget_sec - 0.004).max(0.0));
-                            let rem = target_sec - chunk_t0.elapsed().as_secs_f64();
-                            if rem > 0.002 {
-                                let q = inner.pending_audio.lock().unwrap();
-                                let _ = inner
-                                    .pending_cv
-                                    .wait_timeout(q, Duration::from_secs_f64(rem));
-                            }
-                        }
+                    let target_sec = (pos as f64) / (inner.fs_hz as f64);
+                    let rem = target_sec - chunk_t0.elapsed().as_secs_f64();
+                    if rem > 0.001 {
+                        let q = inner.pending_audio.lock().unwrap();
+                        let _ = inner
+                            .pending_cv
+                            .wait_timeout(q, Duration::from_secs_f64(rem));
                     }
                 }
             }
@@ -573,6 +678,47 @@ mod tests {
             }
         }
         assert_eq!(received, 3);
+        drop(s);
+        srv.stop();
+    }
+
+    #[test]
+    fn rx_fft_accumulates_hop_and_paces_multi_block_bursts_at_15hz() {
+        let srv = OhftTelemetryServer::start("127.0.0.1", 0, 15, None).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", srv.bound_port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Wait until subscriber is registered before pushing audio.
+        let reg_deadline = Instant::now() + Duration::from_secs(2);
+        while srv.inner.subs.lock().unwrap().is_empty() && Instant::now() < reg_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Push 4 back-to-back 2400-sample (50 ms) RX blocks = 200 ms total audio,
+        // mirroring a FlexRadio DAX multi-block WASAPI burst (#52).
+        // At 15 Hz (hop = 3200 samples), 9600 samples must yield exactly 3 FftRows
+        // spaced >= ~50 ms apart rather than 4 unpaced rows <1 ms apart.
+        let blk = vec![0.05_f64; 2400];
+        for _ in 0..4 {
+            srv.push_audio(&blk, false);
+        }
+
+        let mut timestamps = Vec::new();
+        while timestamps.len() < 3 {
+            let (_seq, _flags, frame) = TelemetryFrame::read_from(&mut s).unwrap();
+            if let TelemetryFrame::FftRow(row) = frame {
+                // Skip any idle keepalive row emitted before the real audio burst.
+                if row.rx_rms_dbfs > -60.0 {
+                    timestamps.push(row.ts_us);
+                }
+            }
+        }
+        assert_eq!(timestamps.len(), 3);
+        let dt1_ms = (timestamps[1].saturating_sub(timestamps[0])) as f64 / 1000.0;
+        let dt2_ms = (timestamps[2].saturating_sub(timestamps[1])) as f64 / 1000.0;
+        assert!(
+            dt1_ms >= 45.0 && dt2_ms >= 45.0,
+            "expected paced ~60 ms spacing at 15 Hz, got dt1={dt1_ms:.2} ms dt2={dt2_ms:.2} ms"
+        );
         drop(s);
         srv.stop();
     }
