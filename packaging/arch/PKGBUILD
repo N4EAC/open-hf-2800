@@ -26,7 +26,9 @@ optdepends=(
   'pat: Winlink email client integration via built-in VARA-compatible TNC shim'
 )
 backup=('etc/open-hf-2800/modemd.env')
-options=('!lto')
+# Disable LTO and makepkg's default `debug` (`DEBUG_RUSTFLAGS="-C debuginfo=2"`),
+# which doubles Rust release compile time and produces a `-debug` package we do not ship.
+options=('!lto' '!debug')
 # Build from the signed-off release tag in git (makepkg checks out exactly that tag; VCS sources
 # use SKIP by convention). packaging/arch/build_arch.py swaps in a local tarball + real sha256.
 _srcdir="${pkgname}"
