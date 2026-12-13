@@ -1093,8 +1093,11 @@ impl OhfGuiApp {
 
         // Split: Left = Chat (65%), Right = Resumable Files & Auto-Inbox (35%)
         let avail = ui.available_width();
-        let file_w = (avail * 0.34).clamp(240.0, 380.0);
-        let chat_w = (avail - file_w - 12.0).max(260.0);
+        let gap = ui.spacing().item_spacing.x;
+        let file_w = (avail * 0.34)
+            .clamp(240.0, 380.0)
+            .min((avail - gap - 260.0).max(200.0));
+        let chat_w = (avail - file_w - gap).max(240.0);
         // TX queue panel goes in first, docked at the bottom, so the columns get only the space left over.
         self.show_tx_queues_bottom(ui, "chat");
 
@@ -1122,11 +1125,12 @@ impl OhfGuiApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let can_stream_chat = daemon_connected && is_conn;
+                                        let send_reserve = 58.0 + ui.spacing().item_spacing.x;
                                         let resp = ui.add_enabled(
                                             can_stream_chat,
                                             egui::TextEdit::singleline(&mut self.chat_input)
                                                 .id(egui::Id::unique("chat_send_input"))
-                                                .desired_width((chat_w - 70.0).max(120.0))
+                                                .desired_width((ui.available_width() - send_reserve).max(120.0))
                                                 .hint_text(if can_stream_chat {
                                                     "Type UTF-8 / emoji message (URGENT Stream #1)..."
                                                 } else {
@@ -1237,8 +1241,6 @@ impl OhfGuiApp {
                         },
                     );
 
-                    ui.add_space(6.0);
-
                     // FILES & INBOX COLUMN
                     ui.allocate_ui_with_layout(
                         egui::vec2(file_w, body_h),
@@ -1290,9 +1292,10 @@ impl OhfGuiApp {
                 });
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
+                    let send_reserve = 58.0 + ui.spacing().item_spacing.x;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.file_path_input)
-                            .desired_width((file_w - 60.0).max(110.0))
+                            .desired_width((ui.available_width() - send_reserve).max(90.0))
                             .hint_text("Or paste file path..."),
                     );
                     if ui
@@ -1604,8 +1607,9 @@ impl OhfGuiApp {
 
         // Split: Left = Heard Stations (click to work), Right = Live Overheard QSO Feed + ADIF Log
         let avail = ui.available_width();
-        let left_w = (avail * 0.48).max(260.0);
-        let right_w = (avail - left_w - 10.0).max(240.0);
+        let gap = ui.spacing().item_spacing.x;
+        let left_w = ((avail - gap) * 0.48).max(240.0);
+        let right_w = (avail - left_w - gap).max(200.0);
         self.show_tx_queues_bottom(ui, "rapid");
 
         egui::CentralPanel::default()
@@ -1695,8 +1699,6 @@ impl OhfGuiApp {
                     });
                         },
                     );
-
-                    ui.add_space(6.0);
 
                     ui.allocate_ui_with_layout(
                         egui::vec2(right_w, h),
@@ -4107,6 +4109,59 @@ mod pending_tx_ui_tests {
                 assert!(
                     send_rect.bottom() <= txq_rect.top() + 0.5,
                     "expanded={expanded} tab_height={tab_height}: Send box ({send_rect:?}) overlaps Pending TX/Sent panel ({txq_rect:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn right_edge_controls_fit_inside_window_at_min_and_default_widths() {
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                crate::demo_seed::seed_demo_state(&mut st);
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            for tab in [ActiveTab::ChatFiles, ActiveTab::RapidQso] {
+                app.tab = tab;
+                let mut max_right = 0.0_f32;
+                let mut panel_right = win_w;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(win_w, 820.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        app.show_top_hud(ui);
+                        let resp = egui::CentralPanel::default().show(ui, |ui| {
+                            let avail_right = ui.max_rect().right();
+                            crate::rf_deck::show_rf_deck(ui, &app.ctrl, app.deck_height);
+                            ui.separator();
+                            match app.tab {
+                                ActiveTab::ChatFiles => app.show_chat_files_tab(ui),
+                                ActiveTab::RapidQso => app.show_rapid_qso_tab(ui),
+                                _ => {}
+                            }
+                            (ui.min_rect().right(), avail_right)
+                        });
+                        max_right = resp.inner.0;
+                        panel_right = resp.inner.1;
+                    });
+                    out.textures_delta.clear();
+                }
+                assert!(
+                    max_right <= panel_right + 0.5,
+                    "tab={tab:?} win_w={win_w}: content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
                 );
             }
         }
