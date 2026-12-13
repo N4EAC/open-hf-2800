@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-12, after Claude's review of the v0.5.1 cross-platform updater (`0e73c14`, `c2bc44c` on `feat/v0.5.1-cross-platform-updater`) and the fixes in `7675172`.
+Last updated 2026-12-13, after Claude's review of `ohf-tui` (PR #51, `238aa65` on `feat/v0.5.1-ohf-tui`) and the fixes in `5039588` and `dea5720`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -239,8 +239,48 @@ Reviewed `0e73c14` (one-click updater for Linux AppImage/.deb/Arch/tarball and m
 - Any apply step that runs after `before_replace()` must either relaunch or put the modem back.
 - Relaunch only after the old process has exited.
 
+## `ohf-tui` terminal UI (PR #51, `feat/v0.5.1-ohf-tui`) — review results
+
+Reviewed `238aa65` (Claude, 2026-12-13) against Gemini's focus list: terminal and signal lifecycle, config and CLI semantics, slash commands and keyboard UX, and the parity contract plus 5-platform packaging. Fixes are in `5039588` (blocking) and `dea5720` (minor).
+
+**Verified correct:**
+- `TerminalGuard` restores raw mode and the alternate screen on normal exit and on early `?` returns. SIGTERM/SIGHUP (via `ctrlc`'s `termination` feature) stop the loop cleanly, and Ctrl+C arrives as a key in raw mode and quits.
+- Command-line editing is UTF-8 safe (`prev_char_boundary` / `next_char_boundary`); `/file`, `/qsy`, `/cq` and `/diag` slice only after ASCII command names.
+- `/qsy` absolute, band and `+/-` offset parsing; `parse_qsy_input_hz` moved into `ohf-app` unchanged.
+- Packaging: AppImage `AppRun --tui`, the Inno shortcut (`ohf-tui.exe --local`), macOS `codesign --deep` (covers the extra binary in `Contents/MacOS`), and .deb/Arch contents with CI `--help` checks.
+- The heard list (`BTreeMap`) iterates in the same order in `ui.rs` and `app.rs`, so the selected row is the station Enter connects to.
+
+**Fixed — blocking (`5039588`, with tests):**
+1. **Quitting the TUI shut down the remote daemon (important).** `AppController::drop` → `stop_or_disconnect()` sent `ControlCmd::Shutdown` on any connection. `ohf-modemd` honours SHUTDOWN in every mode, and the systemd unit only restarts on failure, so pressing `q` in an SSH session to a headless Pi took the station off air. Setup save/reconnect and in-app updates did the same. `stop_or_disconnect` now sends SHUTDOWN only when this client supervises the daemon; a remote attach just closes the connection. This also changes `ohf-gui` in Remote mode. Test: `remote_attach_never_sends_shutdown_on_reconnect_or_exit`.
+2. **CLI attach overrides were written into the shared profile (important).** Without `--local`, `apply_to_config` forces Remote and the default host/ports, and Setup save wrote that to the `client.toml` that `ohf-gui` shares, so the GUI next started in Remote mode against 127.0.0.1. `main` now records `ConnSettings` as loaded from disk; Setup save writes those back unless the operator changed that field on the Setup tab (`ConnEdits`), then restores the live session values for the reconnect. Test: `save_keeps_profile_attach_settings_unless_edited_in_setup`.
+3. **Updating from the TUI relaunched the GUI, or a TUI that could not get the terminal back (important).** The relaunch paths were GUI-only (AppImage without `--tui`, `app_dir/ohf-gui`, `open -a`, Inno `/relaunch=1` → `ohf-gui.exe`), and on .deb/Arch the detached helper started `ohf-tui` as a background job after the shell had taken the terminal back. New `AppController::set_update_relaunch(bool)` (default `true`) is passed to `apply_verified_update(.., relaunch, ..)`. With `false` the update applies, nothing restarts (no relaunch helper, no `/relaunch=1`, `OHF_UPDATER_SKIP_RELAUNCH=1` for the macOS swap helper), and the detail says to start the program again. `ohf-tui` turns it off, exits on `update_restart_requested`, and prints the detail after restoring the terminal. Tests: `tarball_update_without_relaunch_applies_and_asks_user_to_restart`, `inno_args_add_relaunch_only_when_requested`.
+4. **Newest chat/log lines hidden when earlier lines wrapped (important).** Scroll limits counted logical lines while the paragraphs wrap. `scroll_top_for_bottom_offset` now uses `Paragraph::line_count` (ratatui feature `unstable-rendered-line-info`; no `Cargo.lock` change). Test: `newest_chat_message_stays_visible_when_long_messages_wrap`.
+
+**Fixed — minor (`dea5720`, with tests):**
+5. **One keystroke could key PTT, install an update or drop a link.** On the Setup tab, `t` and `u` (when an update is available) now need a second press within 3 s (`CONFIRM_WINDOW`), and so does `s` / Ctrl+S while a link is up. Any other key cancels. Test: `radio_affecting_setup_keys_need_a_second_press`.
+6. **Diagnostics export held the `AppState` and daemon-log locks during the zip write.** `ohf-app` now splits it into `capture_diagnostics_snapshot` (under the locks) and `write_diagnostics_bundle` (no locks); `export_diagnostics_bundle_to` combines the two, so `ohf-gui` behaves as before. The TUI uses `commands::export_diagnostics_unlocked`. The write still runs on the TUI's input thread, but telemetry threads no longer stall behind it. Covered by the existing `diagnostics_bundle_packs_json_logs_and_wavs`.
+7. **A background-thread panic left the TUI drawing into a restored terminal.** The panic hook now restores the terminal only for a panic on the main (UI) thread. No automated test.
+8. **Input line.** The cursor uses display width (emoji/CJK count 2 columns), the line scrolls horizontally to keep the cursor visible (`input_view`), and unbound Ctrl/Alt chords (Ctrl+W, Ctrl+U) no longer type their letter in Command or Setup-edit mode. Tests: `input_view_tracks_display_width_and_scrolls_to_the_cursor`, `unbound_ctrl_and_alt_chords_do_not_type_letters`.
+9. **CQ without a callsign.** `/cq`, `/autocq start` and the Rapid QSO `c`/`a` keys refuse to transmit while the callsign is blank or the `N0CALL` placeholder. The `c`/`a` keys previously dropped error outcomes; they now show them. Test: `cq_and_autocq_refuse_to_transmit_without_a_callsign`.
+10. **Flaky test found while verifying.** In `tui_attaches_remotely_receives_status_and_ohft_and_dispatches_commands` (from `238aa65`), the fake daemon stopped reading at ABORT. `set_freq_hz` and `abort_link` send from different threads, so ABORT sometimes arrived first and SET_FREQ was never read (about 1 run in 8). The fake now reads until it has seen both; 25 runs in a row passed.
+
+**Status after the fixes:** workspace clippy clean on `random` (`--all-targets --locked -- -D warnings`); 251/251 workspace tests pass on `random` (`--release --locked`). Fixes 1, 4, 5, 8 (Ctrl chords) and 9 were each checked by undoing the fix and confirming the test fails. Only Linux was built; the Windows and macOS parts of fix 3 are checked by CI only.
+
+**Open items:**
+1. **Update relaunch on Windows from the TUI:** with `/relaunch=1` dropped, the installer runs silently after the TUI exits. Check on a real install that `/CLOSEAPPLICATIONS` doesn't stall on a console window, and that the printed message appears before the terminal closes when launched from the Start Menu shortcut.
+2. **`render()` still holds the state and daemon-log locks for each draw.** That is short, but with large chat histories, consider snapshotting the few fields each tab needs.
+3. **End-to-end checks before tagging** (Jason): `ohf-tui` over SSH against the Pi's systemd service (attach, chat, `/qsy`, quit; the service must keep running), and `ohf-tui --local` on Windows from the Start Menu shortcut.
+
+**Patterns to keep for future frontend work:**
+- A client may only shut down a daemon it spawned.
+- Session-only CLI overrides must never reach a saved profile.
+- Anything that restarts the program must know which frontend it is restarting, and a terminal program can't be relaunched by a detached helper.
+- Scroll limits must count rendered (wrapped) rows.
+- Single keys that transmit, install or drop a link need a confirmation.
+
 ## Ground rules that apply to all of the above
 
+- **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
 - Keep Rust and Python behaviour identical unless a difference is deliberate; if it is, comment it in both places and record it here.
 - Every fix gets a regression test that fails without the fix.
 - Before calling an item done: run `test --workspace` and workspace clippy on `random`; run the Python suites `test_phase3.py`, `test_wave1_safety_compliance.py`, `test_wave2_l2_reliability.py`, `test_wave4_l2_v2.py`, `test_header_consistency.py`, `test_m2_review_hardening.py` and `test_m3_review_hardening.py` locally; and sync `Cargo.lock` if dependencies changed.

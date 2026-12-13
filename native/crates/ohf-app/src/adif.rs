@@ -45,6 +45,72 @@ pub fn freq_to_band(freq_hz: f64) -> &'static str {
     }
 }
 
+/// Primary calling-frequency quick presets shared by `ohf-gui` and `ohf-tui`.
+pub const CALLING_BAND_PRESETS: [(&str, f64); 4] = [
+    ("40m", 7_088_000.0),
+    ("30m N", 10_133_000.0),
+    ("20m", 14_115_000.0),
+    ("10m", 28_110_000.0),
+];
+
+/// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
+pub fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ',')
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let band_hz = match clean.as_str() {
+        "160m" => Some(1_842_000.0),
+        "80m" => Some(3_581_000.0),
+        "60m" | "60m3" | "60mch3" => Some(5_357_000.0),
+        "60m1" | "60mch1" => Some(5_330_500.0),
+        "60m2" | "60mch2" => Some(5_346_500.0),
+        "60m4" | "60mch4" => Some(5_371_500.0),
+        "60m5" | "60mch5" => Some(5_403_500.0),
+        "40m" => Some(7_088_000.0),
+        "30m" | "30mn" => Some(10_133_000.0),
+        "20m" => Some(14_115_000.0),
+        "17m" => Some(18_106_000.0),
+        "15m" => Some(21_115_000.0),
+        "12m" => Some(24_926_000.0),
+        "10m" => Some(28_110_000.0),
+        "6m" => Some(50_320_000.0),
+        _ => None,
+    };
+    if band_hz.is_some() {
+        return band_hz;
+    }
+    let (num_s, explicit_mult) = if let Some(s) = clean.strip_suffix("mhz") {
+        (s, Some(1e6))
+    } else if let Some(s) = clean.strip_suffix("khz") {
+        (s, Some(1e3))
+    } else if let Some(s) = clean.strip_suffix("hz") {
+        (s, Some(1.0))
+    } else {
+        (clean.as_str(), None)
+    };
+    let val: f64 = num_s.parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let hz = match explicit_mult {
+        Some(m) => val * m,
+        None if val < 1_500.0 => val * 1e6,
+        None if val < 1_500_000.0 => val * 1e3,
+        None => val,
+    };
+    if (100_000.0..=1_500_000_000.0).contains(&hz) {
+        Some(hz)
+    } else {
+        None
+    }
+}
+
 impl QsoLogEntry {
     pub fn format_adif_record(&self) -> String {
         let mut s = String::new();

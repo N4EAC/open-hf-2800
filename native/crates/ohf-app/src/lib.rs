@@ -6,13 +6,15 @@ pub mod client;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod parity;
 pub mod qsl;
 pub mod state;
 pub mod supervisor;
 pub mod updater;
 pub mod waterfall;
 
-pub use adif::{freq_to_band, QsoLogEntry};
+pub use adif::{freq_to_band, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS};
+pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
 pub use coaching::{
     compute_passband_edges, if_rolloff_shape, summarize_channel_health, ChannelHealthSummary,
     CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
@@ -20,9 +22,10 @@ pub use coaching::{
 };
 pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind};
 pub use diagnostics::{
-    build_github_issue_url, build_mailto_url, export_diagnostics_bundle,
-    export_diagnostics_bundle_to, format_plain_summary, DiagnosticReportInput, ExportedBundle,
-    ReportKind, DEFAULT_REPORT_EMAIL,
+    build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
+    export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
+    reports_dir, write_diagnostics_bundle, DiagnosticReportInput, DiagnosticsSnapshot,
+    ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
 };
 pub use qsl::{
     build_qsl_context, ensure_qsl_templates_seeded, import_qsl_template, list_qsl_templates,

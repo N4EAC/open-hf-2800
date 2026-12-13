@@ -84,7 +84,7 @@ pub struct ExportedBundle {
     pub wav_count: usize,
 }
 
-fn reports_dir() -> PathBuf {
+pub fn reports_dir() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800") {
         dirs.data_local_dir().join("reports")
     } else {
@@ -153,21 +153,30 @@ pub fn export_diagnostics_bundle_to(
     daemon_logs: &VecDeque<String>,
     input: &DiagnosticReportInput,
 ) -> Result<ExportedBundle, std::io::Error> {
-    fs::create_dir_all(out_dir)?;
+    let snap = capture_diagnostics_snapshot(state, daemon_logs, input);
+    write_diagnostics_bundle(out_dir, &snap, input)
+}
+
+/// Everything a diagnostics bundle needs from live state, captured cheaply so the caller can
+/// release the `AppState` / daemon-log locks before the (slow) zip write with session logs
+/// and WAVs. Pair with [`write_diagnostics_bundle`].
+#[derive(Debug, Clone)]
+pub struct DiagnosticsSnapshot {
+    generated: chrono::DateTime<Utc>,
+    call_tok: String,
+    report: serde_json::Value,
+    daemon_logs: Vec<String>,
+    log_dir: String,
+}
+
+/// Capture a [`DiagnosticsSnapshot`] while holding the state and log locks.
+pub fn capture_diagnostics_snapshot(
+    state: &AppState,
+    daemon_logs: &VecDeque<String>,
+    input: &DiagnosticReportInput,
+) -> DiagnosticsSnapshot {
     let now = Utc::now();
-    let call_tok = sanitize_filename_token(&state.config.callsign);
-    let zip_name = format!(
-        "ohf-report-{}-{}.zip",
-        call_tok,
-        now.format("%Y%m%d_%H%M%SZ")
-    );
-    let zip_path = out_dir.join(zip_name);
-
-    let file = File::create(&zip_path)?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-    // 1. Structured report.json (privacy-safe: no tokens/credentials, no arbitrary user paths)
+    // Structured report.json (privacy-safe: no tokens/credentials, no arbitrary user paths)
     let coaching_snap = state.coaching.snapshot(Instant::now());
     let channel_health = state.link_status.as_ref().map(summarize_channel_health);
     let efficiency_line = state
@@ -209,17 +218,45 @@ pub fn export_diagnostics_bundle_to(
         "gpu_adapter": state.gpu_adapter_info,
         "gpu_is_software": state.gpu_is_software,
     });
-    let report_json = serde_json::to_vec_pretty(&report)
+    DiagnosticsSnapshot {
+        generated: now,
+        call_tok: sanitize_filename_token(&state.config.callsign),
+        report,
+        daemon_logs: daemon_logs.iter().cloned().collect(),
+        log_dir: state.config.log_dir.trim().to_owned(),
+    }
+}
+
+/// Write a diagnostics `.zip` from a snapshot; needs no locks.
+pub fn write_diagnostics_bundle(
+    out_dir: &Path,
+    snap: &DiagnosticsSnapshot,
+    input: &DiagnosticReportInput,
+) -> Result<ExportedBundle, std::io::Error> {
+    fs::create_dir_all(out_dir)?;
+    let zip_name = format!(
+        "ohf-report-{}-{}.zip",
+        snap.call_tok,
+        snap.generated.format("%Y%m%d_%H%M%SZ")
+    );
+    let zip_path = out_dir.join(zip_name);
+
+    let file = File::create(&zip_path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    // 1. report.json
+    let report_json = serde_json::to_vec_pretty(&snap.report)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     zip.start_file("report.json", opts)
         .map_err(std::io::Error::other)?;
     zip.write_all(&report_json)?;
 
     // 2. Live daemon stdout/stderr tail
-    if !daemon_logs.is_empty() {
+    if !snap.daemon_logs.is_empty() {
         zip.start_file("daemon.log", opts)
             .map_err(std::io::Error::other)?;
-        for line in daemon_logs {
+        for line in &snap.daemon_logs {
             zip.write_all(line.as_bytes())?;
             zip.write_all(b"\n")?;
         }
@@ -228,8 +265,8 @@ pub fn export_diagnostics_bundle_to(
     // 3. Recent UTC JSONL session logs & optional failed burst WAVs
     let mut jsonl_count = 0usize;
     let mut wav_count = 0usize;
-    if !state.config.log_dir.trim().is_empty() {
-        let log_dir = Path::new(state.config.log_dir.trim());
+    if !snap.log_dir.is_empty() {
+        let log_dir = Path::new(&snap.log_dir);
         for log_p in newest_files(log_dir, "jsonl", MAX_JSONL_LOGS, Some(5_000_000)) {
             if let Ok(bytes) = fs::read(&log_p) {
                 let fname = log_p

@@ -76,6 +76,7 @@ def run_checked(cmd: list[str], cwd: Path | None = None) -> subprocess.Completed
 def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
     required = (
         "ohf-gui.exe",
+        "ohf-tui.exe",
         "ohf-modemd.exe",
         "hamlib/rigctld.exe",
         "hamlib/rigctl.exe",
@@ -115,6 +116,12 @@ def smoke_test_daemon_and_hamlib(app_dir: Path, run_supervised: bool = True) -> 
     help_res = run_checked([str(daemon), "--help"], cwd=app_dir)
     if "--list-audio" not in help_res.stdout:
         raise RuntimeError("ohf-modemd --help output missing expected options")
+
+    tui = app_dir / "ohf-tui.exe"
+    print("=== ohf-tui.exe --help ===", flush=True)
+    tui_help = run_checked([str(tui), "--help"], cwd=app_dir)
+    if "--local" not in tui_help.stdout or "--host" not in tui_help.stdout:
+        raise RuntimeError("ohf-tui --help output missing expected options")
 
     print("=== ohf-modemd.exe --list-audio ===", flush=True)
     run_checked([str(daemon), "--list-audio"], cwd=app_dir)

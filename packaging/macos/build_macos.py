@@ -45,13 +45,13 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def build_native_binaries() -> tuple[Path, Path]:
+def build_native_binaries() -> tuple[Path, Path, Path]:
     run(
-        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-modemd"],
+        ["cargo", "build", "--locked", "--release", "-p", "ohf-gui", "-p", "ohf-tui", "-p", "ohf-modemd"],
         cwd=REPO_ROOT / "native",
     )
     rel = REPO_ROOT / "native" / "target" / "release"
-    return rel / "ohf-gui", rel / "ohf-modemd"
+    return rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd"
 
 
 def generate_icns(png_path: Path, work_dir: Path, out_icns: Path) -> None:
@@ -69,6 +69,7 @@ def generate_icns(png_path: Path, work_dir: Path, out_icns: Path) -> None:
 
 def build_app_bundle(
     gui_bin: Path,
+    tui_bin: Path,
     daemon_bin: Path,
     version: str,
     work_dir: Path,
@@ -82,8 +83,10 @@ def build_app_bundle(
     res_dir.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(gui_bin, macos_dir / "ohf-gui")
+    shutil.copy2(tui_bin, macos_dir / "ohf-tui")
     shutil.copy2(daemon_bin, macos_dir / "ohf-modemd")
     os.chmod(macos_dir / "ohf-gui", 0o755)
+    os.chmod(macos_dir / "ohf-tui", 0o755)
     os.chmod(macos_dir / "ohf-modemd", 0o755)
 
     (macos_dir / "BUILD-VERSION.txt").write_text(version + "\n", encoding="utf-8")
@@ -155,6 +158,12 @@ def create_tar_gz(app_path: Path, out_tar: Path) -> Path:
 
 def smoke_test_app(app_path: Path) -> None:
     daemon = app_path / "Contents" / "MacOS" / "ohf-modemd"
+    tui = app_path / "Contents" / "MacOS" / "ohf-tui"
+    print("=== macOS bundle ohf-tui --help ===", flush=True)
+    tui_res = subprocess.run([str(tui), "--help"], capture_output=True, text=True, check=True)
+    if "--local" not in tui_res.stdout or "--host" not in tui_res.stdout:
+        raise RuntimeError("ohf-tui --help missing --local / --host")
+
     print("=== macOS bundle ohf-modemd --help ===", flush=True)
     res = subprocess.run([str(daemon), "--help"], capture_output=True, text=True, check=True)
     if "--list-audio" not in res.stdout:
@@ -226,11 +235,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.skip_build:
         rel = REPO_ROOT / "native" / "target" / "release"
-        gui_bin, daemon_bin = rel / "ohf-gui", rel / "ohf-modemd"
+        gui_bin, tui_bin, daemon_bin = rel / "ohf-gui", rel / "ohf-tui", rel / "ohf-modemd"
     else:
-        gui_bin, daemon_bin = build_native_binaries()
+        gui_bin, tui_bin, daemon_bin = build_native_binaries()
 
-    app_path = build_app_bundle(gui_bin, daemon_bin, version, work_dir, work_dir / "open-hf-2800.app")
+    app_path = build_app_bundle(gui_bin, tui_bin, daemon_bin, version, work_dir, work_dir / "open-hf-2800.app")
     stem = f"open-hf-2800-{version}-macos-arm64"
     dmg_path = create_dmg(app_path, work_dir, release_dir / f"{stem}.dmg")
     tar_path = create_tar_gz(app_path, release_dir / f"{stem}.tar.gz")
