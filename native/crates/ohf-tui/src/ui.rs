@@ -358,10 +358,9 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
         }
     }
 
-    let inner_h = chat_area.height.saturating_sub(2) as usize;
-    let total_lines = lines.len();
-    let max_scroll = total_lines.saturating_sub(inner_h) as u16;
-    let scroll_from_top = max_scroll.saturating_sub(app.chat_scroll_from_bottom.min(max_scroll));
+    let chat_body = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let scroll_from_top =
+        scroll_top_for_bottom_offset(&chat_body, chat_area, app.chat_scroll_from_bottom);
 
     let chat_title = if app.chat_scroll_from_bottom > 0 {
         format!(
@@ -371,14 +370,13 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
     } else {
         " Chat & Datagrams (i/Enter=type, /=cmd, j/k=scroll) ".into()
     };
-    let chat_widget = Paragraph::new(lines)
+    let chat_widget = chat_body
         .block(
             Block::default()
                 .title(chat_title)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan)),
         )
-        .wrap(Wrap { trim: false })
         .scroll((scroll_from_top, 0));
     frame.render_widget(chat_widget, chat_area);
 
@@ -778,17 +776,15 @@ fn render_queue_and_logs(
     } else {
         logs.iter().map(|s| Line::from(s.as_str())).collect()
     };
-    let inner_h = chunks[2].height.saturating_sub(2) as usize;
-    let max_scroll = log_lines.len().saturating_sub(inner_h) as u16;
-    let scroll_top = max_scroll.saturating_sub(app.logs_scroll_from_bottom.min(max_scroll));
-    let log_box = Paragraph::new(log_lines)
+    let log_body = Paragraph::new(log_lines).wrap(Wrap { trim: false });
+    let scroll_top = scroll_top_for_bottom_offset(&log_body, chunks[2], app.logs_scroll_from_bottom);
+    let log_box = log_body
         .block(
             Block::default()
                 .title(" Daemon Log Tail (PgUp/PgDn=scroll, End=latest) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray)),
         )
-        .wrap(Wrap { trim: false })
         .scroll((scroll_top, 0));
     frame.render_widget(log_box, chunks[2]);
 }
@@ -1093,6 +1089,17 @@ fn dbfs_to_percent(db: f32) -> u16 {
     (norm * 100.0).round() as u16
 }
 
+/// Top scroll offset that shows the bottom of a wrapped, fully bordered paragraph, moved up by
+/// `from_bottom` rows. Counts *wrapped* rows (not logical lines), so long messages that wrap
+/// never push the newest rows below the box.
+fn scroll_top_for_bottom_offset(body: &Paragraph<'_>, area: Rect, from_bottom: u16) -> u16 {
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let rows = body.line_count(inner_w);
+    let max_scroll = rows.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    max_scroll.saturating_sub(from_bottom.min(max_scroll))
+}
+
 fn downsample_spectrum(bins_db: &[f32], target_width: usize) -> Vec<u64> {
     if target_width == 0 || bins_db.is_empty() {
         return Vec::new();
@@ -1234,6 +1241,31 @@ mod tests {
             );
         }
         TuiApp::new(ctrl, true)
+    }
+
+    #[test]
+    fn newest_chat_message_stays_visible_when_long_messages_wrap() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::ChatFiles;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.chat.clear();
+            st.transfers.clear();
+            for i in 0..12 {
+                st.push_chat(
+                    "W7AW",
+                    format!("message {i}: {}", "long wrapped words ".repeat(12)),
+                    false,
+                    false,
+                );
+            }
+            st.push_chat("W7AW", "NEWEST-REPLY-MARKER", false, false);
+        }
+        let out = render_to_string(&app, 80, 24);
+        assert!(
+            out.contains("NEWEST-REPLY-MARKER"),
+            "newest chat line hidden below the box when earlier lines wrap:\n{out}"
+        );
     }
 
     #[test]

@@ -1027,6 +1027,9 @@ pub struct AppController {
     conn: Mutex<Option<Arc<OhfConnection>>>,
     auto_cq_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
+    /// Whether an applied update restarts this program automatically (true for `ohf-gui`).
+    /// Terminal frontends turn it off: a detached helper can't hand the user's terminal back.
+    update_relaunch: std::sync::atomic::AtomicBool,
 }
 
 impl AppController {
@@ -1045,6 +1048,7 @@ impl AppController {
             supervisor: Mutex::new(None),
             conn: Mutex::new(None),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
+            update_relaunch: std::sync::atomic::AtomicBool::new(true),
             wake_ui,
         }
     }
@@ -1245,6 +1249,10 @@ impl AppController {
             .ok()
             .and_then(|s| s.link_status.as_ref().map(|ls| ls.calibrating_tx))
             .unwrap_or(false);
+        // Only a daemon this client spawned is ours to shut down. A remote attach (e.g. a
+        // headless systemd ohf-modemd on a Pi) must survive the client exiting, saving
+        // settings and reconnecting, or applying an update.
+        let we_spawned_daemon = self.supervisor.lock().map(|s| s.is_some()).unwrap_or(false);
         if let Some(c) = self.conn.lock().unwrap().take() {
             if is_cal {
                 let _ = c.send_cmd(&ControlCmd::CalibrateTx {
@@ -1253,7 +1261,9 @@ impl AppController {
                     gain: None,
                 });
             }
-            let _ = c.send_cmd(&ControlCmd::Shutdown);
+            if we_spawned_daemon {
+                let _ = c.send_cmd(&ControlCmd::Shutdown);
+            }
             c.close();
         }
         if let Some(mut sup) = self.supervisor.lock().unwrap().take() {
@@ -2528,6 +2538,13 @@ impl AppController {
             .ok();
     }
 
+    /// Choose whether an applied update restarts this program automatically (default `true`).
+    /// Terminal frontends should pass `false` and tell the user to start them again.
+    pub fn set_update_relaunch(&self, relaunch: bool) {
+        self.update_relaunch
+            .store(relaunch, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Download, SHA-256 verify, and apply an available release update across Windows, Linux, and macOS.
     ///
     /// Stops any supervised `ohf-modemd` cleanly (unkeying PTT and releasing file locks) right
@@ -2617,11 +2634,15 @@ impl AppController {
                 // Remember whether we took the modem down, so a canceled or failed apply
                 // (pkexec dismissed, partial tarball replace, ...) can bring it back up.
                 let mut modem_stopped_was_active = None;
+                let relaunch = ctrl_c
+                    .update_relaunch
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let res = apply_verified_update(
                     &install_kind,
                     &ver,
                     &verified_path,
                     &stage_root,
+                    relaunch,
                     || {
                         let was_active = matches!(
                             ctrl_c.state.lock().unwrap().conn_state,

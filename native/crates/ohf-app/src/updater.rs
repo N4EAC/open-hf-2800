@@ -893,22 +893,30 @@ pub fn download_and_verify_release_asset(
 }
 
 /// Build the Inno Setup silent-upgrade arguments for an in-place Windows update.
-pub fn build_inno_upgrade_args(install_dir: &Path) -> Vec<String> {
-    vec![
+/// `relaunch` adds `/relaunch=1`, which makes the installer start `ohf-gui.exe` when done.
+pub fn build_inno_upgrade_args(install_dir: &Path, relaunch: bool) -> Vec<String> {
+    let mut args = vec![
         "/SP-".into(),
         "/SILENT".into(),
         "/CLOSEAPPLICATIONS".into(),
         "/FORCECLOSEAPPLICATIONS".into(),
         "/NORESTART".into(),
         format!("/DIR={}", install_dir.display()),
-        "/relaunch=1".into(),
-    ]
+    ];
+    if relaunch {
+        args.push("/relaunch=1".into());
+    }
+    args
 }
 
 /// Launch the verified Inno Setup installer so it upgrades in place and relaunches `ohf-gui.exe`.
 #[cfg(windows)]
-pub fn launch_windows_installer(installer_path: &Path, install_dir: &Path) -> Result<(), String> {
-    let args = build_inno_upgrade_args(install_dir);
+pub fn launch_windows_installer(
+    installer_path: &Path,
+    install_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
+    let args = build_inno_upgrade_args(install_dir, relaunch);
     Command::new(installer_path)
         .args(&args)
         .spawn()
@@ -917,7 +925,11 @@ pub fn launch_windows_installer(installer_path: &Path, install_dir: &Path) -> Re
 }
 
 #[cfg(not(windows))]
-pub fn launch_windows_installer(_installer_path: &Path, _install_dir: &Path) -> Result<(), String> {
+pub fn launch_windows_installer(
+    _installer_path: &Path,
+    _install_dir: &Path,
+    _relaunch: bool,
+) -> Result<(), String> {
     Err("In-place installer upgrade is only supported on Windows.".into())
 }
 
@@ -1154,6 +1166,26 @@ done
 exec "$@"
 "#;
 
+/// Relaunch `program` after this process exits when `relaunch` is set; otherwise do nothing.
+#[cfg(target_os = "linux")]
+fn maybe_relaunch_after_exit(relaunch: bool, program: &Path) -> Result<(), String> {
+    if relaunch {
+        spawn_relaunch_after_exit(program)
+    } else {
+        Ok(())
+    }
+}
+
+/// User-facing detail for an applied update, depending on whether it relaunches.
+#[cfg(target_os = "linux")]
+fn applied_detail(relaunch: bool, done: &str) -> String {
+    if relaunch {
+        format!("{done} — relaunching automatically.")
+    } else {
+        format!("{done} — this program will close; start it again to use the new version.")
+    }
+}
+
 /// Relaunch `program` once this process has exited, so the new instance never races the old
 /// one for config saves or audio/serial/PTT devices.
 #[cfg(target_os = "linux")]
@@ -1303,11 +1335,16 @@ fi
 ///
 /// `before_replace` is invoked right before replacing running binaries or launching an
 /// in-place installer so the caller can save config and cleanly stop/unkey `ohf-modemd`.
+///
+/// With `relaunch` false (terminal frontends such as `ohf-tui`, which a detached helper cannot
+/// bring back into the user's terminal), the update is applied the same way but nothing is
+/// restarted; the returned detail tells the user to start the program again.
 pub fn apply_verified_update<F>(
     install_kind: &InstallKind,
     version: &str,
     verified_file: &Path,
     stage_root: &Path,
+    relaunch: bool,
     mut before_replace: F,
 ) -> Result<ApplyUpdateResult, String>
 where
@@ -1316,11 +1353,17 @@ where
     match install_kind {
         InstallKind::WindowsInstaller { install_dir } => {
             before_replace();
-            launch_windows_installer(verified_file, install_dir)?;
+            launch_windows_installer(verified_file, install_dir, relaunch)?;
             Ok(ApplyUpdateResult::Relaunching {
-                detail: format!(
-                    "SHA-256 verified! Launching v{version} installer — open-hf-2800 will close and relaunch automatically."
-                ),
+                detail: if relaunch {
+                    format!(
+                        "SHA-256 verified! Launching v{version} installer — open-hf-2800 will close and relaunch automatically."
+                    )
+                } else {
+                    format!(
+                        "SHA-256 verified! Launching v{version} installer — this program will close; start it again once the installer finishes."
+                    )
+                },
             })
         }
         InstallKind::WindowsPortable { .. } => Ok(ApplyUpdateResult::ManualAction {
@@ -1349,12 +1392,13 @@ where
                 }
                 before_replace();
                 replace_appimage_in_place(verified_file, appimage_path)?;
-                spawn_relaunch_after_exit(appimage_path).map_err(|e| {
+                maybe_relaunch_after_exit(relaunch, appimage_path).map_err(|e| {
                     format!("Updated AppImage in place, but {e}. Start it again manually.")
                 })?;
                 Ok(ApplyUpdateResult::Relaunching {
-                    detail: format!(
-                        "SHA-256 verified! AppImage updated to v{version} — relaunching automatically."
+                    detail: applied_detail(
+                        relaunch,
+                        &format!("SHA-256 verified! AppImage updated to v{version}"),
                     ),
                 })
             }
@@ -1393,14 +1437,15 @@ where
                     .output()
                     .map_err(|e| format!("failed to launch pkexec: {e}"))?;
                 if out.status.success() {
-                    if let Err(e) = spawn_relaunch_after_exit(&relaunch_bin) {
+                    if let Err(e) = maybe_relaunch_after_exit(relaunch, &relaunch_bin) {
                         return Err(format!(
                             "Package upgraded to v{version}, but {e}. Start open-hf-2800 again manually."
                         ));
                     }
                     return Ok(ApplyUpdateResult::Relaunching {
-                        detail: format!(
-                            "Package upgraded to v{version} — relaunching open-hf-2800 automatically."
+                        detail: applied_detail(
+                            relaunch,
+                            &format!("Package upgraded to v{version}"),
                         ),
                     });
                 }
@@ -1455,12 +1500,13 @@ where
                 let replace_res = replace_dir_tree_atomic(&bundle_root, app_dir);
                 let _ = fs::remove_dir_all(&extract_dir);
                 replace_res?;
-                spawn_relaunch_after_exit(&app_dir.join("ohf-gui")).map_err(|e| {
+                maybe_relaunch_after_exit(relaunch, &app_dir.join("ohf-gui")).map_err(|e| {
                     format!("Updated binaries in place, but {e}. Start ohf-gui again manually.")
                 })?;
                 Ok(ApplyUpdateResult::Relaunching {
-                    detail: format!(
-                        "SHA-256 verified! Updated to v{version} — relaunching automatically."
+                    detail: applied_detail(
+                        relaunch,
+                        &format!("SHA-256 verified! Updated to v{version}"),
                     ),
                 })
             }
@@ -1518,7 +1564,11 @@ where
                     );
                 };
                 before_replace();
-                Command::new("/bin/sh")
+                let mut helper = Command::new("/bin/sh");
+                if !relaunch {
+                    helper.env("OHF_UPDATER_SKIP_RELAUNCH", "1");
+                }
+                helper
                     .arg("-c")
                     .arg(MACOS_SWAP_HELPER_SCRIPT)
                     .arg("ohf-macos-updater")
@@ -1530,14 +1580,20 @@ where
                     .spawn()
                     .map_err(|e| format!("failed to launch macOS bundle updater helper: {e}"))?;
                 Ok(ApplyUpdateResult::Relaunching {
-                    detail: format!(
-                        "SHA-256 verified! Swapping app bundle to v{version} — open-hf-2800 will close and relaunch automatically."
-                    ),
+                    detail: if relaunch {
+                        format!(
+                            "SHA-256 verified! Swapping app bundle to v{version} — open-hf-2800 will close and relaunch automatically."
+                        )
+                    } else {
+                        format!(
+                            "SHA-256 verified! Swapping app bundle to v{version} — this program will close; start it again to use the new version."
+                        )
+                    },
                 })
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (app_bundle, stage_root, &mut before_replace);
+                let _ = (app_bundle, stage_root, relaunch, &mut before_replace);
                 Err("macOS bundle updates are only supported on macOS.".into())
             }
         }
@@ -2030,6 +2086,64 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "staged temp files must be cleaned up");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tarball_update_without_relaunch_applies_and_asks_user_to_restart() {
+        let root = std::env::temp_dir().join(format!("ohf_norelaunch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bundle = root.join("src").join("open-hf-2800-9.9.9-linux-x86_64");
+        let app_dir = root.join("install");
+        let stage = root.join("stage");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        // A "binary" that would leave a marker if anything relaunched it.
+        let marker = root.join("relaunched");
+        fs::write(
+            bundle.join("ohf-gui"),
+            format!("#!/bin/sh\ntouch {}\n", shell_quote_posix(&marker)),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bundle.join("ohf-gui"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(app_dir.join("ohf-gui"), b"old").unwrap();
+        let tarball = root.join("update.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(root.join("src"))
+            .arg("open-hf-2800-9.9.9-linux-x86_64")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let kind = InstallKind::LinuxTarball {
+            app_dir: app_dir.clone(),
+            arch: "x86_64".into(),
+        };
+        let mut stopped = 0;
+        let res = apply_verified_update(&kind, "9.9.9", &tarball, &stage, false, || stopped += 1);
+        let Ok(ApplyUpdateResult::Relaunching { detail }) = res else {
+            panic!("expected applied update, got {res:?}");
+        };
+        assert!(detail.contains("start it again"), "detail: {detail}");
+        assert_eq!(stopped, 1);
+        assert!(fs::read_to_string(app_dir.join("ohf-gui")).unwrap().contains("touch"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "nothing may be relaunched when relaunch is off");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inno_args_add_relaunch_only_when_requested() {
+        let dir = Path::new("C:\\open-hf-2800");
+        assert!(build_inno_upgrade_args(dir, true).contains(&"/relaunch=1".to_owned()));
+        assert!(!build_inno_upgrade_args(dir, false).iter().any(|a| a.starts_with("/relaunch")));
     }
 
     #[cfg(unix)]

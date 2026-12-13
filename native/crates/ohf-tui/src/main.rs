@@ -17,11 +17,11 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ohf_app::{AppController, ClientConfig, DaemonMode};
+use ohf_app::{AppController, ClientConfig, DaemonMode, UpdateState};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::app::TuiApp;
+use crate::app::{ConnSettings, TuiApp};
 use crate::cli::CliArgs;
 
 /// Restore terminal state safely on normal exit, SIGTERM, or panic.
@@ -67,6 +67,9 @@ fn main() -> io::Result<()> {
     let cli = CliArgs::parse();
 
     let mut cfg = ClientConfig::load_profile(cli.profile.as_deref());
+    // Remember the attach settings as saved on disk: CLI overrides apply to this session
+    // only, and Setup save must not write them into the profile `ohf-gui` shares.
+    let saved_conn = ConnSettings::from_config(&cfg);
     cli.apply_to_config(&mut cfg);
     let attach_banner = match cfg.daemon_mode {
         DaemonMode::Remote => format!(
@@ -103,7 +106,10 @@ fn main() -> io::Result<()> {
 
     // Pace telemetry redraws so SSH / serial terminal bandwidth stays minimal.
     let min_frame_interval = Duration::from_secs_f64(1.0 / (cli.clamped_fps() as f64));
+    // A detached relauncher can't bring a TUI back into this terminal, so updates just exit.
+    ctrl.set_update_relaunch(false);
     let mut app = TuiApp::new(Arc::clone(&ctrl), !cli.no_rf_deck);
+    app.saved_conn = saved_conn;
     app.set_notice(attach_banner, false);
 
     // Connect / launch daemon before entering alternate screen? Enter TUI first so errors display cleanly.
@@ -151,5 +157,15 @@ fn main() -> io::Result<()> {
     // Restore terminal BEFORE shutting down supervised daemon so any final messages are legible.
     drop(guard);
     ctrl.shutdown_managed_daemon_on_exit();
+    let update_note = {
+        let st = ctrl.state.lock().unwrap();
+        match (&st.update_state, st.update_restart_requested) {
+            (UpdateState::LaunchingInstaller { detail, .. }, true) => Some(detail.clone()),
+            _ => None,
+        }
+    };
+    if let Some(detail) = update_note {
+        println!("[ohf-tui] {detail}");
+    }
     Ok(())
 }

@@ -241,6 +241,66 @@ const ALL_PTT_KINDS: [PttKind; 7] = [
 
 const ALL_GEARS: [&str; 9] = ["G0", "N1", "G1", "G2", "G3", "G4", "G5", "G6", "G7"];
 
+/// The daemon-attach settings that CLI flags can override for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnSettings {
+    pub daemon_mode: DaemonMode,
+    pub remote_host: String,
+    pub remote_api_port: u16,
+    pub remote_telemetry_port: u16,
+}
+
+/// Which attach settings the operator changed on the Setup tab this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnEdits {
+    pub daemon_mode: bool,
+    pub remote_host: bool,
+    pub remote_api_port: bool,
+    pub remote_telemetry_port: bool,
+}
+
+impl ConnSettings {
+    pub fn from_config(cfg: &ClientConfig) -> Self {
+        Self {
+            daemon_mode: cfg.daemon_mode,
+            remote_host: cfg.remote_host.clone(),
+            remote_api_port: cfg.remote_api_port,
+            remote_telemetry_port: cfg.remote_telemetry_port,
+        }
+    }
+
+    pub fn write_to(&self, cfg: &mut ClientConfig) {
+        cfg.daemon_mode = self.daemon_mode;
+        cfg.remote_host = self.remote_host.clone();
+        cfg.remote_api_port = self.remote_api_port;
+        cfg.remote_telemetry_port = self.remote_telemetry_port;
+    }
+
+    /// What to write to disk: values the operator edited in Setup come from `runtime`
+    /// (the live session config); everything else keeps the value already `saved`, so a
+    /// `--host`/default-remote CLI override never leaks into the shared profile.
+    pub fn merge_for_save(runtime: &Self, saved: &Self, edits: ConnEdits) -> Self {
+        Self {
+            daemon_mode: if edits.daemon_mode { runtime.daemon_mode } else { saved.daemon_mode },
+            remote_host: if edits.remote_host {
+                runtime.remote_host.clone()
+            } else {
+                saved.remote_host.clone()
+            },
+            remote_api_port: if edits.remote_api_port {
+                runtime.remote_api_port
+            } else {
+                saved.remote_api_port
+            },
+            remote_telemetry_port: if edits.remote_telemetry_port {
+                runtime.remote_telemetry_port
+            } else {
+                saved.remote_telemetry_port
+            },
+        }
+    }
+}
+
 /// Top-level `ohf-tui` controller and UI view state.
 pub struct TuiApp {
     pub ctrl: Arc<AppController>,
@@ -261,10 +321,15 @@ pub struct TuiApp {
     pub chat_scroll_from_bottom: u16,
     pub logs_scroll_from_bottom: u16,
     pub should_quit: bool,
+    /// Attach settings as saved in the profile (before CLI overrides).
+    pub saved_conn: ConnSettings,
+    /// Attach settings the operator changed on the Setup tab this session.
+    pub conn_edits: ConnEdits,
 }
 
 impl TuiApp {
     pub fn new(ctrl: Arc<AppController>, show_rf_deck: bool) -> Self {
+        let saved_conn = ConnSettings::from_config(&ctrl.state.lock().unwrap().config);
         Self {
             ctrl,
             active_tab: TuiTab::ChatFiles,
@@ -284,6 +349,8 @@ impl TuiApp {
             chat_scroll_from_bottom: 0,
             logs_scroll_from_bottom: 0,
             should_quit: false,
+            saved_conn,
+            conn_edits: ConnEdits::default(),
         }
     }
 
@@ -880,6 +947,7 @@ impl TuiApp {
                     DaemonMode::ManagedLocal => DaemonMode::Remote,
                     DaemonMode::Remote => DaemonMode::ManagedLocal,
                 };
+                self.conn_edits.daemon_mode = true;
                 self.setup_dirty = true;
             }
             SetupField::PttKind => {
@@ -991,13 +1059,22 @@ impl TuiApp {
                     Ok(v) if v <= 60 => st.config.pwr_dbm = v,
                     _ => err = Some("TX Power dBm must be 0..=60".into()),
                 },
-                SetupField::RemoteHost => st.config.remote_host = trimmed.to_owned(),
+                SetupField::RemoteHost => {
+                    st.config.remote_host = trimmed.to_owned();
+                    self.conn_edits.remote_host = true;
+                }
                 SetupField::RemoteApiPort => match trimmed.parse::<u16>() {
-                    Ok(p) if p > 0 => st.config.remote_api_port = p,
+                    Ok(p) if p > 0 => {
+                        st.config.remote_api_port = p;
+                        self.conn_edits.remote_api_port = true;
+                    }
                     _ => err = Some("Invalid API port".into()),
                 },
                 SetupField::RemoteTelemetryPort => match trimmed.parse::<u16>() {
-                    Ok(p) if p > 0 => st.config.remote_telemetry_port = p,
+                    Ok(p) if p > 0 => {
+                        st.config.remote_telemetry_port = p;
+                        self.conn_edits.remote_telemetry_port = true;
+                    }
                     _ => err = Some("Invalid telemetry port".into()),
                 },
                 SetupField::AudioIn => st.config.audio_in = trimmed.to_owned(),
@@ -1084,7 +1161,18 @@ impl TuiApp {
     }
 
     fn save_and_reconnect_setup(&mut self) {
+        // Write the profile with CLI attach overrides replaced by their saved values (unless
+        // edited here), then put the live session's attach settings back for the reconnect.
+        let (runtime, to_save) = {
+            let mut st = self.ctrl.state.lock().unwrap();
+            let runtime = ConnSettings::from_config(&st.config);
+            let to_save = ConnSettings::merge_for_save(&runtime, &self.saved_conn, self.conn_edits);
+            to_save.write_to(&mut st.config);
+            (runtime, to_save)
+        };
         self.ctrl.save_config();
+        runtime.write_to(&mut self.ctrl.state.lock().unwrap().config);
+        self.saved_conn = to_save;
         self.setup_dirty = false;
         self.ctrl.start_or_connect();
         self.set_notice("Saved profile config and reconnected daemon.", false);
@@ -1295,6 +1383,117 @@ mod tests {
         ctrl.stop_or_disconnect();
         let _ = api_thread.join();
         let _ = tel_thread.join();
+    }
+
+    #[test]
+    fn save_keeps_profile_attach_settings_unless_edited_in_setup() {
+        let saved = ConnSettings {
+            daemon_mode: DaemonMode::ManagedLocal,
+            remote_host: "pi.local".into(),
+            remote_api_port: 7350,
+            remote_telemetry_port: 7351,
+        };
+        // Default CLI: remote attach to 127.0.0.1 on default ports, for this session only.
+        let runtime = ConnSettings {
+            daemon_mode: DaemonMode::Remote,
+            remote_host: "127.0.0.1".into(),
+            remote_api_port: 9000,
+            remote_telemetry_port: 9001,
+        };
+        assert_eq!(
+            ConnSettings::merge_for_save(&runtime, &saved, ConnEdits::default()),
+            saved,
+            "CLI overrides must not be written to the shared profile"
+        );
+        let edits = ConnEdits {
+            remote_host: true,
+            ..ConnEdits::default()
+        };
+        let merged = ConnSettings::merge_for_save(&runtime, &saved, edits);
+        assert_eq!(merged.remote_host, "127.0.0.1");
+        assert_eq!(merged.daemon_mode, DaemonMode::ManagedLocal);
+        assert_eq!(merged.remote_api_port, 7350);
+
+        // Setup edits are tracked: toggling Daemon Mode and editing the host mark them.
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(ctrl, false);
+        app.activate_setup_field(SetupField::DaemonMode);
+        app.apply_setup_text_edit(SetupField::RemoteHost, "10.0.0.5");
+        app.apply_setup_text_edit(SetupField::RemoteApiPort, "not-a-port");
+        assert!(app.conn_edits.daemon_mode && app.conn_edits.remote_host);
+        assert!(!app.conn_edits.remote_api_port, "a rejected edit must not count");
+    }
+
+    #[test]
+    fn remote_attach_never_sends_shutdown_on_reconnect_or_exit() {
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let tel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tel_port = tel_listener.local_addr().unwrap().port();
+
+        // Fake headless daemon: record every command line on every connection until EOF.
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_bg = Arc::clone(&received);
+        let api_thread = thread::spawn(move || {
+            let _ = api_listener.set_nonblocking(false);
+            for _ in 0..2 {
+                let Ok((stream, _)) = api_listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    rec_bg.lock().unwrap().push(line);
+                    let _ = writer.write_all(b"{\"ok\":true}\n");
+                }
+            }
+        });
+        let tel_thread = thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                if let Ok((s, _)) = tel_listener.accept() {
+                    held.push(s);
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let cfg = ClientConfig {
+            daemon_mode: DaemonMode::Remote,
+            remote_host: "127.0.0.1".into(),
+            remote_api_port: api_port,
+            remote_telemetry_port: tel_port,
+            ..ClientConfig::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        let wait_connected = |ctrl: &Arc<AppController>| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if matches!(
+                    ctrl.state.lock().unwrap().conn_state,
+                    ConnectionState::Connected { managed: false, .. }
+                ) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+
+        // Connect, then reconnect the way Setup save does, then exit (drop) like main() does.
+        ctrl.start_or_connect();
+        assert!(wait_connected(&ctrl), "first remote attach failed");
+        ctrl.start_or_connect();
+        assert!(wait_connected(&ctrl), "reconnect failed");
+        let app = TuiApp::new(Arc::clone(&ctrl), false);
+        drop(app);
+        drop(ctrl);
+
+        let _ = api_thread.join();
+        let _ = tel_thread.join();
+        let cmds = received.lock().unwrap();
+        assert!(
+            !cmds.iter().any(|c| c.contains("SHUTDOWN")),
+            "remote daemon must never be told to SHUTDOWN, got: {cmds:?}"
+        );
     }
 
     #[test]
