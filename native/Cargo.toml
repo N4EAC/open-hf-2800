@@ -9,6 +9,7 @@ members = [
     "crates/ohf-bench",
     "crates/ohf-app",
     "crates/ohf-gui",
+    "crates/ohf-tui",
 ]
 
 [workspace.package]

@@ -95,7 +95,7 @@ jobs:
         shell: pwsh
         run: python packaging/windows/build_windows.py --version "${{ steps.meta.outputs.version }}"
 
-      - name: Verify static MSVC runtime (ohf-gui.exe and ohf-modemd.exe)
+      - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe)
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -105,7 +105,7 @@ jobs:
             Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
             Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath; cannot verify the static MSVC runtime" }
-          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-modemd.exe")) {
+          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-tui.exe", "dist\windows\stage\ohf-modemd.exe")) {
             $deps = & $dumpbin.FullName /dependents $bin
             if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $bin" }
             $deps | Out-Host
@@ -221,7 +221,7 @@ jobs:
           set -euo pipefail
           python3 -c "
           import pathlib, re, subprocess
-          for name in ('ohf-gui', 'ohf-modemd'):
+          for name in ('ohf-gui', 'ohf-tui', 'ohf-modemd'):
               p = pathlib.Path('dist/linux/stage-x86_64') / name
               out = subprocess.check_output(['objdump', '-T', str(p)], text=True)
               vers = {tuple(map(int, m)) for m in re.findall(r'GLIBC_(\d+)\.(\d+)', out)}
@@ -233,6 +233,7 @@ jobs:
           test -x "$APPIMAGE"
           TMP_EX="$(mktemp -d)"
           (cd "$TMP_EX" && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
+          test -x "$TMP_EX/squashfs-root/usr/bin/ohf-tui"
           test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so.0"
           test -L "$TMP_EX/squashfs-root/usr/lib/libxkbcommon-x11.so"
           test -f "$TMP_EX/squashfs-root/usr/lib/libxkbcommon.so.0"
@@ -271,11 +272,13 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y ./dist/linux/release/open-hf-2800-*-linux-x86_64.deb
           test -x /usr/bin/ohf-gui
+          test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
           test -f /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           test -f /usr/share/metainfo/open-hf-2800.appdata.xml
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
+          /usr/bin/ohf-tui --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
@@ -355,12 +358,14 @@ jobs:
           set -euo pipefail
           pacman -U --noconfirm dist/arch/release/open-hf-2800-*.pkg.tar.zst
           test -x /usr/bin/ohf-gui
+          test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
           test -f /usr/share/applications/open-hf-2800.desktop
           test -f /usr/lib/systemd/system/ohf-modemd.service
           grep -q "SupplementaryGroups=audio uucp" /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
+          /usr/bin/ohf-tui --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
@@ -470,10 +475,12 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y ./dist/linux/release/open-hf-2800-*-linux-arm64.deb
           test -x /usr/bin/ohf-gui
+          test -x /usr/bin/ohf-tui
           test -x /usr/bin/ohf-modemd
           test -f /usr/lib/systemd/system/ohf-modemd.service
           test -f /usr/share/open-hf-2800/BUILD-VERSION.txt
           grep -q '^CALLSIGN=$' /etc/open-hf-2800/modemd.env
+          /usr/bin/ohf-tui --help >/dev/null
           /usr/bin/ohf-modemd --help >/dev/null
           /usr/bin/ohf-modemd --list-serial-json >/dev/null
           # An unconfigured service (empty CALLSIGN) must fail with the config-error status 2.
@@ -606,17 +613,17 @@ jobs:
           cat <<EOF > release_notes.md
           ## open-hf-2800 ${TAG} — Native Rust Multi-Platform Release
 
-          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`) and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. 100% over-the-air compatible with \`v0.4.0-beta.x\` stations.
+          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`), terminal UI (\`ohf-tui\`), and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. 100% over-the-air compatible with \`v0.4.0-beta.x\` stations.
 
           ### Downloads
 
           | Platform | Package | Notes |
           | :--- | :--- | :--- |
-          | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-modemd.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
-          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
-          | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
-          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop or headless \`systemd\` operation. |
-          | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-modemd\`. |
+          | **Windows x64** | \`open-hf-2800-${VER}-windows-x64-setup.exe\`<br>\`open-hf-2800-${VER}-windows-x64-portable.zip\` | Includes \`ohf-gui.exe\`, \`ohf-tui.exe\`, \`ohf-modemd.exe\`, and Hamlib 4.7.2 \`rigctld.exe\`. Upgrades cleanly over v0.4.x. |
+          | **Linux x86_64 (Debian/Ubuntu)** | \`open-hf-2800-${VER}-linux-x86_64.deb\`<br>\`Open-HF-2800-${VER}-x86_64.AppImage\`<br>\`open-hf-2800-${VER}-linux-x86_64.tar.gz\` | Built on Ubuntu 22.04 LTS (glibc 2.35). Includes \`ohf-gui\`, \`ohf-tui\`, \`.desktop\` launcher, icon, and \`ohf-modemd.service\` \`systemd\` unit. |
+          | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, and \`ohf-modemd\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
+          | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
+          | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\` and \`ohf-modemd\`. |
 
           ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
           \`\`\`text

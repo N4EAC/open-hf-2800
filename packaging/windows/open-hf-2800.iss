@@ -61,7 +61,8 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 
 [Icons]
 Name: "{group}\open-hf-2800"; Filename: "{app}\ohf-gui.exe"; WorkingDir: "{app}"
-Name: "{group}\open-hf-2800 Command Prompt (CLI & Hamlib)"; Filename: "{cmd}"; Parameters: "/k set ""PATH={app};{app}\hamlib;%PATH%"" && echo open-hf-2800 CLI and Hamlib rigctld ready. Try: ohf-modemd --list-audio or rigctld -l"; WorkingDir: "{userdocs}"
+Name: "{group}\open-hf-2800 Terminal UI (ohf-tui)"; Filename: "{app}\ohf-tui.exe"; Parameters: "--local"; WorkingDir: "{app}"
+Name: "{group}\open-hf-2800 Command Prompt (CLI & Hamlib)"; Filename: "{cmd}"; Parameters: "/k set ""PATH={app};{app}\hamlib;%PATH%"" && echo open-hf-2800 CLI, TUI and Hamlib rigctld ready. Try: ohf-tui, ohf-modemd --list-audio, or rigctld -l"; WorkingDir: "{userdocs}"
 Name: "{group}\Windows Setup Guide"; Filename: "{win}\notepad.exe"; Parameters: """{app}\WINDOWS.md"""; WorkingDir: "{app}"
 Name: "{group}\Uninstall open-hf-2800"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\open-hf-2800"; Filename: "{app}\ohf-gui.exe"; WorkingDir: "{app}"; Tasks: desktopicon

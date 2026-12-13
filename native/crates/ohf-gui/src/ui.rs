@@ -8,10 +8,11 @@ use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
-    list_qsl_templates, render_qsl_for_state, AppController, ConnectionState, DaemonMode,
-    DiagnosticReportInput, ExportedBundle, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
-    TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL,
-    DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    list_qsl_templates, parse_qsy_input_hz, render_qsl_for_state, AppController, ConnectionState,
+    DaemonMode, DiagnosticReportInput, ExportedBundle, FeatureSupport, FrontendParity, PttKind,
+    QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir, UiFeature, UpdateState,
+    AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
+    GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -4235,6 +4236,14 @@ mod cat_ui_tests {
     }
 
     #[test]
+    fn gui_parity_contract_supports_every_ui_feature() {
+        let (supported, adapted, gui_only) = ohf_app::verify_frontend_parity::<GuiParity>();
+        assert_eq!(supported, UiFeature::ALL.len());
+        assert_eq!(adapted, 0);
+        assert_eq!(gui_only, 0);
+    }
+
+    #[test]
     fn qsy_bar_has_80m_preset_at_3581_matching_typed_preset() {
         let b80 = BAND_QSY_PRESETS.iter().find(|(lbl, _, _)| *lbl == "80m");
         assert_eq!(b80.map(|(_, mhz, _)| *mhz), Some(3.581));
@@ -4308,61 +4317,39 @@ const BAND_QSY_PRESETS: &[(&str, f64, &str)] = &[
     ("6m", 50.3200, ""),
 ];
 
-/// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
-fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
-    let clean: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != ',')
-        .collect();
-    if clean.is_empty() {
-        return None;
+/// Compiler-enforced parity contract for `ohf-gui`.
+///
+/// Must match every [`UiFeature`] exhaustively (no `_ =>` wildcard) so adding any
+/// new operator feature to `ohf-app` forces both `ohf-gui` and `ohf-tui` to update.
+#[allow(dead_code)]
+pub struct GuiParity;
+
+impl FrontendParity for GuiParity {
+    fn frontend_name() -> &'static str {
+        "ohf-gui"
     }
-    let band_hz = match clean.as_str() {
-        "160m" => Some(1_842_000.0),
-        "80m" => Some(3_581_000.0), // fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
-        "60m" | "60m3" | "60mch3" => Some(5_357_000.0),
-        "60m1" | "60mch1" => Some(5_330_500.0),
-        "60m2" | "60mch2" => Some(5_346_500.0),
-        "60m4" | "60mch4" => Some(5_371_500.0),
-        "60m5" | "60mch5" => Some(5_403_500.0),
-        "40m" => Some(7_088_000.0),
-        "30m" | "30mn" => Some(10_133_000.0),
-        "20m" => Some(14_115_000.0),
-        "17m" => Some(18_106_000.0),
-        "15m" => Some(21_115_000.0),
-        "12m" => Some(24_926_000.0),
-        "10m" => Some(28_110_000.0),
-        "6m" => Some(50_320_000.0),
-        _ => None,
-    };
-    if band_hz.is_some() {
-        return band_hz;
-    }
-    let (num_s, explicit_mult) = if let Some(s) = clean.strip_suffix("mhz") {
-        (s, Some(1e6))
-    } else if let Some(s) = clean.strip_suffix("khz") {
-        (s, Some(1e3))
-    } else if let Some(s) = clean.strip_suffix("hz") {
-        (s, Some(1.0))
-    } else {
-        (clean.as_str(), None)
-    };
-    let val: f64 = num_s.parse().ok()?;
-    if !val.is_finite() || val <= 0.0 {
-        return None;
-    }
-    let hz = match explicit_mult {
-        Some(m) => val * m,
-        None if val < 1_500.0 => val * 1e6,
-        None if val < 1_500_000.0 => val * 1e3,
-        None => val,
-    };
-    if (100_000.0..=1_500_000_000.0).contains(&hz) {
-        Some(hz)
-    } else {
-        None
+
+    fn support_for(feature: UiFeature) -> FeatureSupport {
+        match feature {
+            UiFeature::ConnectAndLinkControl => FeatureSupport::Supported("Chat & Files connect bar + Rapid QSO"),
+            UiFeature::ChatAndDgrams => FeatureSupport::Supported("Chat & Files Stream #1 / DGRAM panel"),
+            UiFeature::FileTransfer => FeatureSupport::Supported("Chat & Files Send / Inbox panel"),
+            UiFeature::RapidQsoAndAutoCq => FeatureSupport::Supported("Rapid QSO (4-Slot) tab + Auto-CQ"),
+            UiFeature::HeardListAndSpots => FeatureSupport::Supported("Rapid QSO Heard table + spot badges"),
+            UiFeature::WinlinkTncMonitor => FeatureSupport::Supported("Winlink / Pat tab + KISS status"),
+            UiFeature::CatQsyAndBandPresets => FeatureSupport::Supported("Top HUD QSY input + band presets"),
+            UiFeature::RfSpectrumAndMeters => FeatureSupport::Supported("GPU spectrum, waterfall & audio meters"),
+            UiFeature::IqConstellationPlot => FeatureSupport::Supported("RF Deck equalized IQ constellation plot"),
+            UiFeature::CoachingAndChannelHealth => FeatureSupport::Supported("Top HUD pills + Channel Health card"),
+            UiFeature::BeaconAndCwId => FeatureSupport::Supported("Setup/HUD Beacon TX & Part 97 CW ID"),
+            UiFeature::PendingTxQueueControl => FeatureSupport::Supported("Chat & Files Pending TX / Sent panel"),
+            UiFeature::SetupAndRigConfig => FeatureSupport::Supported("Setup & Calibration tab"),
+            UiFeature::AdifQsoLogging => FeatureSupport::Supported("Rapid QSO Log QSO + ADIF 3.1.4 export"),
+            UiFeature::QslCardVisualPreview => FeatureSupport::Supported("QSL Card template visual PNG preview"),
+            UiFeature::DiagnosticsBundleExport => FeatureSupport::Supported("Report Issue / Diagnostics .zip modal"),
+            UiFeature::AutoUpdater => FeatureSupport::Supported("Top HUD Update pill + one-click modal"),
+            UiFeature::SafetyHotkeysAbortHoldId => FeatureSupport::Supported("Top HUD Abort, TX Hold & ID Now buttons"),
+        }
     }
 }
 

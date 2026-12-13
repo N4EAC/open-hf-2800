@@ -1,0 +1,1316 @@
+//! Interactive TUI application state and keyboard event handling (`ohf-tui`).
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ohf_app::{
+    export_diagnostics_bundle, AppController, ClientConfig, DaemonMode, DiagnosticReportInput,
+    PttKind, QsoLogEntry, ReportKind, UpdateState, CALLING_BAND_PRESETS,
+};
+
+use crate::commands::{execute_input_line, CommandOutcome};
+
+/// Narrowband + wide carrier slot presets cycled by hotkey `s` on Tab 2.
+pub const SLOT_PRESETS_HZ: [f32; 5] = [600.0, 1150.0, 1500.0, 1700.0, 2250.0];
+
+/// Top-level operator tabs in `ohf-tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiTab {
+    ChatFiles = 0,
+    RapidQso = 1,
+    QueueLogs = 2,
+    Setup = 3,
+    Help = 4,
+}
+
+impl TuiTab {
+    pub const ALL: [Self; 5] = [
+        Self::ChatFiles,
+        Self::RapidQso,
+        Self::QueueLogs,
+        Self::Setup,
+        Self::Help,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ChatFiles => "1:Chat & Files",
+            Self::RapidQso => "2:Rapid QSO",
+            Self::QueueLogs => "3:Queue & Logs",
+            Self::Setup => "4:Setup & Rig",
+            Self::Help => "5:Help & Parity",
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::ChatFiles,
+            1 => Self::RapidQso,
+            2 => Self::QueueLogs,
+            3 => Self::Setup,
+            _ => Self::Help,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        Self::from_index((self as usize) + 1)
+    }
+
+    pub const fn prev(self) -> Self {
+        Self::from_index((self as usize + 4) % 5)
+    }
+}
+
+/// Active keyboard input mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    /// Tab hotkeys and navigation active.
+    Normal,
+    /// Typing chat text or `/slash` commands in the bottom input line.
+    Command,
+    /// Editing the selected field in Tab 4 (`Setup & Rig`).
+    SetupEdit,
+}
+
+/// Editable fields exposed on Tab 4 (`Setup & Rig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupField {
+    Callsign,
+    Grid,
+    PwrDbm,
+    DaemonMode,
+    RemoteHost,
+    RemoteApiPort,
+    RemoteTelemetryPort,
+    AudioIn,
+    AudioOut,
+    TxGain,
+    PttKind,
+    RigPath,
+    BusySensitivity,
+    BusyOffsetDb,
+    TxExpireSec,
+    InitialGear,
+    MaxGear,
+    NarrowOnly,
+    NarrowSlotsEnabled,
+    CwIdEnabled,
+    WinlinkEnabled,
+    KissEnabled,
+    RxDir,
+}
+
+impl SetupField {
+    pub const ALL: &'static [Self] = &[
+        Self::Callsign,
+        Self::Grid,
+        Self::PwrDbm,
+        Self::DaemonMode,
+        Self::RemoteHost,
+        Self::RemoteApiPort,
+        Self::RemoteTelemetryPort,
+        Self::AudioIn,
+        Self::AudioOut,
+        Self::TxGain,
+        Self::PttKind,
+        Self::RigPath,
+        Self::BusySensitivity,
+        Self::BusyOffsetDb,
+        Self::TxExpireSec,
+        Self::InitialGear,
+        Self::MaxGear,
+        Self::NarrowOnly,
+        Self::NarrowSlotsEnabled,
+        Self::CwIdEnabled,
+        Self::WinlinkEnabled,
+        Self::KissEnabled,
+        Self::RxDir,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Callsign => "Callsign",
+            Self::Grid => "Maidenhead Grid",
+            Self::PwrDbm => "TX Power (dBm)",
+            Self::DaemonMode => "Daemon Mode (Enter=toggle)",
+            Self::RemoteHost => "Remote Daemon Host",
+            Self::RemoteApiPort => "Remote API Port",
+            Self::RemoteTelemetryPort => "Remote Telemetry Port",
+            Self::AudioIn => "Audio Input Device",
+            Self::AudioOut => "Audio Output Device",
+            Self::TxGain => "Digital TX Gain (0.05..1.00)",
+            Self::PttKind => "PTT / CAT Driver (Enter=cycle)",
+            Self::RigPath => "CAT / Serial Port / Rig Path",
+            Self::BusySensitivity => "BUSY Sensitivity (Enter=toggle)",
+            Self::BusyOffsetDb => "BUSY Offset (dB)",
+            Self::TxExpireSec => "Pending TX Expire (s, blank=off)",
+            Self::InitialGear => "Initial Gear (Enter=cycle)",
+            Self::MaxGear => "Max Gear (Enter=cycle)",
+            Self::NarrowOnly => "Narrow 500 Hz Only (Enter=toggle)",
+            Self::NarrowSlotsEnabled => "Decode 4 Narrow Slots (Enter=toggle)",
+            Self::CwIdEnabled => "CW ID Enabled (Enter=toggle)",
+            Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
+            Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
+            Self::RxDir => "Received Files Inbox Dir",
+        }
+    }
+
+    pub fn value_from(self, cfg: &ClientConfig) -> String {
+        match self {
+            Self::Callsign => cfg.callsign.clone(),
+            Self::Grid => cfg.grid.clone(),
+            Self::PwrDbm => cfg.pwr_dbm.to_string(),
+            Self::DaemonMode => match cfg.daemon_mode {
+                DaemonMode::ManagedLocal => "ManagedLocal (supervised)".into(),
+                DaemonMode::Remote => "Remote (attach)".into(),
+            },
+            Self::RemoteHost => cfg.remote_host.clone(),
+            Self::RemoteApiPort => cfg.remote_api_port.to_string(),
+            Self::RemoteTelemetryPort => cfg.remote_telemetry_port.to_string(),
+            Self::AudioIn => {
+                if cfg.audio_in.is_empty() {
+                    "(system default)".into()
+                } else {
+                    cfg.audio_in.clone()
+                }
+            }
+            Self::AudioOut => {
+                if cfg.audio_out.is_empty() {
+                    "(system default)".into()
+                } else {
+                    cfg.audio_out.clone()
+                }
+            }
+            Self::TxGain => format!("{:.2}", cfg.tx_gain),
+            Self::PttKind => cfg.ptt_kind.label().into(),
+            Self::RigPath => match cfg.ptt_kind {
+                PttKind::Rigctld => {
+                    if cfg.rigctld_managed {
+                        cfg.rigctld_rig_path.clone()
+                    } else {
+                        format!("{}:{}", cfg.rigctld_host, cfg.rigctld_port)
+                    }
+                }
+                PttKind::Flrig => format!("{}:{}", cfg.flrig_host, cfg.flrig_port),
+                PttKind::Civ => cfg.civ_port.clone(),
+                PttKind::Kenwood => cfg.kenwood_port.clone(),
+                PttKind::Rts | PttKind::Dtr => cfg.serial_port.clone(),
+                PttKind::Vox => "(none)".into(),
+            },
+            Self::BusySensitivity => cfg.busy_sensitivity.clone(),
+            Self::BusyOffsetDb => format!("{:+.1}", cfg.busy_threshold_offset_db),
+            Self::TxExpireSec => cfg
+                .effective_tx_expire_sec()
+                .map(|s| format!("{s:.0}"))
+                .unwrap_or_else(|| "off".into()),
+            Self::InitialGear => cfg.initial_gear.clone(),
+            Self::MaxGear => cfg.max_gear.clone(),
+            Self::NarrowOnly => yes_no(cfg.narrow_only).into(),
+            Self::NarrowSlotsEnabled => yes_no(cfg.narrow_slots_enabled).into(),
+            Self::CwIdEnabled => yes_no(cfg.cw_id_enabled).into(),
+            Self::WinlinkEnabled => format!(
+                "{} (:{}/:{})",
+                yes_no(cfg.winlink_enabled),
+                cfg.winlink_ctrl_port,
+                cfg.winlink_data_port
+            ),
+            Self::KissEnabled => format!("{} (:{})", yes_no(cfg.kiss_enabled), cfg.kiss_port),
+            Self::RxDir => cfg.rx_dir.clone(),
+        }
+    }
+}
+
+const fn yes_no(v: bool) -> &'static str {
+    if v {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
+
+const ALL_PTT_KINDS: [PttKind; 7] = [
+    PttKind::Vox,
+    PttKind::Flrig,
+    PttKind::Rigctld,
+    PttKind::Civ,
+    PttKind::Kenwood,
+    PttKind::Rts,
+    PttKind::Dtr,
+];
+
+const ALL_GEARS: [&str; 9] = ["G0", "N1", "G1", "G2", "G3", "G4", "G5", "G6", "G7"];
+
+/// Top-level `ohf-tui` controller and UI view state.
+pub struct TuiApp {
+    pub ctrl: Arc<AppController>,
+    pub active_tab: TuiTab,
+    pub input_mode: InputMode,
+    pub show_rf_deck: bool,
+    pub input: String,
+    pub input_cursor: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub status_banner: Option<(String, bool)>,
+    pub active_slot_idx: usize,
+    pub heard_selected: usize,
+    pub tx_pending_selected: usize,
+    pub setup_selected: usize,
+    pub setup_edit_buf: String,
+    pub setup_dirty: bool,
+    pub chat_scroll_from_bottom: u16,
+    pub logs_scroll_from_bottom: u16,
+    pub should_quit: bool,
+}
+
+impl TuiApp {
+    pub fn new(ctrl: Arc<AppController>, show_rf_deck: bool) -> Self {
+        Self {
+            ctrl,
+            active_tab: TuiTab::ChatFiles,
+            input_mode: InputMode::Normal,
+            show_rf_deck,
+            input: String::new(),
+            input_cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            status_banner: None,
+            active_slot_idx: 2, // 1500 Hz wide center
+            heard_selected: 0,
+            tx_pending_selected: 0,
+            setup_selected: 0,
+            setup_edit_buf: String::new(),
+            setup_dirty: false,
+            chat_scroll_from_bottom: 0,
+            logs_scroll_from_bottom: 0,
+            should_quit: false,
+        }
+    }
+
+    pub fn active_slot_hz(&self) -> f32 {
+        SLOT_PRESETS_HZ[self.active_slot_idx % SLOT_PRESETS_HZ.len()]
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_banner = Some((msg.into(), is_error));
+    }
+
+    /// Process a single terminal keyboard event. Returns `true` if UI should redraw.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl_mod = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt_mod = key.modifiers.contains(KeyModifiers::ALT);
+
+        // --- Global safety & navigation hotkeys (active in every mode & tab) ---
+        if ctrl_mod {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('c') => {
+                    self.should_quit = true;
+                    return true;
+                }
+                KeyCode::Char('a') | KeyCode::Char('x') => {
+                    self.ctrl.stop_auto_cq("Operator aborted");
+                    self.ctrl.abort_link();
+                    self.set_notice("ABORT sent — TX halted and Auto-CQ stopped.", false);
+                    return true;
+                }
+                KeyCode::Char('t') => {
+                    let next = {
+                        let st = self.ctrl.state.lock().unwrap();
+                        !st.link_status.as_ref().map(|ls| ls.tx_hold).unwrap_or(false)
+                    };
+                    self.ctrl.set_tx_hold(next);
+                    self.set_notice(
+                        if next {
+                            "TX HOLD enabled."
+                        } else {
+                            "TX HOLD cleared."
+                        },
+                        false,
+                    );
+                    return true;
+                }
+                KeyCode::Char('s') if self.active_tab == TuiTab::Setup => {
+                    self.save_and_reconnect_setup();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if alt_mod {
+            if let KeyCode::Char(c @ '1'..='5') = key.code {
+                let idx = (c as usize) - ('1' as usize);
+                self.active_tab = TuiTab::from_index(idx);
+                if self.input_mode == InputMode::SetupEdit {
+                    self.input_mode = InputMode::Normal;
+                }
+                return true;
+            }
+        }
+
+        match key.code {
+            KeyCode::F(1) => {
+                self.active_tab = TuiTab::Help;
+                self.input_mode = InputMode::Normal;
+                return true;
+            }
+            KeyCode::F(2) => {
+                self.show_rf_deck = !self.show_rf_deck;
+                return true;
+            }
+            KeyCode::F(8) => {
+                let next = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    !st.link_status.as_ref().map(|ls| ls.tx_hold).unwrap_or(false)
+                };
+                self.ctrl.set_tx_hold(next);
+                self.set_notice(
+                    if next {
+                        "TX HOLD enabled."
+                    } else {
+                        "TX HOLD cleared."
+                    },
+                    false,
+                );
+                return true;
+            }
+            KeyCode::F(9) => {
+                self.ctrl.id_now();
+                self.set_notice("CW ID TX requested.", false);
+                return true;
+            }
+            KeyCode::F(10) => {
+                self.ctrl.stop_auto_cq("Operator aborted");
+                self.ctrl.abort_link();
+                self.set_notice("ABORT sent — TX halted and Auto-CQ stopped.", false);
+                return true;
+            }
+            _ => {}
+        }
+
+        match self.input_mode {
+            InputMode::Command => self.handle_command_key(key),
+            InputMode::SetupEdit => self.handle_setup_edit_key(key),
+            InputMode::Normal => self.handle_normal_key(key),
+        }
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                true
+            }
+            KeyCode::Enter => {
+                let line = std::mem::take(&mut self.input);
+                self.input_cursor = 0;
+                self.history_idx = None;
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if self.history.last().map(|s| s.as_str()) != Some(trimmed) {
+                        self.history.push(trimmed.to_owned());
+                        if self.history.len() > 100 {
+                            self.history.remove(0);
+                        }
+                    }
+                    let outcome = execute_input_line(trimmed, &self.ctrl, self.active_slot_hz());
+                    match outcome {
+                        CommandOutcome::Notice(m) => self.set_notice(m, false),
+                        CommandOutcome::Error(e) => self.set_notice(e, true),
+                        CommandOutcome::SwitchTab(idx) => {
+                            self.active_tab = TuiTab::from_index(idx);
+                            self.input_mode = InputMode::Normal;
+                        }
+                        CommandOutcome::Quit => self.should_quit = true,
+                        CommandOutcome::Silent => {}
+                    }
+                }
+                if self.active_tab != TuiTab::ChatFiles {
+                    self.input_mode = InputMode::Normal;
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                if self.input_cursor > 0 {
+                    let prev = prev_char_boundary(&self.input, self.input_cursor);
+                    self.input.drain(prev..self.input_cursor);
+                    self.input_cursor = prev;
+                }
+                true
+            }
+            KeyCode::Delete => {
+                if self.input_cursor < self.input.len() {
+                    let next = next_char_boundary(&self.input, self.input_cursor);
+                    self.input.drain(self.input_cursor..next);
+                }
+                true
+            }
+            KeyCode::Left => {
+                self.input_cursor = prev_char_boundary(&self.input, self.input_cursor);
+                true
+            }
+            KeyCode::Right => {
+                self.input_cursor = next_char_boundary(&self.input, self.input_cursor);
+                true
+            }
+            KeyCode::Home => {
+                self.input_cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                self.input_cursor = self.input.len();
+                true
+            }
+            KeyCode::Up => {
+                if !self.history.is_empty() {
+                    let idx = match self.history_idx {
+                        None => self.history.len() - 1,
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.history_idx = Some(idx);
+                    self.input = self.history[idx].clone();
+                    self.input_cursor = self.input.len();
+                }
+                true
+            }
+            KeyCode::Down => {
+                if let Some(i) = self.history_idx {
+                    if i + 1 < self.history.len() {
+                        self.history_idx = Some(i + 1);
+                        self.input = self.history[i + 1].clone();
+                    } else {
+                        self.history_idx = None;
+                        self.input.clear();
+                    }
+                    self.input_cursor = self.input.len();
+                }
+                true
+            }
+            KeyCode::Char(ch) => {
+                self.input.insert(self.input_cursor, ch);
+                self.input_cursor += ch.len_utf8();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_setup_edit_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.setup_edit_buf.clear();
+                self.input_mode = InputMode::Normal;
+                true
+            }
+            KeyCode::Enter => {
+                let field = SetupField::ALL[self.setup_selected % SetupField::ALL.len()];
+                let val = std::mem::take(&mut self.setup_edit_buf);
+                self.input_mode = InputMode::Normal;
+                self.apply_setup_text_edit(field, &val);
+                true
+            }
+            KeyCode::Backspace => {
+                self.setup_edit_buf.pop();
+                true
+            }
+            KeyCode::Char(ch) => {
+                self.setup_edit_buf.push(ch);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('1') => {
+                self.active_tab = TuiTab::ChatFiles;
+                return true;
+            }
+            KeyCode::Char('2') => {
+                self.active_tab = TuiTab::RapidQso;
+                return true;
+            }
+            KeyCode::Char('3') => {
+                self.active_tab = TuiTab::QueueLogs;
+                return true;
+            }
+            KeyCode::Char('4') => {
+                self.active_tab = TuiTab::Setup;
+                return true;
+            }
+            KeyCode::Char('5') | KeyCode::Char('?') => {
+                self.active_tab = TuiTab::Help;
+                return true;
+            }
+            KeyCode::Tab => {
+                self.active_tab = self.active_tab.next();
+                return true;
+            }
+            KeyCode::BackTab => {
+                self.active_tab = self.active_tab.prev();
+                return true;
+            }
+            KeyCode::Char('/') => {
+                self.input = "/".into();
+                self.input_cursor = 1;
+                self.input_mode = InputMode::Command;
+                return true;
+            }
+            KeyCode::Char(':') => {
+                self.input.clear();
+                self.input_cursor = 0;
+                self.input_mode = InputMode::Command;
+                return true;
+            }
+            KeyCode::Char('i') => {
+                self.input_mode = InputMode::Command;
+                return true;
+            }
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return true;
+            }
+            _ => {}
+        }
+
+        // --- Tab-specific normal-mode actions ---
+        match self.active_tab {
+            TuiTab::ChatFiles => match key.code {
+                KeyCode::Enter => {
+                    self.input_mode = InputMode::Command;
+                    true
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(1);
+                    true
+                }
+                KeyCode::PageUp => {
+                    self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(8);
+                    true
+                }
+                KeyCode::PageDown => {
+                    self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(8);
+                    true
+                }
+                KeyCode::End => {
+                    self.chat_scroll_from_bottom = 0;
+                    true
+                }
+                _ => false,
+            },
+            TuiTab::RapidQso => self.handle_rapid_qso_key(key),
+            TuiTab::QueueLogs => self.handle_queue_logs_key(key),
+            TuiTab::Setup => self.handle_setup_key(key),
+            TuiTab::Help => false,
+        }
+    }
+
+    fn handle_rapid_qso_key(&mut self, key: KeyEvent) -> bool {
+        let heard_list: Vec<(String, f32, f32, String)> = {
+            let st = self.ctrl.state.lock().unwrap();
+            st.heard
+                .values()
+                .map(|h| (h.callsign.clone(), h.carrier_hz, h.snr_db, h.grid.clone()))
+                .collect()
+        };
+        let count = heard_list.len();
+        if count > 0 && self.heard_selected >= count {
+            self.heard_selected = count - 1;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.heard_selected = self.heard_selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if count > 0 {
+                    self.heard_selected = (self.heard_selected + 1).min(count - 1);
+                }
+                true
+            }
+            KeyCode::Enter => {
+                if let Some((call, hz, _, _)) = heard_list.get(self.heard_selected) {
+                    self.ctrl.connect_peer(call.clone(), None, Some(*hz));
+                    self.set_notice(format!("Connecting to {call} ({hz:.0} Hz)..."), false);
+                } else {
+                    self.set_notice("No heard station selected.", true);
+                }
+                true
+            }
+            KeyCode::Char('s') => {
+                self.active_slot_idx = (self.active_slot_idx + 1) % SLOT_PRESETS_HZ.len();
+                let hz = self.active_slot_hz();
+                self.ctrl.state.lock().unwrap().active_slot_hz = hz;
+                self.set_notice(format!("Active carrier slot set to {hz:.0} Hz."), false);
+                true
+            }
+            KeyCode::Char('c') => {
+                let outcome = execute_input_line("/cq", &self.ctrl, self.active_slot_hz());
+                if let CommandOutcome::Notice(m) = outcome {
+                    self.set_notice(m, false);
+                }
+                true
+            }
+            KeyCode::Char('a') => {
+                let active = self.ctrl.state.lock().unwrap().auto_cq.active;
+                let cmd = if active { "/autocq stop" } else { "/autocq start" };
+                let outcome = execute_input_line(cmd, &self.ctrl, self.active_slot_hz());
+                if let CommandOutcome::Notice(m) = outcome {
+                    self.set_notice(m, false);
+                }
+                true
+            }
+            KeyCode::Char('l') => {
+                if let Some((call, _, snr, grid)) = heard_list.get(self.heard_selected) {
+                    let (freq_hz, submode) = {
+                        let st = self.ctrl.state.lock().unwrap();
+                        let freq = st
+                            .link_status
+                            .as_ref()
+                            .and_then(|ls| ls.dial_freq_hz)
+                            .or_else(|| {
+                                if st.config.manual_freq_hz > 0.0 {
+                                    Some(st.config.manual_freq_hz)
+                                } else {
+                                    None
+                                }
+                            });
+                        let sub = if st.config.narrow_only {
+                            "OHF500".to_owned()
+                        } else {
+                            "OHF2800".to_owned()
+                        };
+                        (freq, sub)
+                    };
+                    self.ctrl.log_qso(QsoLogEntry {
+                        call: call.clone(),
+                        utc: Utc::now(),
+                        freq_hz,
+                        submode,
+                        rst_sent: format!("{snr:+.0}"),
+                        rst_rcvd: "+00".into(),
+                        gridsquare: grid.clone(),
+                        comment: "Logged via ohf-tui".into(),
+                    });
+                    self.set_notice(format!("Logged ADIF QSO with {call}."), false);
+                } else {
+                    self.set_notice("Select a heard station first or use /log <CALL>.", true);
+                }
+                true
+            }
+            KeyCode::Char('C') => {
+                self.ctrl.clear_heard();
+                self.heard_selected = 0;
+                self.set_notice("Cleared heard stations.", false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_queue_logs_key(&mut self, key: KeyEvent) -> bool {
+        let pending_seqs: Vec<u16> = {
+            let st = self.ctrl.state.lock().unwrap();
+            st.link_status
+                .as_ref()
+                .map(|ls| ls.tx_pending.iter().map(|p| p.seq).collect())
+                .unwrap_or_default()
+        };
+        let count = pending_seqs.len();
+        if count > 0 && self.tx_pending_selected >= count {
+            self.tx_pending_selected = count - 1;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.tx_pending_selected = self.tx_pending_selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if count > 0 {
+                    self.tx_pending_selected = (self.tx_pending_selected + 1).min(count - 1);
+                }
+                true
+            }
+            KeyCode::Char('x') => {
+                if let Some(&seq) = pending_seqs.get(self.tx_pending_selected) {
+                    self.ctrl.cancel_pending_tx(Some(seq), None);
+                    self.set_notice(format!("Canceled pending TX seq={seq}."), false);
+                } else {
+                    self.set_notice("No pending TX selected.", true);
+                }
+                true
+            }
+            KeyCode::Char('X') => {
+                self.ctrl.cancel_pending_tx(None, None);
+                self.set_notice("Canceled all pending TX items.", false);
+                true
+            }
+            KeyCode::Char('b') => {
+                self.ctrl.send_beacon_now();
+                self.set_notice("Beacon TX requested.", false);
+                true
+            }
+            KeyCode::Char('f') => {
+                // Quick-cycle calling band presets via CAT QSY
+                let cur_hz = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    st.link_status
+                        .as_ref()
+                        .and_then(|ls| ls.dial_freq_hz)
+                        .unwrap_or(0.0)
+                };
+                let next_idx = CALLING_BAND_PRESETS
+                    .iter()
+                    .position(|(_, hz)| (hz - cur_hz).abs() < 25_000.0)
+                    .map(|i| (i + 1) % CALLING_BAND_PRESETS.len())
+                    .unwrap_or(2); // 20m default
+                let (label, hz) = CALLING_BAND_PRESETS[next_idx];
+                self.ctrl.set_freq_hz(hz);
+                self.set_notice(
+                    format!("QSY preset {label}: {:.4} MHz", hz / 1e6),
+                    false,
+                );
+                true
+            }
+            KeyCode::PageUp => {
+                self.logs_scroll_from_bottom = self.logs_scroll_from_bottom.saturating_add(8);
+                true
+            }
+            KeyCode::PageDown => {
+                self.logs_scroll_from_bottom = self.logs_scroll_from_bottom.saturating_sub(8);
+                true
+            }
+            KeyCode::End => {
+                self.logs_scroll_from_bottom = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_setup_key(&mut self, key: KeyEvent) -> bool {
+        let total = SetupField::ALL.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.setup_selected = self.setup_selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.setup_selected = (self.setup_selected + 1).min(total - 1);
+                true
+            }
+            KeyCode::Enter => {
+                let field = SetupField::ALL[self.setup_selected % total];
+                self.activate_setup_field(field);
+                true
+            }
+            KeyCode::Char('S') | KeyCode::Char('s') => {
+                self.save_and_reconnect_setup();
+                true
+            }
+            KeyCode::Char('R') | KeyCode::Char('r') => {
+                self.ctrl.refresh_devices();
+                self.set_notice("Probing local audio and serial devices...", false);
+                true
+            }
+            KeyCode::Char('T') | KeyCode::Char('t') => {
+                self.ctrl.ptt_test(500);
+                self.set_notice("PTT test requested (500 ms).", false);
+                true
+            }
+            KeyCode::Char('D') | KeyCode::Char('d') => {
+                let input = DiagnosticReportInput {
+                    kind: ReportKind::Bug,
+                    summary: "Exported from ohf-tui Setup tab".into(),
+                    ..DiagnosticReportInput::default()
+                };
+                let st = self.ctrl.state.lock().unwrap();
+                let logs = self.ctrl.daemon_logs.lock().unwrap();
+                match export_diagnostics_bundle(&st, &logs, &input) {
+                    Ok(bundle) => {
+                        let msg = format!(
+                            "Diagnostics saved: {} ({} KiB)",
+                            bundle.zip_path.display(),
+                            bundle.zip_bytes / 1024
+                        );
+                        drop(logs);
+                        drop(st);
+                        self.set_notice(msg, false);
+                    }
+                    Err(e) => {
+                        drop(logs);
+                        drop(st);
+                        self.set_notice(format!("Diagnostics export failed: {e}"), true);
+                    }
+                }
+                true
+            }
+            KeyCode::Char('U') | KeyCode::Char('u') => {
+                let avail = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    match &st.update_state {
+                        UpdateState::Available(rel) => Some((**rel).clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(rel) = avail {
+                    let tag = rel.tag_name.clone();
+                    self.ctrl.install_available_update(rel);
+                    self.set_notice(format!("Downloading & applying {tag}..."), false);
+                } else {
+                    self.ctrl.check_for_updates(true);
+                    self.set_notice("Checking GitHub Releases for updates...", false);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn activate_setup_field(&mut self, field: SetupField) {
+        let mut st = self.ctrl.state.lock().unwrap();
+        match field {
+            SetupField::DaemonMode => {
+                st.config.daemon_mode = match st.config.daemon_mode {
+                    DaemonMode::ManagedLocal => DaemonMode::Remote,
+                    DaemonMode::Remote => DaemonMode::ManagedLocal,
+                };
+                self.setup_dirty = true;
+            }
+            SetupField::PttKind => {
+                let idx = ALL_PTT_KINDS
+                    .iter()
+                    .position(|&p| p == st.config.ptt_kind)
+                    .unwrap_or(0);
+                st.config.ptt_kind = ALL_PTT_KINDS[(idx + 1) % ALL_PTT_KINDS.len()];
+                self.setup_dirty = true;
+            }
+            SetupField::BusySensitivity => {
+                st.config.busy_sensitivity = if st.config.busy_sensitivity == "low" {
+                    "normal".into()
+                } else {
+                    "low".into()
+                };
+                let sens = st.config.busy_sensitivity.clone();
+                let off = st.config.busy_threshold_offset_db;
+                drop(st);
+                self.ctrl.set_busy_settings_live(sens, off);
+                self.setup_dirty = true;
+            }
+            SetupField::InitialGear => {
+                let idx = ALL_GEARS
+                    .iter()
+                    .position(|&g| g == st.config.initial_gear)
+                    .unwrap_or(3);
+                st.config.initial_gear = ALL_GEARS[(idx + 1) % ALL_GEARS.len()].to_owned();
+                self.setup_dirty = true;
+            }
+            SetupField::MaxGear => {
+                let idx = ALL_GEARS
+                    .iter()
+                    .position(|&g| g == st.config.max_gear)
+                    .unwrap_or(8);
+                st.config.max_gear = ALL_GEARS[(idx + 1) % ALL_GEARS.len()].to_owned();
+                self.setup_dirty = true;
+            }
+            SetupField::NarrowOnly => {
+                st.config.narrow_only = !st.config.narrow_only;
+                self.setup_dirty = true;
+            }
+            SetupField::NarrowSlotsEnabled => {
+                st.config.narrow_slots_enabled = !st.config.narrow_slots_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::CwIdEnabled => {
+                st.config.cw_id_enabled = !st.config.cw_id_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::WinlinkEnabled => {
+                st.config.winlink_enabled = !st.config.winlink_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::KissEnabled => {
+                st.config.kiss_enabled = !st.config.kiss_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::AudioIn if !st.audio_inputs.is_empty() => {
+                let names: Vec<String> = st.audio_inputs.iter().map(|d| d.name.clone()).collect();
+                let idx = names
+                    .iter()
+                    .position(|n| n == &st.config.audio_in)
+                    .map(|i| (i + 1) % names.len())
+                    .unwrap_or(0);
+                st.config.audio_in = names[idx].clone();
+                self.setup_dirty = true;
+            }
+            SetupField::AudioOut if !st.audio_outputs.is_empty() => {
+                let names: Vec<String> = st.audio_outputs.iter().map(|d| d.name.clone()).collect();
+                let idx = names
+                    .iter()
+                    .position(|n| n == &st.config.audio_out)
+                    .map(|i| (i + 1) % names.len())
+                    .unwrap_or(0);
+                st.config.audio_out = names[idx].clone();
+                self.setup_dirty = true;
+            }
+            other => {
+                let cur = match other {
+                    SetupField::AudioIn => st.config.audio_in.clone(),
+                    SetupField::AudioOut => st.config.audio_out.clone(),
+                    SetupField::TxExpireSec => st
+                        .config
+                        .effective_tx_expire_sec()
+                        .map(|s| format!("{s:.0}"))
+                        .unwrap_or_default(),
+                    _ => other.value_from(&st.config),
+                };
+                drop(st);
+                self.setup_edit_buf = cur;
+                self.input_mode = InputMode::SetupEdit;
+            }
+        }
+    }
+
+    fn apply_setup_text_edit(&mut self, field: SetupField, raw: &str) {
+        let trimmed = raw.trim();
+        let mut live_gain: Option<f32> = None;
+        let mut live_busy: Option<(String, f32)> = None;
+        let mut live_expire: Option<Option<f32>> = None;
+        let mut err: Option<String> = None;
+        {
+            let mut st = self.ctrl.state.lock().unwrap();
+            match field {
+                SetupField::Callsign => st.config.callsign = trimmed.to_ascii_uppercase(),
+                SetupField::Grid => st.config.grid = trimmed.to_owned(),
+                SetupField::PwrDbm => match trimmed.parse::<u8>() {
+                    Ok(v) if v <= 60 => st.config.pwr_dbm = v,
+                    _ => err = Some("TX Power dBm must be 0..=60".into()),
+                },
+                SetupField::RemoteHost => st.config.remote_host = trimmed.to_owned(),
+                SetupField::RemoteApiPort => match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => st.config.remote_api_port = p,
+                    _ => err = Some("Invalid API port".into()),
+                },
+                SetupField::RemoteTelemetryPort => match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => st.config.remote_telemetry_port = p,
+                    _ => err = Some("Invalid telemetry port".into()),
+                },
+                SetupField::AudioIn => st.config.audio_in = trimmed.to_owned(),
+                SetupField::AudioOut => st.config.audio_out = trimmed.to_owned(),
+                SetupField::TxGain => match trimmed.parse::<f32>() {
+                    Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
+                        st.config.tx_gain = g;
+                        live_gain = Some(g);
+                    }
+                    _ => err = Some("TX Gain must be 0.05..=1.50".into()),
+                },
+                SetupField::RigPath => match st.config.ptt_kind {
+                    PttKind::Rigctld => {
+                        if st.config.rigctld_managed {
+                            st.config.rigctld_rig_path = trimmed.to_owned();
+                        } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+                            if let Ok(port) = p.parse::<u16>() {
+                                st.config.rigctld_host = h.to_owned();
+                                st.config.rigctld_port = port;
+                            } else {
+                                err = Some("Expected host:port for rigctld".into());
+                            }
+                        } else {
+                            st.config.rigctld_host = trimmed.to_owned();
+                        }
+                    }
+                    PttKind::Flrig => {
+                        if let Some((h, p)) = trimmed.rsplit_once(':') {
+                            if let Ok(port) = p.parse::<u16>() {
+                                st.config.flrig_host = h.to_owned();
+                                st.config.flrig_port = port;
+                            } else {
+                                err = Some("Expected host:port for FLRIG".into());
+                            }
+                        } else {
+                            st.config.flrig_host = trimmed.to_owned();
+                        }
+                    }
+                    PttKind::Civ => st.config.civ_port = trimmed.to_owned(),
+                    PttKind::Kenwood => st.config.kenwood_port = trimmed.to_owned(),
+                    PttKind::Rts | PttKind::Dtr => st.config.serial_port = trimmed.to_owned(),
+                    PttKind::Vox => {}
+                },
+                SetupField::BusyOffsetDb => match trimmed.parse::<f32>() {
+                    Ok(v) if v.is_finite() && (-10.0..=20.0).contains(&v) => {
+                        st.config.busy_threshold_offset_db = v;
+                        live_busy = Some((st.config.busy_sensitivity.clone(), v));
+                    }
+                    _ => err = Some("BUSY offset dB must be -10..=20".into()),
+                },
+                SetupField::TxExpireSec => {
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+                        st.config.tx_expire_sec = None;
+                        live_expire = Some(None);
+                    } else if let Ok(v) = trimmed.parse::<f32>() {
+                        if v.is_finite() && (5.0..=3600.0).contains(&v) {
+                            st.config.tx_expire_sec = Some(v);
+                            live_expire = Some(Some(v));
+                        } else {
+                            err = Some("TX expire must be 5..=3600 s or blank".into());
+                        }
+                    } else {
+                        err = Some("TX expire must be a number of seconds or blank".into());
+                    }
+                }
+                SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
+                _ => {}
+            }
+        }
+        if let Some(e) = err {
+            self.set_notice(e, true);
+            return;
+        }
+        self.setup_dirty = true;
+        if let Some(g) = live_gain {
+            self.ctrl.set_tx_gain(g);
+        }
+        if let Some((sens, off)) = live_busy {
+            self.ctrl.set_busy_settings_live(sens, off);
+        }
+        if let Some(exp) = live_expire {
+            self.ctrl.set_tx_expire_live(exp);
+        }
+    }
+
+    fn save_and_reconnect_setup(&mut self) {
+        self.ctrl.save_config();
+        self.setup_dirty = false;
+        self.ctrl.start_or_connect();
+        self.set_notice("Saved profile config and reconnected daemon.", false);
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    if idx == 0 {
+        return 0;
+    }
+    let mut i = idx.min(s.len()) - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx + 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use ohf_app::ConnectionState;
+    use ohf_proto::{dbfs_to_u8, FftRow, LinkStatus, ServerEvent, TelemetryFrame, AUDIO_FS_HZ};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn tui_attaches_remotely_receives_status_and_ohft_and_dispatches_commands() {
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let tel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tel_port = tel_listener.local_addr().unwrap().port();
+
+        let received_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_bg = Arc::clone(&received_cmds);
+
+        let api_thread = thread::spawn(move || {
+            let (stream, _) = api_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut writer = stream.try_clone().unwrap();
+            let status: LinkStatus = serde_json::from_value(serde_json::json!({
+                "callsign": "NT7S",
+                "state": "IDLE",
+                "peer": null,
+                "session_id": 0,
+                "last_disconnect_reason": null,
+                "tx_gear": "G2",
+                "tx_bps": 1800,
+                "narrow_only": false,
+                "narrow_locked": false,
+                "unattended": false,
+                "regulatory_blocks": 0,
+                "channel_busy": false,
+                "ignore_busy": false,
+                "session_carrier_hz": 1500.0,
+                "narrow_slots_hz": [600.0, 1150.0, 1700.0, 2250.0],
+                "monitor_dgrams": true,
+                "dial_freq_hz": 7_088_000.0,
+                "rx_snr_db": null,
+                "rx_evm_db": null,
+                "tx_check": { "state": "--", "reports": 0, "best_evm_db": null },
+                "rx_cfo_hz": 0.0,
+                "hum_freq_hz": 0.0,
+                "delay_spread_ms": 0.0,
+                "doppler_coherence": 1.0,
+                "tx_queue_bytes": 0,
+                "pending_dgrams": 0,
+                "pending_beacons": 0,
+                "heard_count": 0,
+                "in_flight_seq": null,
+                "in_flight_rv": null,
+                "frames_tx": 0,
+                "frames_rx": 0,
+                "harq_repairs_tx": 0,
+                "harq_repairs_rx": 0,
+                "bytes_tx_app": 0,
+                "bytes_rx_app": 0,
+                "bytes_tx_wire": 0,
+                "id_due_in_sec": 580.0
+            }))
+            .unwrap();
+            let ev = format!(
+                "{}\n",
+                serde_json::to_string(&ServerEvent::LinkStatus(Box::new(status))).unwrap()
+            );
+            let _ = writer.write_all(ev.as_bytes());
+            let _ = writer.flush();
+
+            let reader = BufReader::new(stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let mut g = cmds_bg.lock().unwrap();
+                g.push(line.clone());
+                let ack = "{\"ok\":true}\n";
+                let _ = writer.write_all(ack.as_bytes());
+                let _ = writer.flush();
+                if line.contains("\"ABORT\"") {
+                    break;
+                }
+            }
+        });
+
+        let tel_thread = thread::spawn(move || {
+            let (mut stream, _) = tel_listener.accept().unwrap();
+            let frame = TelemetryFrame::FftRow(FftRow {
+                ts_us: 1_000_000,
+                fs_hz: AUDIO_FS_HZ,
+                fft_size: 4096,
+                bin_start: 0,
+                state_flags: 0,
+                rx_rms_dbfs: -38.0,
+                rx_peak_dbfs: -15.0,
+                tx_rms_dbfs: -120.0,
+                bins: vec![dbfs_to_u8(-85.0); 308],
+            });
+            let wire = frame.encode(1, 0).unwrap();
+            let _ = stream.write_all(&wire);
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        let cfg = ClientConfig {
+            daemon_mode: DaemonMode::Remote,
+            remote_host: "127.0.0.1".into(),
+            remote_api_port: api_port,
+            remote_telemetry_port: tel_port,
+            ..ClientConfig::default()
+        };
+
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        ctrl.start_or_connect();
+        let mut app = TuiApp::new(Arc::clone(&ctrl), true);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let ready = {
+                let st = ctrl.state.lock().unwrap();
+                matches!(st.conn_state, ConnectionState::Connected { managed: false, .. })
+                    && st.link_status.is_some()
+                    && st.waterfall.total_rows >= 1
+            };
+            if ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Verify live status + OHFT telemetry rendered into the TUI
+        let backend = TestBackend::new(100, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::render(f, &app)).unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("NT7S"), "missing callsign in rendered TUI");
+        assert!(rendered.contains("REMOTE"), "missing REMOTE badge");
+        assert!(rendered.contains("7.0880 MHz"), "missing live dial frequency");
+
+        // Send `/qsy 20m` via command bar and `F10` Abort
+        for ch in "/qsy 20m".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+
+        let cmd_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < cmd_deadline {
+            let cmds = received_cmds.lock().unwrap();
+            let saw_freq = cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000"));
+            let saw_abort = cmds.iter().any(|c| c.contains("\"ABORT\""));
+            if saw_freq && saw_abort {
+                break;
+            }
+            drop(cmds);
+            thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let cmds = received_cmds.lock().unwrap();
+            assert!(
+                cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000")),
+                "expected SET_FREQ 14115000, got: {cmds:?}"
+            );
+            assert!(
+                cmds.iter().any(|c| c.contains("\"ABORT\"")),
+                "expected ABORT command, got: {cmds:?}"
+            );
+        }
+
+        ctrl.stop_or_disconnect();
+        let _ = api_thread.join();
+        let _ = tel_thread.join();
+    }
+
+    #[test]
+    fn setup_tab_edits_and_validates_fields() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.active_tab, TuiTab::Setup);
+
+        // First field is Callsign -> Enter edits it
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::SetupEdit);
+        app.setup_edit_buf = "nt7s".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(ctrl.state.lock().unwrap().config.callsign, "NT7S");
+        assert!(app.setup_dirty);
+    }
+}

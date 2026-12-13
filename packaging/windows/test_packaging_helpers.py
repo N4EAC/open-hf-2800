@@ -89,11 +89,20 @@ class PortableArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             fake_gui = t / "ohf-gui"
+            fake_tui = t / "ohf-tui"
             fake_daemon = t / "ohf-modemd"
             fake_gui.write_bytes(b"ELF-gui")
+            fake_tui.write_bytes(b"ELF-tui")
             fake_daemon.write_bytes(b"ELF-modemd")
             stage = t / "stage"
-            stage_tarball_tree(stage, fake_gui, fake_daemon, "0.5.0-beta.1", include_rust_licenses=False)
+            stage_tarball_tree(
+                stage,
+                fake_gui,
+                fake_daemon,
+                "0.5.0-beta.1",
+                include_rust_licenses=False,
+                tui_bin=fake_tui,
+            )
             out_tar = t / "bundle.tar.gz"
             create_tar_gz(stage, "open-hf-2800-0.5.0-beta.1-linux-x86_64", out_tar)
             with tarfile.open(out_tar, "r:gz") as tf:
@@ -101,6 +110,7 @@ class PortableArchiveTests(unittest.TestCase):
             stem = "open-hf-2800-0.5.0-beta.1-linux-x86_64"
             for rel in (
                 f"{stem}/ohf-gui",
+                f"{stem}/ohf-tui",
                 f"{stem}/ohf-modemd",
                 f"{stem}/BUILD-VERSION.txt",
                 f"{stem}/LICENSE",
@@ -116,9 +126,17 @@ class PortableArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             (t / "ohf-gui").write_bytes(b"ELF-gui")
+            (t / "ohf-tui").write_bytes(b"ELF-tui")
             (t / "ohf-modemd").write_bytes(b"ELF-modemd")
             stage = t / "stage"
-            stage_tarball_tree(stage, t / "ohf-gui", t / "ohf-modemd", "0.5.0-beta.1", include_rust_licenses=False)
+            stage_tarball_tree(
+                stage,
+                t / "ohf-gui",
+                t / "ohf-modemd",
+                "0.5.0-beta.1",
+                include_rust_licenses=False,
+                tui_bin=t / "ohf-tui",
+            )
             calls: list[list[str]] = []
             orig_run = build_linux.run
             build_linux.run = lambda cmd, cwd=None, env=None: calls.append(cmd)  # no dpkg-deb needed
@@ -128,6 +146,9 @@ class PortableArchiveTests(unittest.TestCase):
                 build_linux.run = orig_run
             root = t / "work" / "deb-root-amd64"
             self.assertEqual(calls[0][:3], ["dpkg-deb", "--root-owner-group", "--build"])
+            self.assertTrue((root / "usr/bin/ohf-gui").is_file())
+            self.assertTrue((root / "usr/bin/ohf-tui").is_file())
+            self.assertTrue((root / "usr/bin/ohf-modemd").is_file())
             # Unit under /usr/lib (merged-/usr Debian); version label where ohf-modemd looks for it.
             self.assertTrue((root / "usr/lib/systemd/system/ohf-modemd.service").is_file())
             self.assertFalse((root / "lib").exists())
@@ -192,9 +213,17 @@ class PortableArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             (t / "ohf-gui").write_bytes(b"ELF-gui")
+            (t / "ohf-tui").write_bytes(b"ELF-tui")
             (t / "ohf-modemd").write_bytes(b"ELF-modemd")
             stage = t / "stage"
-            stage_tarball_tree(stage, t / "ohf-gui", t / "ohf-modemd", "0.5.0-beta.2", include_rust_licenses=False)
+            stage_tarball_tree(
+                stage,
+                t / "ohf-gui",
+                t / "ohf-modemd",
+                "0.5.0-beta.2",
+                include_rust_licenses=False,
+                tui_bin=t / "ohf-tui",
+            )
 
             # Missing required runtime libraries must fail loudly instead of shipping a broken AppImage.
             empty_libs = t / "empty_libs"
@@ -316,6 +345,7 @@ class SmokeTestHelperTests(unittest.TestCase):
             app = Path(tmp)
             for rel in (
                 "ohf-gui.exe",
+                "ohf-tui.exe",
                 "ohf-modemd.exe",
                 "hamlib/rigctld.exe",
                 "hamlib/rigctl.exe",

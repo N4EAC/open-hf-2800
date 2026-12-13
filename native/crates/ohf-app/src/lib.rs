@@ -6,13 +6,15 @@ pub mod client;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod parity;
 pub mod qsl;
 pub mod state;
 pub mod supervisor;
 pub mod updater;
 pub mod waterfall;
 
-pub use adif::{freq_to_band, QsoLogEntry};
+pub use adif::{freq_to_band, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS};
+pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
 pub use coaching::{
     compute_passband_edges, if_rolloff_shape, summarize_channel_health, ChannelHealthSummary,
     CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
