@@ -14,8 +14,9 @@ use crate::waterfall_gpu::WaterfallPaintCallback;
 
 pub fn show_rf_deck(ui: &mut egui::Ui, ctrl: &Arc<AppController>, deck_height: f32) {
     let available = ui.available_width();
-    let right_w = (available * 0.24).clamp(210.0, 290.0);
-    let left_w = (available - right_w - 10.0).max(320.0);
+    let gap = ui.spacing().item_spacing.x;
+    let right_w = (available * 0.24).clamp(210.0, 290.0).min((available - gap - 320.0).max(180.0));
+    let left_w = (available - right_w - gap).max(240.0);
     let health_strip_h = 24.0;
     let main_h = (deck_height - health_strip_h - 4.0).max(195.0);
 
@@ -26,8 +27,6 @@ pub fn show_rf_deck(ui: &mut egui::Ui, ctrl: &Arc<AppController>, deck_height: f
                 ui.set_width(left_w);
                 show_spectrum_and_waterfall(ui, ctrl, left_w, main_h);
             });
-
-            ui.add_space(6.0);
 
             // RIGHT: Constellation + 16-Bar Passband H(f) Sparkline + Audio Level Meters
             ui.vertical(|ui| {
@@ -720,7 +719,8 @@ fn draw_level_bar(ui: &mut egui::Ui, label: &str, rms_db: f32, peak_db: Option<f
                 .size(10.5)
                 .color(if hot { Color32::from_rgb(255, 95, 85) } else { Color32::from_rgb(175, 195, 215) }),
         );
-        let w = (ui.available_width() - 46.0).max(60.0);
+        let text_reserve = 52.0 + ui.spacing().item_spacing.x;
+        let w = (ui.available_width() - text_reserve).max(40.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), Sense::hover());
         let p = ui.painter_at(r);
         p.rect_filled(r, 2.0, Color32::from_rgb(22, 28, 38));

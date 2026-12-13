@@ -110,7 +110,6 @@ impl PttWatchdog {
                             if started.elapsed().as_secs_f64() >= max_tx {
                                 *guard = None;
                                 tripped = true;
-                                trips_bg.fetch_add(1, Ordering::SeqCst);
                                 if let Some(ref cb) = on_timeout {
                                     if catch_unwind(AssertUnwindSafe(|| cb())).is_err() {
                                         eprintln!("[WATCHDOG] on_timeout callback panicked; forcing PTT OFF anyway");
@@ -119,6 +118,9 @@ impl PttWatchdog {
                                 if catch_unwind(AssertUnwindSafe(|| inner_bg.set_ptt(false))).is_err() {
                                     eprintln!("[WATCHDOG] PTT driver panicked while forcing PTT OFF");
                                 }
+                                // Increment after callback + forced unkey so observers polling
+                                // `trip_count()` see the completed trip state without racing.
+                                trips_bg.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                     }

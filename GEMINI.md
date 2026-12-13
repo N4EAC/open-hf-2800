@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-12, after Claude's review of `9b8c724` on `feat/v0.5-skywave-acm-fixes` and the fixes committed with this file.
+Last updated 2026-12-12, after Claude's review of the v0.5.1 cross-platform updater (`0e73c14`, `c2bc44c` on `feat/v0.5.1-cross-platform-updater`) and the fixes in `7675172`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -211,6 +211,33 @@ Reviewed by Claude on 2026-12-12: the N1 bridge on the wide ladder, the asymmetr
 6. `test_skywave_acm_fixes.py` now runs in CI.
 
 **Not changed:** with the default 4 s ACK timeout, the responder retries 1.2–2.0 s after the caller. That is shorter than a G0 (7.9 s) or N1 (2.7 s) burst, so collision avoidance still depends on the busy detector catching the caller's retry.
+
+## v0.5.1 cross-platform updater (`feat/v0.5.1-cross-platform-updater`) — review results
+
+Reviewed `0e73c14` (one-click updater for Linux AppImage/.deb/Arch/tarball and macOS `.app`) and `c2bc44c` (right-edge clipping fix) against `main` (Claude, 2026-12-12). Fixes are in `7675172`.
+
+**Fixed (with tests where the code allows):**
+1. **.deb/Arch upgrades closed the app and never reopened it (important).** The relaunch path came from `std::env::current_exe()` *after* `pkexec apt-get/pacman` had run. On Linux that reads `/proc/self/exe`, which becomes `/usr/bin/ohf-gui (deleted)` once the package manager replaces the file, so the spawn failed, `let _ = cmd.spawn()` hid the error, and `Relaunching` still closed the window. The path is now resolved before `before_replace()`, passed through `strip_deleted_exe_suffix`, and a failed relaunch is returned as an error. Test: `strips_deleted_suffix_from_replaced_exe_path`.
+2. **Verified packages were staged in shared `/tmp` before a root install (important, security).** `temp_dir()/open-hf-2800-update` is shared on Linux, so another local user could pre-create it and swap the `.deb`/`.pkg.tar.zst` between the SHA-256 check and `pkexec`. New `default_update_stage_root()`: `$XDG_CACHE_HOME/open-hf-2800/updates` (falling back to `~/.cache`), `~/Library/Caches/open-hf-2800/updates` on macOS, `%TEMP%` on Windows (already per-user). On Unix both levels must be plain directories (not symlinks) and are chmodded to 0700; chmod fails for a non-owner, which doubles as the ownership check.
+3. **`detect_install_kind()` spawned `pacman` and `dpkg-query` every frame (important).** It is called from the Setup tab and the update modal on every repaint, and for binaries under `/usr` or `/opt` it now probes the package managers; `dpkg-query -S` scans every package's file list. The result is now cached in a `OnceLock` (`detect_install_kind_uncached` holds the old body). Don't call it from a hot path without that cache.
+4. **A canceled or failed apply left the modem stopped (important).** `before_replace()` (save config + `stop_or_disconnect`) runs before `pkexec`, so dismissing the polkit prompt took the station off air with no notice. `install_available_update` now records whether the modem was connected or connecting when `before_replace` ran, and calls `start_or_connect()` again on any result other than `Relaunching`. Also, `replace_dir_tree_atomic` was not atomic: it renamed files one at a time, so a failure partway left a mix of versions. It now stages every file first and renames only when all staged cleanly; a staging failure removes the temp files and leaves the install unchanged. Test: `tree_replace_leaves_install_unchanged_when_staging_fails`.
+5. **Linux relaunch raced the old process (important).** AppImage, tarball and package installs spawned the new `ohf-gui` immediately, while the old one was still running and about to save config on close and release audio/serial/PTT handles. Windows (Inno `/relaunch`) and macOS (helper waits on the pid) already waited. Linux now uses `spawn_relaunch_after_exit`, which runs `RELAUNCH_AFTER_EXIT_SCRIPT` under `/bin/sh`: it polls `kill -0 <pid>` for up to 30 s, then `exec`s the new binary with the forwarded `--profile` args. Test: `relaunch_helper_waits_for_parent_then_execs_program` (it reaps its stand-in process on a thread, because an unreaped zombie still answers `kill -0`).
+6. **macOS relaunch dropped `--profile`.** `MACOS_SWAP_HELPER_SCRIPT` now does `shift 4` and passes any remaining args with `open -a "$target_app" --args "$@"`; the Rust side appends `forward_profile_args()`.
+
+7. **Misleading `pkexec` exit-127 message.** `describe_pkexec_failure` now distinguishes exit `126` (administrator authorization canceled) from `127` (no polkit authentication agent running, e.g. Hyprland/Omarchy without `hyprpolkitagent`). Test: `pkexec_failure_distinguishes_cancel_from_missing_agent`.
+8. **Fallback checksum filenames ignored `arch`.** `InstallKind::fallback_checksums_filename()` now derives `SHA256SUMS-arch-aarch64.txt` / `SHA256SUMS-arch-x86_64.txt` for `LinuxArchPkg` and `SHA256SUMS-macos-arm64.txt` / `SHA256SUMS-macos-x86_64.txt` for `MacOsAppBundle`. Test: `fallback_checksums_filename_tracks_architecture`.
+9. **macOS CI timing flake in `ptt_watchdog_survives_panicking_callback_and_driver`.** Replaced fixed `400 ms` / `450 ms` sleeps in `ohf-rig/tests/rig_and_busy_tests.rs` with bounded polling (`wait_for_watchdog_trip`, 20 ms interval, 3 s deadline).
+
+**Status after the fixes:** workspace clippy clean on `random` (`--all-targets --locked -- -D warnings`); all workspace tests pass on `random` (`--release --locked`). Both shell helpers were also run by hand with `sh` (the macOS one with `OHF_UPDATER_SKIP_RELAUNCH=1`). No updater flow has been exercised end to end on a real install yet.
+
+**Not fixed (open items):**
+1. **End-to-end checks before tagging v0.5.1** (Jason): one real update on each install kind — AppImage, `.deb` (x86_64 and a Pi), Arch package, Linux tarball, macOS `.app` — from the previous beta, confirming the app relaunches on the same profile and the modem comes back.
+
+**Patterns to keep for future updater work:**
+- Never trust `current_exe()` after something may have replaced the binary; resolve paths first.
+- Anything a root process will read must come from a directory only the user can write.
+- Any apply step that runs after `before_replace()` must either relaunch or put the modem back.
+- Relaunch only after the old process has exited.
 
 ## Ground rules that apply to all of the above
 

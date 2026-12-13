@@ -9,9 +9,9 @@ use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
     list_qsl_templates, render_qsl_for_state, AppController, ConnectionState, DaemonMode,
-    DiagnosticReportInput, ExportedBundle, InstallKind, PttKind, QslTemplateEntry, QsoLogEntry,
-    ReportKind, TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
-    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    DiagnosticReportInput, ExportedBundle, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
+    TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL,
+    DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -446,7 +446,7 @@ impl OhfGuiApp {
                             }
                         }
                         UpdateState::Downloading { version, .. }
-                        | UpdateState::LaunchingInstaller { version } => {
+                        | UpdateState::LaunchingInstaller { version, .. } => {
                             if ui
                                 .small_button(format!("Updating v{version}..."))
                                 .clicked()
@@ -454,9 +454,9 @@ impl OhfGuiApp {
                                 self.show_update_modal = true;
                             }
                         }
-                        UpdateState::DownloadedPortable { version, .. }
+                        UpdateState::ManualInstallReady { version, .. }
                             if ui
-                                .small_button(format!("v{version} ZIP Ready"))
+                                .small_button(format!("v{version} Ready"))
                                 .clicked() =>
                         {
                             self.show_update_modal = true;
@@ -1093,8 +1093,11 @@ impl OhfGuiApp {
 
         // Split: Left = Chat (65%), Right = Resumable Files & Auto-Inbox (35%)
         let avail = ui.available_width();
-        let file_w = (avail * 0.34).clamp(240.0, 380.0);
-        let chat_w = (avail - file_w - 12.0).max(260.0);
+        let gap = ui.spacing().item_spacing.x;
+        let file_w = (avail * 0.34)
+            .clamp(240.0, 380.0)
+            .min((avail - gap - 260.0).max(200.0));
+        let chat_w = (avail - file_w - gap).max(240.0);
         // TX queue panel goes in first, docked at the bottom, so the columns get only the space left over.
         self.show_tx_queues_bottom(ui, "chat");
 
@@ -1122,11 +1125,12 @@ impl OhfGuiApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let can_stream_chat = daemon_connected && is_conn;
+                                        let send_reserve = 58.0 + ui.spacing().item_spacing.x;
                                         let resp = ui.add_enabled(
                                             can_stream_chat,
                                             egui::TextEdit::singleline(&mut self.chat_input)
                                                 .id(egui::Id::unique("chat_send_input"))
-                                                .desired_width((chat_w - 70.0).max(120.0))
+                                                .desired_width((ui.available_width() - send_reserve).max(120.0))
                                                 .hint_text(if can_stream_chat {
                                                     "Type UTF-8 / emoji message (URGENT Stream #1)..."
                                                 } else {
@@ -1237,8 +1241,6 @@ impl OhfGuiApp {
                         },
                     );
 
-                    ui.add_space(6.0);
-
                     // FILES & INBOX COLUMN
                     ui.allocate_ui_with_layout(
                         egui::vec2(file_w, body_h),
@@ -1290,9 +1292,10 @@ impl OhfGuiApp {
                 });
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
+                    let send_reserve = 58.0 + ui.spacing().item_spacing.x;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.file_path_input)
-                            .desired_width((file_w - 60.0).max(110.0))
+                            .desired_width((ui.available_width() - send_reserve).max(90.0))
                             .hint_text("Or paste file path..."),
                     );
                     if ui
@@ -1604,8 +1607,9 @@ impl OhfGuiApp {
 
         // Split: Left = Heard Stations (click to work), Right = Live Overheard QSO Feed + ADIF Log
         let avail = ui.available_width();
-        let left_w = (avail * 0.48).max(260.0);
-        let right_w = (avail - left_w - 10.0).max(240.0);
+        let gap = ui.spacing().item_spacing.x;
+        let left_w = ((avail - gap) * 0.48).max(240.0);
+        let right_w = (avail - left_w - gap).max(200.0);
         self.show_tx_queues_bottom(ui, "rapid");
 
         egui::CentralPanel::default()
@@ -1695,8 +1699,6 @@ impl OhfGuiApp {
                     });
                         },
                     );
-
-                    ui.add_space(6.0);
 
                     ui.allocate_ui_with_layout(
                         egui::vec2(right_w, h),
@@ -2752,26 +2754,28 @@ impl OhfGuiApp {
                                     .color(Color32::from_rgb(245, 210, 110)),
                             );
                         }
-                        UpdateState::DownloadedPortable { version, zip_path } => {
+                        UpdateState::ManualInstallReady {
+                            version, file_path, ..
+                        } => {
                             ui.label(
                                 RichText::new(format!(
-                                    "Verified v{version} portable ZIP saved to {}",
-                                    zip_path.display()
+                                    "Verified v{version} package saved to {}",
+                                    file_path.display()
                                 ))
                                 .color(Color32::from_rgb(130, 240, 175)),
                             );
+                            if ui.small_button("View Instructions").clicked() {
+                                self.show_update_modal = true;
+                            }
                             if ui.small_button("Open Folder").clicked() {
-                                if let Some(p) = zip_path.parent() {
+                                if let Some(p) = file_path.parent() {
                                     open_in_file_manager(&p.to_string_lossy());
                                 }
                             }
                         }
-                        UpdateState::LaunchingInstaller { version } => {
+                        UpdateState::LaunchingInstaller { detail, .. } => {
                             ui.label(
-                                RichText::new(format!(
-                                    "Launching verified v{version} installer — closing app..."
-                                ))
-                                .color(Color32::from_rgb(130, 240, 175)),
+                                RichText::new(detail).color(Color32::from_rgb(130, 240, 175)),
                             );
                         }
                         UpdateState::Error(err) => {
@@ -3556,7 +3560,7 @@ impl OhfGuiApp {
 
                         ui.label(
                             RichText::new(
-                                "Downloads are verified against SHA256SUMS-windows-x64.txt before launching. \
+                                "Downloads are verified against SHA256SUMS.txt before applying. \
                                  The modem will unkey and stop cleanly before upgrading.",
                             )
                             .size(11.0)
@@ -3565,47 +3569,25 @@ impl OhfGuiApp {
                         ui.add_space(8.0);
 
                         ui.horizontal_wrapped(|ui| {
-                            match &install_kind {
-                                InstallKind::WindowsInstaller { .. } => {
-                                    let can_install =
-                                        rel.setup_exe_url.is_some() && rel.checksums_url.is_some();
-                                    if ui
-                                        .add_enabled(
-                                            can_install,
-                                            egui::Button::new(
-                                                RichText::new("Download & Install Update")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(24, 108, 66)),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Release is missing the Windows installer or SHA256SUMS asset",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.ctrl.install_available_update(rel.clone());
-                                    }
+                            if let Some(btn_label) = install_kind.action_button_label() {
+                                let matched_asset = rel.asset_for(&install_kind);
+                                let can_install = matched_asset.is_some()
+                                    && rel.checksums_url_for(&install_kind).is_some();
+                                let btn = egui::Button::new(
+                                    RichText::new(btn_label).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(24, 108, 66));
+                                let resp = ui.add_enabled(can_install, btn);
+                                let resp = if let Some(asset) = &matched_asset {
+                                    resp.on_hover_text(format!("Package: {}", asset.name))
+                                } else {
+                                    resp.on_disabled_hover_text(
+                                        "Release does not include a matching package or SHA256SUMS file for this platform yet",
+                                    )
+                                };
+                                if resp.clicked() {
+                                    self.ctrl.install_available_update((**rel).clone());
                                 }
-                                InstallKind::WindowsPortable { .. } => {
-                                    let can_dl = rel.portable_zip_url.is_some()
-                                        && rel.checksums_url.is_some();
-                                    if ui
-                                        .add_enabled(
-                                            can_dl,
-                                            egui::Button::new(
-                                                RichText::new("Download Verified Portable ZIP")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(24, 108, 66)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.ctrl.install_available_update(rel.clone());
-                                    }
-                                }
-                                InstallKind::NonWindows => {}
                             }
                             if ui.button("Open Release Page").clicked() {
                                 ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
@@ -3623,29 +3605,44 @@ impl OhfGuiApp {
                         );
                         ui.label(stage);
                     }
-                    UpdateState::LaunchingInstaller { version } => {
+                    UpdateState::LaunchingInstaller { detail, .. } => {
                         ui.label(
-                            RichText::new(format!(
-                                "SHA-256 verified! Launching v{version} installer — open-hf-2800 will close and relaunch automatically."
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(120, 240, 175)),
+                            RichText::new(detail)
+                                .strong()
+                                .color(Color32::from_rgb(120, 240, 175)),
                         );
                     }
-                    UpdateState::DownloadedPortable { version, zip_path } => {
+                    UpdateState::ManualInstallReady {
+                        version,
+                        file_path,
+                        command_hint,
+                        guidance,
+                    } => {
                         ui.label(
-                            RichText::new(format!(
-                                "SHA-256 verified! Portable ZIP for v{version} saved to:"
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(120, 240, 175)),
+                            RichText::new(format!("SHA-256 verified! Package for v{version} saved to:"))
+                                .strong()
+                                .color(Color32::from_rgb(120, 240, 175)),
                         );
-                        ui.monospace(zip_path.display().to_string());
-                        ui.label("Close open-hf-2800 and extract the ZIP to replace your portable folder.");
+                        ui.monospace(file_path.display().to_string());
+                        ui.add_space(4.0);
+                        ui.label(guidance);
+                        if let Some(cmd) = command_hint {
+                            ui.add_space(4.0);
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(11, 15, 22))
+                                .show(ui, |ui| {
+                                    ui.monospace(cmd);
+                                });
+                        }
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(cmd) = command_hint {
+                                if ui.button("Copy Command").clicked() {
+                                    ctx.copy_text(cmd.clone());
+                                }
+                            }
                             if ui.button("Open Download Folder").clicked() {
-                                if let Some(parent) = zip_path.parent() {
+                                if let Some(parent) = file_path.parent() {
                                     open_in_file_manager(&parent.to_string_lossy());
                                 }
                             }
@@ -4112,6 +4109,59 @@ mod pending_tx_ui_tests {
                 assert!(
                     send_rect.bottom() <= txq_rect.top() + 0.5,
                     "expanded={expanded} tab_height={tab_height}: Send box ({send_rect:?}) overlaps Pending TX/Sent panel ({txq_rect:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn right_edge_controls_fit_inside_window_at_min_and_default_widths() {
+        for win_w in [920.0_f32, 1240.0] {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let ctrl = Arc::new(AppController::with_profile(
+                ohf_app::ClientConfig::default(),
+                None,
+                wake,
+            ));
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                crate::demo_seed::seed_demo_state(&mut st);
+            }
+            let mut app = OhfGuiApp::new(ctrl, Some(PathBuf::from("/tmp/ohf-test-capture")));
+            let ctx = egui::Context::default();
+            for tab in [ActiveTab::ChatFiles, ActiveTab::RapidQso] {
+                app.tab = tab;
+                let mut max_right = 0.0_f32;
+                let mut panel_right = win_w;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(win_w, 820.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        app.show_top_hud(ui);
+                        let resp = egui::CentralPanel::default().show(ui, |ui| {
+                            let avail_right = ui.max_rect().right();
+                            crate::rf_deck::show_rf_deck(ui, &app.ctrl, app.deck_height);
+                            ui.separator();
+                            match app.tab {
+                                ActiveTab::ChatFiles => app.show_chat_files_tab(ui),
+                                ActiveTab::RapidQso => app.show_rapid_qso_tab(ui),
+                                _ => {}
+                            }
+                            (ui.min_rect().right(), avail_right)
+                        });
+                        max_right = resp.inner.0;
+                        panel_right = resp.inner.1;
+                    });
+                    out.textures_delta.clear();
+                }
+                assert!(
+                    max_right <= panel_right + 0.5,
+                    "tab={tab:?} win_w={win_w}: content right edge {max_right:.1} overflows inner right margin {panel_right:.1}"
                 );
             }
         }

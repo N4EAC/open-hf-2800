@@ -25,8 +25,9 @@ use crate::config::{ClientConfig, DaemonMode};
 use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
 use crate::updater::{
-    check_latest_release, detect_install_kind, download_and_verify_release_asset,
-    launch_windows_installer, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,
+    apply_verified_update, check_latest_release, default_update_stage_root, detect_install_kind,
+    download_and_verify_release_asset_for, ApplyUpdateResult, InstallKind, ReleaseInfo,
+    UpdateCheckOutcome, UpdateState,
 };
 use crate::waterfall::WaterfallStore;
 
@@ -2527,13 +2528,10 @@ impl AppController {
             .ok();
     }
 
-    /// Download, SHA-256 verify, and apply an available release update.
+    /// Download, SHA-256 verify, and apply an available release update across Windows, Linux, and macOS.
     ///
-    /// - Windows Installer: verifies `SHA256SUMS-windows-x64.txt`, stops the supervised
-    ///   modem cleanly (unkeying PTT and releasing file locks), launches Inno Setup
-    ///   in silent in-place upgrade mode with `/relaunch=1`, and signals the GUI to close.
-    /// - Windows Portable: downloads and verifies the portable `.zip` into the update
-    ///   staging folder so the user can extract it cleanly.
+    /// Stops any supervised `ohf-modemd` cleanly (unkeying PTT and releasing file locks) right
+    /// before replacing binaries or launching the platform installer.
     pub fn install_available_update(self: &Arc<Self>, release: ReleaseInfo) {
         let install_kind = detect_install_kind();
         let ver = release.version.clone();
@@ -2556,93 +2554,117 @@ impl AppController {
         thread::Builder::new()
             .name("ohf-update-install".into())
             .spawn(move || {
-                let stage_root = std::env::temp_dir().join("open-hf-2800-update");
-                match install_kind {
-                    InstallKind::WindowsInstaller { install_dir } => {
-                        let (Some(name), Some(url)) =
-                            (release.setup_exe_name.clone(), release.setup_exe_url.clone())
-                        else {
-                            let mut st = ctrl_c.state.lock().unwrap();
-                            st.update_state = UpdateState::Error(
-                                "This release does not contain a Windows installer asset yet."
-                                    .into(),
-                            );
-                            (ctrl_c.wake_ui)();
-                            return;
-                        };
-                        match download_and_verify_release_asset(&release, &name, &url, &stage_root)
-                        {
-                            Ok(installer_path) => {
-                                {
-                                    let mut st = ctrl_c.state.lock().unwrap();
-                                    st.update_state = UpdateState::LaunchingInstaller {
-                                        version: ver.clone(),
-                                    };
-                                }
-                                (ctrl_c.wake_ui)();
-
-                                // Stop the supervised daemon cleanly first so PTT unkeys and
-                                // ohf-daemon.exe releases all file locks before Inno Setup runs.
-                                ctrl_c.save_config();
-                                ctrl_c.stop_or_disconnect();
-
-                                match launch_windows_installer(&installer_path, &install_dir) {
-                                    Ok(()) => {
-                                        let mut st = ctrl_c.state.lock().unwrap();
-                                        st.update_restart_requested = true;
-                                    }
-                                    Err(e) => {
-                                        let mut st = ctrl_c.state.lock().unwrap();
-                                        st.update_state = UpdateState::Error(e);
-                                    }
-                                }
-                                (ctrl_c.wake_ui)();
-                            }
-                            Err(e) => {
-                                let mut st = ctrl_c.state.lock().unwrap();
-                                st.update_state = UpdateState::Error(e);
-                                (ctrl_c.wake_ui)();
-                            }
-                        }
-                    }
-                    InstallKind::WindowsPortable { .. } => {
-                        let (Some(name), Some(url)) = (
-                            release.portable_zip_name.clone(),
-                            release.portable_zip_url.clone(),
-                        ) else {
-                            let mut st = ctrl_c.state.lock().unwrap();
-                            st.update_state = UpdateState::Error(
-                                "This release does not contain a Windows portable ZIP asset yet."
-                                    .into(),
-                            );
-                            (ctrl_c.wake_ui)();
-                            return;
-                        };
-                        match download_and_verify_release_asset(&release, &name, &url, &stage_root)
-                        {
-                            Ok(zip_path) => {
-                                let mut st = ctrl_c.state.lock().unwrap();
-                                st.update_state = UpdateState::DownloadedPortable {
-                                    version: ver,
-                                    zip_path,
-                                };
-                                (ctrl_c.wake_ui)();
-                            }
-                            Err(e) => {
-                                let mut st = ctrl_c.state.lock().unwrap();
-                                st.update_state = UpdateState::Error(e);
-                                (ctrl_c.wake_ui)();
-                            }
-                        }
-                    }
-                    InstallKind::NonWindows => {
+                let stage_root = match default_update_stage_root() {
+                    Ok(p) => p,
+                    Err(e) => {
                         let mut st = ctrl_c.state.lock().unwrap();
-                        st.update_state = UpdateState::Error(
-                            "In-place installer updates are supported on Windows; open the GitHub Release page to update on Linux/macOS."
-                                .into(),
-                        );
+                        st.update_state = UpdateState::Error(e);
                         (ctrl_c.wake_ui)();
+                        return;
                     }
+                };
+                let Some(asset) = release.asset_for(&install_kind) else {
+                    let mut st = ctrl_c.state.lock().unwrap();
+                    st.update_state = UpdateState::Error(format!(
+                        "This release does not contain a matching package for '{}' yet. Open the GitHub Releases page to download manually.",
+                        install_kind.label()
+                    ));
+                    (ctrl_c.wake_ui)();
+                    return;
+                };
+
+                {
+                    let mut st = ctrl_c.state.lock().unwrap();
+                    st.update_state = UpdateState::Downloading {
+                        version: ver.clone(),
+                        stage: format!("Downloading & SHA-256 verifying {}...", asset.name),
+                    };
+                }
+                (ctrl_c.wake_ui)();
+
+                let verified_path = match download_and_verify_release_asset_for(
+                    &release,
+                    &install_kind,
+                    &asset,
+                    &stage_root,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::Error(e);
+                        (ctrl_c.wake_ui)();
+                        return;
+                    }
+                };
+
+                let apply_stage = match &install_kind {
+                    InstallKind::LinuxDeb { .. } | InstallKind::LinuxArchPkg { .. } => {
+                        format!(
+                            "SHA-256 verified! Waiting for administrator authorization to install v{ver}..."
+                        )
+                    }
+                    _ => format!("SHA-256 verified! Applying v{ver} update..."),
+                };
+                {
+                    let mut st = ctrl_c.state.lock().unwrap();
+                    st.update_state = UpdateState::Downloading {
+                        version: ver.clone(),
+                        stage: apply_stage,
+                    };
+                }
+                (ctrl_c.wake_ui)();
+
+                // Remember whether we took the modem down, so a canceled or failed apply
+                // (pkexec dismissed, partial tarball replace, ...) can bring it back up.
+                let mut modem_stopped_was_active = None;
+                let res = apply_verified_update(
+                    &install_kind,
+                    &ver,
+                    &verified_path,
+                    &stage_root,
+                    || {
+                        let was_active = matches!(
+                            ctrl_c.state.lock().unwrap().conn_state,
+                            ConnectionState::Connected { .. } | ConnectionState::Connecting
+                        );
+                        modem_stopped_was_active = Some(was_active);
+                        ctrl_c.save_config();
+                        ctrl_c.stop_or_disconnect();
+                    },
+                );
+                let restore_modem = !matches!(res, Ok(ApplyUpdateResult::Relaunching { .. }))
+                    && modem_stopped_was_active == Some(true);
+
+                match res {
+                    Ok(ApplyUpdateResult::Relaunching { detail }) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::LaunchingInstaller {
+                            version: ver,
+                            detail,
+                        };
+                        st.update_restart_requested = true;
+                    }
+                    Ok(ApplyUpdateResult::ManualAction {
+                        file_path,
+                        command_hint,
+                        guidance,
+                    }) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::ManualInstallReady {
+                            version: ver,
+                            file_path,
+                            command_hint,
+                            guidance,
+                        };
+                    }
+                    Err(e) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::Error(e);
+                    }
+                }
+                (ctrl_c.wake_ui)();
+                if restore_modem {
+                    ctrl_c.start_or_connect();
                 }
             })
             .ok();

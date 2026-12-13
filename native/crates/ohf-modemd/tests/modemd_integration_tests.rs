@@ -559,9 +559,18 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     wl_ctrl_a.write_all(b"VERSION\r").unwrap();
-    let mut wl_buf = [0u8; 256];
-    let wn = wl_ctrl_a.read(&mut wl_buf).unwrap();
-    let wl_ver = String::from_utf8_lossy(&wl_buf[..wn]);
+    // Unsolicited status broadcasts (e.g. "SN 46.0\r", "BITRATE ...\r") can arrive
+    // ahead of the VERSION reply on a live connected link, so read until we see it.
+    let mut wl_ver = String::new();
+    let wl_deadline = Instant::now() + Duration::from_secs(3);
+    while !wl_ver.contains("VERSION VARA HF") && Instant::now() < wl_deadline {
+        let mut wl_buf = [0u8; 256];
+        match wl_ctrl_a.read(&mut wl_buf) {
+            Ok(0) => break,
+            Ok(wn) => wl_ver.push_str(&String::from_utf8_lossy(&wl_buf[..wn])),
+            Err(e) => panic!("read VERSION failed after {wl_ver:?}: {e}"),
+        }
+    }
     assert!(wl_ver.contains("VERSION VARA HF"), "got {wl_ver:?}");
 
     let mut wl_data_a = TcpStream::connect(("127.0.0.1", tnc_data_a)).unwrap();
