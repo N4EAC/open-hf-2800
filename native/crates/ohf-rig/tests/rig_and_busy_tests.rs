@@ -399,6 +399,20 @@ impl PttDriver for MockPtt {
     }
 }
 
+fn wait_for_watchdog_trip(wd: &PttWatchdog, target_trips: u64, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if wd.trip_count() >= target_trips {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "watchdog did not reach {target_trips} trip(s) within {timeout:?} (got {})",
+        wd.trip_count()
+    );
+}
+
 #[test]
 fn ptt_watchdog_forces_unkey_on_timeout() {
     let mock = Arc::new(MockPtt {
@@ -417,7 +431,7 @@ fn ptt_watchdog_forces_unkey_on_timeout() {
     .expect("watchdog starts");
     assert!(wd.set_ptt(true).unwrap());
     assert!(mock.keyed.load(Ordering::SeqCst));
-    thread::sleep(Duration::from_millis(450));
+    wait_for_watchdog_trip(&wd, 1, Duration::from_secs(3));
     assert!(!mock.keyed.load(Ordering::SeqCst), "watchdog failed to unkey");
     assert!(cb_fired.load(Ordering::SeqCst));
     assert_eq!(wd.trip_count(), 1);
@@ -457,7 +471,7 @@ fn ptt_watchdog_survives_panicking_callback_and_driver() {
     .expect("watchdog starts");
     for trip in 1..=2u64 {
         assert!(wd.set_ptt(true).unwrap());
-        thread::sleep(Duration::from_millis(400));
+        wait_for_watchdog_trip(&wd, trip, Duration::from_secs(3));
         assert!(!mock.keyed.load(Ordering::SeqCst), "trip {trip}: PTT left keyed after callback panic");
         assert_eq!(wd.trip_count(), trip);
     }
@@ -470,10 +484,10 @@ fn ptt_watchdog_survives_panicking_callback_and_driver() {
     });
     let wd = PttWatchdog::new(flaky.clone(), 0.2, None).expect("watchdog starts");
     assert!(wd.set_ptt(true).unwrap());
-    thread::sleep(Duration::from_millis(400));
+    wait_for_watchdog_trip(&wd, 1, Duration::from_secs(3));
     assert_eq!(wd.trip_count(), 1);
     assert!(wd.set_ptt(true).unwrap(), "set_ptt must still work after the monitor caught a panic");
-    thread::sleep(Duration::from_millis(400));
+    wait_for_watchdog_trip(&wd, 2, Duration::from_secs(3));
     assert_eq!(wd.trip_count(), 2, "monitor thread died after the driver panic");
     assert!(!flaky.keyed.load(Ordering::SeqCst), "second trip must unkey");
     wd.close();

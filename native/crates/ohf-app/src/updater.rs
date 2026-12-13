@@ -99,8 +99,14 @@ impl InstallKind {
                 "arm64" | "aarch64" => Some("SHA256SUMS-linux-arm64.txt"),
                 _ => Some("SHA256SUMS-linux-x86_64.txt"),
             },
-            Self::LinuxArchPkg { .. } => Some("SHA256SUMS-arch-x86_64.txt"),
-            Self::MacOsAppBundle { .. } => Some("SHA256SUMS-macos-arm64.txt"),
+            Self::LinuxArchPkg { arch } => match arch_pkg_arch(arch) {
+                "aarch64" => Some("SHA256SUMS-arch-aarch64.txt"),
+                _ => Some("SHA256SUMS-arch-x86_64.txt"),
+            },
+            Self::MacOsAppBundle { arch, .. } => match deb_tar_arch(arch) {
+                "arm64" => Some("SHA256SUMS-macos-arm64.txt"),
+                _ => Some("SHA256SUMS-macos-x86_64.txt"),
+            },
             Self::SourceOrUnknown => None,
         }
     }
@@ -915,6 +921,28 @@ pub fn launch_windows_installer(_installer_path: &Path, _install_dir: &Path) -> 
     Err("In-place installer upgrade is only supported on Windows.".into())
 }
 
+/// Format a user-facing reason for a non-zero `pkexec` exit status.
+///
+/// Per `pkexec(1)`:
+/// - `126`: the user dismissed the authentication dialog.
+/// - `127`: authorization failed (commonly no polkit authentication agent running in the session).
+pub fn describe_pkexec_failure(code: i32, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    match code {
+        126 => "Administrator authorization was canceled.".to_owned(),
+        127 => {
+            if trimmed.is_empty() {
+                "No polkit authentication agent is available (or authorization could not be completed)."
+                    .to_owned()
+            } else {
+                format!("No polkit authentication agent / authorization unavailable ({trimmed}).")
+            }
+        }
+        _ if trimmed.is_empty() => format!("Package installer exited with status {code}."),
+        _ => format!("Package installer failed: {trimmed}"),
+    }
+}
+
 /// Shell-quote a filesystem path for copyable manual fallback commands.
 pub fn shell_quote_posix(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -1378,13 +1406,7 @@ where
                 }
                 let code = out.status.code().unwrap_or(-1);
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                let why = if code == 126 || code == 127 {
-                    "Administrator authorization was canceled.".to_owned()
-                } else if stderr.is_empty() {
-                    format!("Package installer exited with status {code}.")
-                } else {
-                    format!("Package installer failed: {stderr}")
-                };
+                let why = describe_pkexec_failure(code, &stderr);
                 Ok(ApplyUpdateResult::ManualAction {
                     file_path: verified_file.to_path_buf(),
                     command_hint: Some(manual_cmd),
@@ -2098,5 +2120,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_checksums_filename_tracks_architecture() {
+        assert_eq!(
+            InstallKind::LinuxArchPkg {
+                arch: "x86_64".into()
+            }
+            .fallback_checksums_filename(),
+            Some("SHA256SUMS-arch-x86_64.txt")
+        );
+        assert_eq!(
+            InstallKind::LinuxArchPkg {
+                arch: "aarch64".into()
+            }
+            .fallback_checksums_filename(),
+            Some("SHA256SUMS-arch-aarch64.txt")
+        );
+        assert_eq!(
+            InstallKind::MacOsAppBundle {
+                app_bundle: PathBuf::from("/Applications/open-hf-2800.app"),
+                arch: "arm64".into(),
+            }
+            .fallback_checksums_filename(),
+            Some("SHA256SUMS-macos-arm64.txt")
+        );
+        assert_eq!(
+            InstallKind::MacOsAppBundle {
+                app_bundle: PathBuf::from("/Applications/open-hf-2800.app"),
+                arch: "x86_64".into(),
+            }
+            .fallback_checksums_filename(),
+            Some("SHA256SUMS-macos-x86_64.txt")
+        );
+    }
+
+    #[test]
+    fn pkexec_failure_distinguishes_cancel_from_missing_agent() {
+        assert!(describe_pkexec_failure(126, "").contains("canceled"));
+        let no_agent = describe_pkexec_failure(127, "");
+        assert!(no_agent.contains("polkit authentication agent"), "{no_agent}");
+        assert!(!no_agent.contains("canceled"), "{no_agent}");
+        let with_err = describe_pkexec_failure(127, "No authentication agent found");
+        assert!(with_err.contains("No authentication agent found"), "{with_err}");
+        assert!(describe_pkexec_failure(1, "dpkg locked").contains("dpkg locked"));
     }
 }
