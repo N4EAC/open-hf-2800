@@ -1362,4 +1362,281 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
     }
+
+    fn color_name(c: Color) -> &'static str {
+        match c {
+            Color::Reset => "reset",
+            Color::Black => "black",
+            Color::Red => "red",
+            Color::Green => "green",
+            Color::Yellow => "yellow",
+            Color::Blue => "blue",
+            Color::Magenta => "magenta",
+            Color::Cyan => "cyan",
+            Color::Gray => "gray",
+            Color::DarkGray => "dark_gray",
+            Color::LightRed => "light_red",
+            Color::LightGreen => "light_green",
+            Color::LightYellow => "light_yellow",
+            Color::LightBlue => "light_blue",
+            Color::LightMagenta => "light_magenta",
+            Color::LightCyan => "light_cyan",
+            Color::White => "white",
+            _ => "reset",
+        }
+    }
+
+    fn dump_buffer_json(app: &TuiApp, w: u16, h: u16, path: &std::path::Path) {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            render(f, app);
+        })
+        .unwrap();
+        let cursor_pos = (app.input_mode == InputMode::Command)
+            .then(|| term.get_cursor_position().ok().map(|p| (p.x, p.y)))
+            .flatten();
+        let buf = term.backend().buffer();
+        let mut rows = Vec::with_capacity(h as usize);
+        for y in 0..h {
+            let mut row = Vec::with_capacity(w as usize);
+            for x in 0..w {
+                let c = &buf[(x, y)];
+                row.push(serde_json::json!({
+                    "s": c.symbol(),
+                    "fg": color_name(c.fg),
+                    "bg": color_name(c.bg),
+                    "b": c.modifier.contains(Modifier::BOLD),
+                    "d": c.modifier.contains(Modifier::DIM),
+                    "r": c.modifier.contains(Modifier::REVERSED),
+                }));
+            }
+            rows.push(row);
+        }
+        let doc = serde_json::json!({
+            "width": w,
+            "height": h,
+            "cursor": cursor_pos,
+            "rows": rows,
+        });
+        std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    /// Reproducible documentation screenshot capture (run on `random` via
+    /// `cargo test -p ohf-tui -- capture_tui_doc_buffers --ignored --nocapture`,
+    /// then render & annotate with `python3 docs/scripts/annotate_tui_screenshots.py`).
+    #[test]
+    #[ignore]
+    fn capture_tui_doc_buffers() {
+        use chrono::Duration as ChronoDuration;
+        use ohf_app::{FileTransferItem, QsoFeedItem, TransferDir};
+
+        let cfg = ClientConfig {
+            callsign: "NT7S-1".into(),
+            grid: "CN85kc".into(),
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.conn_state = ConnectionState::Connected {
+                host: "100.64.0.12".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: false,
+            };
+            st.link_status = Some(
+                serde_json::from_str(
+                    r#"{
+                        "callsign": "NT7S-1",
+                        "state": "CONNECTED",
+                        "peer": "W7AW",
+                        "session_id": 18977,
+                        "last_disconnect_reason": null,
+                        "tx_gear": "G4",
+                        "tx_bps": 5400,
+                        "narrow_only": false,
+                        "narrow_locked": false,
+                        "unattended": false,
+                        "regulatory_blocks": 0,
+                        "channel_busy": false,
+                        "ignore_busy": false,
+                        "session_carrier_hz": 1500.0,
+                        "narrow_slots_hz": [600.0, 1150.0, 1700.0, 2250.0],
+                        "monitor_dgrams": true,
+                        "dial_freq_hz": 14115000.0,
+                        "cat_live": true,
+                        "cat_rig_model": 3073,
+                        "cat_rig_name": "Icom IC-7300",
+                        "rx_snr_db": 19.4,
+                        "rx_evm_db": -27.2,
+                        "tx_check": {
+                            "state": "confirmed",
+                            "reports": 14,
+                            "best_evm_db": -27.2,
+                            "best_peer": "W7AW",
+                            "best_gear": "G4"
+                        },
+                        "rx_cfo_hz": 4.2,
+                        "hum_freq_hz": 0.0,
+                        "delay_spread_ms": 0.42,
+                        "doppler_coherence": 0.996,
+                        "rx_channel_seq": 12,
+                        "rx_doppler_hz": 0.35,
+                        "rx_blanked_frac": 0.004,
+                        "rx_h_profile_db": [-1.2, -0.6, -0.2, 0.1, 0.3, 0.5, 0.2, 0.0, -0.1, 0.2, 0.4, 0.1, -0.2, -0.5, -0.9, -1.3],
+                        "rx_h_profile_wide": true,
+                        "tx_queue_bytes": 1240,
+                        "pending_dgrams": 0,
+                        "pending_beacons": 0,
+                        "heard_count": 4,
+                        "in_flight_seq": 42,
+                        "in_flight_rv": 0,
+                        "frames_tx": 18,
+                        "frames_rx": 21,
+                        "harq_repairs_tx": 1,
+                        "harq_repairs_rx": 0,
+                        "bytes_tx_app": 14200,
+                        "bytes_rx_app": 18800,
+                        "bytes_tx_wire": 16400,
+                        "id_due_in_sec": 482.0
+                    }"#,
+                )
+                .unwrap(),
+            );
+            if let Some(ls) = st.link_status.clone() {
+                st.coaching.on_link_status(&ls, Instant::now());
+            }
+
+            // Realistic SSB 2.8 kHz passband FFT spectrum + RX audio meter
+            let n_bins = st.waterfall.n_bins;
+            let hz_per_bin = (AUDIO_FS_HZ as f32) / 4096.0;
+            let mut bins = vec![0u8; n_bins];
+            let mut rng: u64 = 0x5EED_2800_1234_5678;
+            for (i, b) in bins.iter_mut().enumerate() {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((rng >> 40) as f32) / (1u64 << 24) as f32;
+                let f = (i as f32) * hz_per_bin;
+                let mut db = if f < 220.0 {
+                    -96.0 + (f / 220.0) * 18.0
+                } else if f > 2900.0 {
+                    (-78.0 - (f - 2900.0) * 0.045).max(-108.0)
+                } else {
+                    -76.0 + (u - 0.5) * 6.0
+                };
+                // Active 2.4 kHz wide G4 burst around 1500 Hz
+                if (350.0..=2650.0).contains(&f) {
+                    let edge = ((f - 350.0) / 140.0).min((2650.0 - f) / 140.0).clamp(0.0, 1.0);
+                    db = db.max(-34.0 * edge - 76.0 * (1.0 - edge) + (u - 0.5) * 4.0);
+                }
+                *b = dbfs_to_u8(db);
+            }
+            st.waterfall.push_fft_row(
+                &FftRow {
+                    ts_us: 1_000_000,
+                    fs_hz: AUDIO_FS_HZ,
+                    fft_size: 4096,
+                    bin_start: 0,
+                    state_flags: 0,
+                    rx_rms_dbfs: -31.0,
+                    rx_peak_dbfs: -19.0,
+                    tx_rms_dbfs: -120.0,
+                    bins,
+                },
+                0.5,
+            );
+            st.waterfall.measured_fps = 12.0;
+
+            st.push_chat("SYSTEM", "Link state -> CONNECTED (peer: W7AW)", false, true);
+            st.push_chat("NT7S-1", "GM from Amity OR! Signal is solid +19 dB here on 20m.", true, false);
+            st.push_chat("W7AW", "Solid copy in Seattle! ACM stepped straight up to G4 (5400 bps).", false, false);
+            st.push_chat("FILE", "Received 'wx_chart_pnw.png' (SHA-256 PASS)", false, true);
+            st.push_chat("NT7S-1", "Got the weather chart cleanly, sending field report now.", true, false);
+
+            st.transfers.push(FileTransferItem {
+                id: 1,
+                dir: TransferDir::Incoming,
+                name: "wx_chart_pnw.png".into(),
+                peer: "W7AW".into(),
+                size: 18_420,
+                bytes_done: 18_420,
+                sha256: "9686ed8dd5bfd7fb1f0735a43bfb9fcb5b7b511e7c3e6731ba116e84dce1c4ba".into(),
+                sha_ok: Some(true),
+                path: Some("/home/jason/.local/share/open-hf-2800/inbox/wx_chart_pnw.png".into()),
+                done: true,
+                error: None,
+            });
+            st.transfers.push(FileTransferItem {
+                id: 2,
+                dir: TransferDir::Outgoing,
+                name: "report.pdf".into(),
+                peer: "W7AW".into(),
+                size: 10_240,
+                bytes_done: 6_960,
+                sha256: "4e1243bd22c66e76c2ba9eddc1f91394e57f9f83".into(),
+                sha_ok: None,
+                path: Some("/home/jason/Documents/report.pdf".into()),
+                done: false,
+                error: None,
+            });
+
+            let now = Utc::now();
+            for (call, age_s, snr, evm, slot, gear, grid, rx_n) in [
+                ("K7POTA", 18, 14.2, -23.1, 600.0, "N2", "CN85", 4),
+                ("N7SOTA", 37, 8.6, -18.4, 1700.0, "G0", "DN06", 2),
+                ("VE7DX", 64, 11.8, -21.0, 2250.0, "N3", "CN89", 3),
+                ("W7AW", 4, 19.4, -27.2, 1500.0, "G4", "CN87", 21),
+            ] {
+                st.heard.insert(
+                    call.into(),
+                    HeardEntry {
+                        callsign: call.into(),
+                        last_seen: now - ChronoDuration::seconds(age_s),
+                        snr_db: snr,
+                        evm_db: evm,
+                        carrier_hz: slot,
+                        rf_freq_hz: Some(14_115_000.0),
+                        gear: gear.into(),
+                        grid: grid.into(),
+                        caps: vec![],
+                        last_kind: "DGRAM".into(),
+                        rx_count: rx_n,
+                    },
+                );
+            }
+            for (age_s, src, dst, slot, gear, snr, text, to_us) in [
+                (52, "VE7DX", "CQ", 2250.0, "N3", 11.8, "CQ DE VE7DX CN89", false),
+                (37, "N7SOTA", "BEACON", 1700.0, "G0", 8.6, "Beacon DN06 37 dBm SOTA,QRP", false),
+                (18, "K7POTA", "CQ", 600.0, "N2", 14.2, "CQ POTA US-3182 DE K7POTA CN85", false),
+                (7, "K7POTA", "NT7S-1", 600.0, "N2", 14.8, "NT7S-1 DE K7POTA +12 CN85", true),
+            ] {
+                st.qso_feed.push_back(QsoFeedItem {
+                    utc: now - ChronoDuration::seconds(age_s),
+                    src: src.into(),
+                    dst: dst.into(),
+                    carrier_hz: slot,
+                    gear: gear.into(),
+                    snr_db: Some(snr),
+                    text: text.into(),
+                    addressed_to_us: to_us,
+                });
+            }
+        }
+
+        let out_dir = std::path::Path::new("/tmp/ohf_tui_doc_shots");
+        std::fs::create_dir_all(out_dir).unwrap();
+
+        let mut app = TuiApp::new(ctrl, true);
+        app.active_tab = TuiTab::ChatFiles;
+        app.input_mode = InputMode::Normal;
+        dump_buffer_json(&app, 140, 26, &out_dir.join("01_tui_chat_files.json"));
+
+        app.active_tab = TuiTab::RapidQso;
+        app.heard_selected = 0; // K7POTA on 600 Hz
+        app.active_slot_idx = 0; // 600 Hz
+        app.input_mode = InputMode::Command;
+        app.input = "/log K7POTA +14 +12 CN85 POTA US-3182".into();
+        app.input_cursor = app.input.len();
+        dump_buffer_json(&app, 140, 26, &out_dir.join("02_tui_rapid_qso.json"));
+    }
 }
