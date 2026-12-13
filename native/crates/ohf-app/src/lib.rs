@@ -36,8 +36,8 @@ pub use state::{
     HeardEntry, QsoFeedItem, TelemetryWakePacer, TransferDir, SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
-    detect_install_kind, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,
-    CURRENT_VERSION, GITHUB_RELEASES_PAGE,
+    detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
+    ReleaseInfo, UpdateCheckOutcome, UpdateState, CURRENT_VERSION, GITHUB_RELEASES_PAGE,
 };
 pub use waterfall::{WaterfallStore, WATERFALL_BINS, WATERFALL_HISTORY_ROWS};
 

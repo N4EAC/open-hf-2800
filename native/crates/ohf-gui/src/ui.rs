@@ -9,9 +9,9 @@ use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
     list_qsl_templates, render_qsl_for_state, AppController, ConnectionState, DaemonMode,
-    DiagnosticReportInput, ExportedBundle, InstallKind, PttKind, QslTemplateEntry, QsoLogEntry,
-    ReportKind, TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
-    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    DiagnosticReportInput, ExportedBundle, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
+    TransferDir, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL,
+    DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 
@@ -446,7 +446,7 @@ impl OhfGuiApp {
                             }
                         }
                         UpdateState::Downloading { version, .. }
-                        | UpdateState::LaunchingInstaller { version } => {
+                        | UpdateState::LaunchingInstaller { version, .. } => {
                             if ui
                                 .small_button(format!("Updating v{version}..."))
                                 .clicked()
@@ -454,9 +454,9 @@ impl OhfGuiApp {
                                 self.show_update_modal = true;
                             }
                         }
-                        UpdateState::DownloadedPortable { version, .. }
+                        UpdateState::ManualInstallReady { version, .. }
                             if ui
-                                .small_button(format!("v{version} ZIP Ready"))
+                                .small_button(format!("v{version} Ready"))
                                 .clicked() =>
                         {
                             self.show_update_modal = true;
@@ -2752,26 +2752,28 @@ impl OhfGuiApp {
                                     .color(Color32::from_rgb(245, 210, 110)),
                             );
                         }
-                        UpdateState::DownloadedPortable { version, zip_path } => {
+                        UpdateState::ManualInstallReady {
+                            version, file_path, ..
+                        } => {
                             ui.label(
                                 RichText::new(format!(
-                                    "Verified v{version} portable ZIP saved to {}",
-                                    zip_path.display()
+                                    "Verified v{version} package saved to {}",
+                                    file_path.display()
                                 ))
                                 .color(Color32::from_rgb(130, 240, 175)),
                             );
+                            if ui.small_button("View Instructions").clicked() {
+                                self.show_update_modal = true;
+                            }
                             if ui.small_button("Open Folder").clicked() {
-                                if let Some(p) = zip_path.parent() {
+                                if let Some(p) = file_path.parent() {
                                     open_in_file_manager(&p.to_string_lossy());
                                 }
                             }
                         }
-                        UpdateState::LaunchingInstaller { version } => {
+                        UpdateState::LaunchingInstaller { detail, .. } => {
                             ui.label(
-                                RichText::new(format!(
-                                    "Launching verified v{version} installer — closing app..."
-                                ))
-                                .color(Color32::from_rgb(130, 240, 175)),
+                                RichText::new(detail).color(Color32::from_rgb(130, 240, 175)),
                             );
                         }
                         UpdateState::Error(err) => {
@@ -3556,7 +3558,7 @@ impl OhfGuiApp {
 
                         ui.label(
                             RichText::new(
-                                "Downloads are verified against SHA256SUMS-windows-x64.txt before launching. \
+                                "Downloads are verified against SHA256SUMS.txt before applying. \
                                  The modem will unkey and stop cleanly before upgrading.",
                             )
                             .size(11.0)
@@ -3565,47 +3567,25 @@ impl OhfGuiApp {
                         ui.add_space(8.0);
 
                         ui.horizontal_wrapped(|ui| {
-                            match &install_kind {
-                                InstallKind::WindowsInstaller { .. } => {
-                                    let can_install =
-                                        rel.setup_exe_url.is_some() && rel.checksums_url.is_some();
-                                    if ui
-                                        .add_enabled(
-                                            can_install,
-                                            egui::Button::new(
-                                                RichText::new("Download & Install Update")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(24, 108, 66)),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Release is missing the Windows installer or SHA256SUMS asset",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.ctrl.install_available_update(rel.clone());
-                                    }
+                            if let Some(btn_label) = install_kind.action_button_label() {
+                                let matched_asset = rel.asset_for(&install_kind);
+                                let can_install = matched_asset.is_some()
+                                    && rel.checksums_url_for(&install_kind).is_some();
+                                let btn = egui::Button::new(
+                                    RichText::new(btn_label).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(24, 108, 66));
+                                let resp = ui.add_enabled(can_install, btn);
+                                let resp = if let Some(asset) = &matched_asset {
+                                    resp.on_hover_text(format!("Package: {}", asset.name))
+                                } else {
+                                    resp.on_disabled_hover_text(
+                                        "Release does not include a matching package or SHA256SUMS file for this platform yet",
+                                    )
+                                };
+                                if resp.clicked() {
+                                    self.ctrl.install_available_update((**rel).clone());
                                 }
-                                InstallKind::WindowsPortable { .. } => {
-                                    let can_dl = rel.portable_zip_url.is_some()
-                                        && rel.checksums_url.is_some();
-                                    if ui
-                                        .add_enabled(
-                                            can_dl,
-                                            egui::Button::new(
-                                                RichText::new("Download Verified Portable ZIP")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(24, 108, 66)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.ctrl.install_available_update(rel.clone());
-                                    }
-                                }
-                                InstallKind::NonWindows => {}
                             }
                             if ui.button("Open Release Page").clicked() {
                                 ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
@@ -3623,29 +3603,44 @@ impl OhfGuiApp {
                         );
                         ui.label(stage);
                     }
-                    UpdateState::LaunchingInstaller { version } => {
+                    UpdateState::LaunchingInstaller { detail, .. } => {
                         ui.label(
-                            RichText::new(format!(
-                                "SHA-256 verified! Launching v{version} installer — open-hf-2800 will close and relaunch automatically."
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(120, 240, 175)),
+                            RichText::new(detail)
+                                .strong()
+                                .color(Color32::from_rgb(120, 240, 175)),
                         );
                     }
-                    UpdateState::DownloadedPortable { version, zip_path } => {
+                    UpdateState::ManualInstallReady {
+                        version,
+                        file_path,
+                        command_hint,
+                        guidance,
+                    } => {
                         ui.label(
-                            RichText::new(format!(
-                                "SHA-256 verified! Portable ZIP for v{version} saved to:"
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(120, 240, 175)),
+                            RichText::new(format!("SHA-256 verified! Package for v{version} saved to:"))
+                                .strong()
+                                .color(Color32::from_rgb(120, 240, 175)),
                         );
-                        ui.monospace(zip_path.display().to_string());
-                        ui.label("Close open-hf-2800 and extract the ZIP to replace your portable folder.");
+                        ui.monospace(file_path.display().to_string());
+                        ui.add_space(4.0);
+                        ui.label(guidance);
+                        if let Some(cmd) = command_hint {
+                            ui.add_space(4.0);
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(11, 15, 22))
+                                .show(ui, |ui| {
+                                    ui.monospace(cmd);
+                                });
+                        }
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(cmd) = command_hint {
+                                if ui.button("Copy Command").clicked() {
+                                    ctx.copy_text(cmd.clone());
+                                }
+                            }
                             if ui.button("Open Download Folder").clicked() {
-                                if let Some(parent) = zip_path.parent() {
+                                if let Some(parent) = file_path.parent() {
                                     open_in_file_manager(&parent.to_string_lossy());
                                 }
                             }
