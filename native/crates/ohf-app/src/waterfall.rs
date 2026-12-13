@@ -44,6 +44,7 @@ pub struct WaterfallStore {
     pub tags: VecDeque<StampedWaterfallTag>,
     /// Rolling measured telemetry FPS estimate.
     pub measured_fps: f32,
+    avg_dt_sec: f32,
     last_ts_us: u64,
 }
 
@@ -74,6 +75,7 @@ impl WaterfallStore {
             constellation: None,
             tags: VecDeque::with_capacity(MAX_WATERFALL_TAGS),
             measured_fps: 0.0,
+            avg_dt_sec: 0.0,
             last_ts_us: 0,
         }
     }
@@ -108,15 +110,19 @@ impl WaterfallStore {
         }
         self.state_flags = row.state_flags;
 
-        if self.last_ts_us > 0 && row.ts_us > self.last_ts_us {
+        if self.last_ts_us > 0 && row.ts_us >= self.last_ts_us {
             let dt = (row.ts_us - self.last_ts_us) as f32 * 1e-6;
-            if dt > 1e-4 && dt < 2.0 {
-                let inst_fps = 1.0 / dt;
-                self.measured_fps = if self.measured_fps <= 0.1 {
-                    inst_fps
+            if dt < 2.0 {
+                // Smooth inter-frame period (dt) rather than instantaneous 1/dt:
+                // averaging 1/dt severely overestimates FPS on bursty arrivals (#52).
+                self.avg_dt_sec = if self.avg_dt_sec <= 0.0 {
+                    dt.max(1e-4)
                 } else {
-                    self.measured_fps * 0.92 + inst_fps * 0.08
+                    self.avg_dt_sec * 0.92 + dt * 0.08
                 };
+                if self.avg_dt_sec >= 1e-4 {
+                    self.measured_fps = 1.0 / self.avg_dt_sec;
+                }
             }
         }
         self.last_ts_us = row.ts_us;
@@ -169,5 +175,44 @@ impl WaterfallStore {
     pub fn row_slice(&self, row_idx: usize) -> &[u8] {
         let off = (row_idx % self.history_rows) * self.n_bins;
         &self.rows[off..off + self.n_bins]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_proto::dbfs_to_u8;
+
+    #[test]
+    fn measured_fps_smooths_dt_so_bursty_arrivals_do_not_inflate_fps() {
+        let mut wf = WaterfallStore::new(16, 32);
+        let bins = vec![dbfs_to_u8(-90.0); 16];
+        // Simulate 3 frames every 200 ms (true average rate = 15.0 fps) arriving in
+        // back-to-back micro-bursts (500 us, 500 us, 199_000 us) like #52.
+        let mut ts_us = 1_000_000u64;
+        for _ in 0..40 {
+            for &delta_us in &[500u64, 500, 199_000] {
+                ts_us += delta_us;
+                wf.push_fft_row(
+                    &FftRow {
+                        ts_us,
+                        fs_hz: AUDIO_FS_HZ,
+                        fft_size: 4096,
+                        bin_start: 0,
+                        state_flags: 0,
+                        rx_rms_dbfs: -50.0,
+                        rx_peak_dbfs: -30.0,
+                        tx_rms_dbfs: -120.0,
+                        bins: bins.clone(),
+                    },
+                    0.5,
+                );
+            }
+        }
+        assert!(
+            (12.0..=18.5).contains(&wf.measured_fps),
+            "expected ~15 fps on 3-frames-per-200ms bursty stream, got {:.1}",
+            wf.measured_fps
+        );
     }
 }
