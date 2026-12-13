@@ -510,6 +510,8 @@ fn two_supervised_modemd_daemons_full_ipc_ohft_file_winlink_and_kiss() {
     kiss_s_b
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
+    // Let d_b's KISS accept thread register kiss_s_b before d_a transmits.
+    std::thread::sleep(Duration::from_millis(100));
     // FEND 0x00 "APRS-TEST" FEND
     let mut kiss_frame = vec![0xC0, 0x00];
     kiss_frame.extend_from_slice(b"APRS-TEST");

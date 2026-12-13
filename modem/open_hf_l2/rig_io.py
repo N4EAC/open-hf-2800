@@ -2314,6 +2314,11 @@ class UdpAudioBackend(BaseRigBackend):
         self.peer = (peer_host, peer_port)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                self._sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+            except OSError:
+                pass
         self._sock.bind((bind_host, bind_port))
         self._sock.settimeout(0.2)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
@@ -2339,6 +2344,10 @@ class UdpAudioBackend(BaseRigBackend):
         for idx, ch in enumerate(chunks):
             pkt = struct.pack(">HHH", self._tx_id, idx, total) + ch
             self._sock.sendto(pkt, self.peer)
+            # Match ohf-rig's UdpAudioBackend pacing so unpaced >256 KiB bursts never overflow
+            # OS default UDP receive buffers (e.g. Linux 212 KiB rmem_max, Windows 64 KiB).
+            if total > 2 and idx % 2 == 1 and idx + 1 < total:
+                time.sleep(0.001)
 
     def transmit_cw(self, usb_audio: np.ndarray) -> bool:
         if not self._begin_simple_tx():
