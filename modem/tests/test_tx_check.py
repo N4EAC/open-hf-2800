@@ -131,9 +131,108 @@ def test_tx_check_logs_include_cat_rig_metadata() -> None:
     print("[PASS] Python tx_check_report/confirmed logs include CAT rig metadata")
 
 
+def test_flrig_rig_name_probe_civ_names_and_cat_gating() -> None:
+    import xmlrpc.client
+    from open_hf_l2.rig_io import CatPoller, CivPtt, FlrigPtt, civ_addr_rig_name
+
+    class FakeRig:
+        def __init__(self) -> None:
+            self.vfo_down = False
+            self.xcvr_errors = 1
+            self.xcvr: object = "Yaesu FT-710"
+            self.xcvr_calls = 0
+
+        def get_vfo(self) -> str:
+            if self.vfo_down:
+                raise ConnectionRefusedError("flrig down")
+            return "14070000"
+
+        def get_xcvr(self) -> object:
+            self.xcvr_calls += 1
+            if self.xcvr_errors > 0:
+                self.xcvr_errors -= 1
+                raise TimeoutError("slow flrig")
+            if isinstance(self.xcvr, Exception):
+                raise self.xcvr
+            return self.xcvr
+
+    class FakeProxy:
+        def __init__(self, rig: FakeRig) -> None:
+            self.rig = rig
+
+    rig = FakeRig()
+    fl = FlrigPtt()
+    fl._poll_proxy = FakeProxy(rig)  # type: ignore[assignment]
+    # A failed get_xcvr is retried on the next poll; once answered it is not asked again.
+    assert fl.get_dial_freq_hz() == 14_070_000.0 and fl.rig_info() == (None, None)
+    assert fl.get_dial_freq_hz() == 14_070_000.0 and fl.rig_info() == (None, "Yaesu FT-710")
+    calls = rig.xcvr_calls
+    fl.get_dial_freq_hz()
+    assert rig.xcvr_calls == calls
+    # One failed poll keeps the name; the next answer re-reads it.
+    rig.vfo_down = True
+    assert fl.get_dial_freq_hz() is None and fl.rig_info()[1] == "Yaesu FT-710"
+    rig.vfo_down, rig.xcvr = False, "Icom IC-7300"
+    fl.get_dial_freq_hz()
+    assert fl.rig_info()[1] == "Icom IC-7300"
+    # Faults, numbers and non-strings give no name.
+    for bad in (xmlrpc.client.Fault(1, "unknown method"), "14070000", 0, "  "):
+        rig.vfo_down = True
+        fl.get_dial_freq_hz()
+        rig.vfo_down, rig.xcvr = False, bad
+        fl.get_dial_freq_hz()
+        assert fl.rig_info()[1] is None, bad
+    # Given up on after three failed calls.
+    rig.vfo_down = True
+    fl.get_dial_freq_hz()
+    rig.vfo_down, rig.xcvr_errors = False, 100
+    before = rig.xcvr_calls
+    for _ in range(6):
+        fl.get_dial_freq_hz()
+    assert rig.xcvr_calls - before == 3
+
+    assert civ_addr_rig_name(0x94) == "Icom IC-7300 (CI-V 0x94)"
+    assert civ_addr_rig_name(0x8E) == "Icom IC-7850/7851 (CI-V 0x8E)"
+    assert civ_addr_rig_name(0x96) == "Icom IC-R8600 (CI-V 0x96)"
+    assert civ_addr_rig_name(0x42) == "Icom CI-V (0x42)"
+    civ = CivPtt.__new__(CivPtt)
+    civ.rig_addr = 0xA4
+    assert civ.rig_info() == (None, "Icom IC-705 (CI-V 0xA4)")
+
+    # CatPoller reports the name only while CAT is live.
+    rig.xcvr_errors, rig.xcvr, rig.vfo_down = 0, "Icom IC-7300", True
+    fl.get_dial_freq_hz()
+    rig.vfo_down = False
+    poller = CatPoller(fl, interval_sec=0.0, max_backoff_sec=0.0, offline_after=1)
+    poller.refresh(False)
+    assert poller.status()["cat_rig_name"] == "Icom IC-7300"
+    rig.vfo_down = True
+    poller.refresh(False)
+    assert poller.status() == {"cat_live": False, "cat_rig_model": None, "cat_rig_name": None}
+    print("[PASS] FLRIG get_xcvr probe, CI-V names and CAT-live gating")
+
+
+def test_shutdown_summary_matches_modemd_fields() -> None:
+    from open_hf_l2.cli import shutdown_summary
+
+    status = {
+        "cat_rig_model": 3073, "cat_rig_name": "Icom IC-7300", "dial_freq_hz": 14_115_000.4,
+        "tx_check": {"state": "confirmed"}, "frames_tx": 4, "frames_rx": 5, "harq_repairs_tx": 0,
+        "harq_repairs_rx": 1, "bytes_tx_app": 10, "bytes_rx_app": 20, "bytes_tx_wire": 30, "narrow_only": False,
+    }
+    f = shutdown_summary("stdin closed", status)
+    assert f["reason"] == "stdin closed" and f["status"] is status
+    assert f["dial_freq_hz"] == 14_115_000 and isinstance(f["dial_freq_hz"], int)
+    for k in ("cat_rig_model", "cat_rig_name", "tx_check", "frames_tx", "bytes_tx_wire", "narrow_only"):
+        assert f[k] == status[k], k
+    print("[PASS] shutdown event carries the same summary fields as ohf-modemd")
+
+
 if __name__ == "__main__":
     test_monitor_states()
     test_monitor_hints_at_distortion_only_after_many_poor_reports()
     test_serial_ports_open_with_lines_low()
     test_session_reports_feed_the_check()
     test_tx_check_logs_include_cat_rig_metadata()
+    test_flrig_rig_name_probe_civ_names_and_cat_gating()
+    test_shutdown_summary_matches_modemd_fields()

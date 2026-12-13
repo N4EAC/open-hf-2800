@@ -759,9 +759,8 @@ fn main() -> ExitCode {
                 fields.insert("narrow_only".into(), json!(cli.narrow_only));
                 fields.insert("busy_sensitivity".into(), json!(busy_preset));
                 fields.insert("busy_threshold_offset_db".into(), json!(busy_extra));
-                let cat = backend.cat_status();
-                fields.insert("cat_rig_model".into(), json!(cat.cat_rig_model));
-                fields.insert("cat_rig_name".into(), json!(cat.cat_rig_name));
+                // No CAT rig identity here: the first CAT poll hasn't run yet, so it would always be
+                // null. `tx_check_*` and `shutdown` events carry it.
                 l.log_startup(fields);
                 if let Some(ref sc) = soundcard_backend {
                     let l_warn = Arc::clone(&l);
@@ -1163,7 +1162,7 @@ fn main() -> ExitCode {
         fields.insert("cat_rig_name".into(), json!(st.cat_rig_name));
         fields.insert(
             "dial_freq_hz".into(),
-            json!(st.dial_freq_hz.map(|f| f.round())),
+            json!(st.dial_freq_hz.map(|f| f.round() as i64)),
         );
         fields.insert("tx_check".into(), json!(st.tx_check));
         fields.insert("frames_tx".into(), json!(st.frames_tx));

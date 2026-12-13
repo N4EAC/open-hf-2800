@@ -350,7 +350,7 @@ The P0 telemetry emitted by `ohf-modemd` now drives four operator-coaching featu
 3. Live **Channel-Health Strip** (`Doppler Hz`, `Delay Spread ms`, `QRN Blanked %`) explaining ACM gear selection in real time.
 4. Built-in **Post-QSO Gap-to-Capacity Summary** inside the live session HUD and exported `ohf-report-*.zip` bundles using pure-Rust capacity math.
 
-In **`v0.5.1`**, session logs (`startup`, `tx_check_report`, `tx_check_confirmed`, `shutdown`) and `ohf-report-*.zip` (`report.json`) also attach live CAT transceiver identity (`cat_rig_model`, `cat_rig_name`) and dial frequency automatically so multi-operator trials across Yaesu, Kenwood, Elecraft, FlexRadio, and Icom rigs build an empirical multi-radio EVM-to-splatter calibration dataset.
+In **`v0.5.1`**, session logs (`tx_check_report`, `tx_check_confirmed`, `shutdown`) and `ohf-report-*.zip` (`report.json`) also attach the CAT transceiver identity (while CAT is live) (`cat_rig_model`, `cat_rig_name`) and dial frequency automatically so multi-operator trials across Yaesu, Kenwood, Elecraft, FlexRadio, and Icom rigs build an empirical multi-radio EVM-to-splatter calibration dataset.
 
 ---
 

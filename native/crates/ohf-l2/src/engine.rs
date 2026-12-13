@@ -4221,7 +4221,7 @@ impl EngineCore {
                 m.insert("cat_rig_name".to_owned(), json!(cat.cat_rig_name));
                 m.insert(
                     "dial_freq_hz".to_owned(),
-                    json!(dial_hz.map(|f| f.round())),
+                    json!(dial_hz.map(|f| f.round() as i64)),
                 );
                 logger.log_event("tx_check_report", m);
             }
@@ -4242,7 +4242,7 @@ impl EngineCore {
                 m.insert("cat_rig_name".to_owned(), json!(cat.cat_rig_name));
                 m.insert(
                     "dial_freq_hz".to_owned(),
-                    json!(dial_hz.map(|f| f.round())),
+                    json!(dial_hz.map(|f| f.round() as i64)),
                 );
                 logger.log_event("tx_check_confirmed", m);
             }

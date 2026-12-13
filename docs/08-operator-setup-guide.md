@@ -195,7 +195,7 @@ ohf-tui --host 100.64.0.12            # Remote LAN / Tailscale daemon
 # Or run standalone, spawning & supervising ohf-modemd from your saved profile:
 ohf-tui --local
 ```
-Use `1`–`5` to switch tabs (Chat & Files, Rapid QSO, Queue & Logs, Setup, Help), `F2` to toggle the live RF spectrum/meter deck, `F10`/`Ctrl+A` for instant Abort, `F8`/`Ctrl+T` for TX Hold, `F9` for CW ID, and slash commands (`/connect`, `/cq`, `/qsy`, `/file`, `/qsl`, `/report`, `/update`). See **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)** for the full `ohf-tui` reference.
+Use `1`–`5` to switch tabs (Chat & Files, Rapid QSO, Queue & Logs, Setup, Help), `F2` to toggle the live RF spectrum/meter deck, `F10`/`Ctrl+A` for instant Abort, `F8`/`Ctrl+T` for TX Hold, `F9` for CW ID, and slash commands (`/connect`, `/cq`, `/qsy`, `/file`, `/log`, `/diag`, `/update`). See **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)** for the full `ohf-tui` reference.
 
 ### A. Always-On Auto-Receive Inbox (Zero Receiver Coordination Required!)
 By default, `ohf-modemd` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):

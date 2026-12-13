@@ -841,6 +841,19 @@ winlink_enabled = true
         assert!(plain.contains("Rig: Icom IC-7300 (CAT)"));
         let gh_url = build_github_issue_url(&st, &input);
         assert!(gh_url.contains("Icom%20IC-7300"));
+
+        // With CAT down, a leftover rig name must not fill in the report.
+        st.link_status.as_mut().unwrap().cat_live = Some(false);
+        let out = export_diagnostics_bundle_to(&tmp, &st, &dlogs, &input).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&out.zip_path).unwrap()).unwrap();
+        let mut rtxt = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut rtxt).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rtxt).unwrap();
+        assert_eq!(v["rig_model"], "");
+        assert!(v["cat_rig_name"].is_null());
+        assert!(v["cat_rig_model"].is_null());
+        assert!(format_plain_summary(&st, &input, None).contains("Rig: (specify)"));
+        assert!(!build_github_issue_url(&st, &input).contains("IC-7300"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

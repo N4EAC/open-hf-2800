@@ -29,7 +29,7 @@ Download the package for your OS from **[GitHub Releases](https://github.com/NT7
 Once installed, jump straight to **[Section 2](#2-first-run-setup--calibration-setup--calibration-tab)**.
 
 ### One-Click In-App Auto-Updater (All Platforms)
-When a newer release is available on GitHub, `ohf-gui` displays an update banner in the Top HUD (and `ohf-tui` supports `/update` and `/update install`). Every update is **SHA-256 verified** against the release's `SHA256SUMS.txt` and cleanly stops any managed `ohf-modemd` before installing:
+When a newer release is available on GitHub, `ohf-gui` displays an update banner in the Top HUD (and `ohf-tui` supports `/update` to check and `/update-install` to install). Every update is **SHA-256 verified** against the release's `SHA256SUMS.txt` and cleanly stops any managed `ohf-modemd` before installing:
 - **Windows:** Runs the per-user setup `.exe` silently (or atomically swaps portable `.zip` binaries) and relaunches `ohf-gui`.
 - **Linux AppImage:** Atomically replaces the `.AppImage` file in place and relaunches.
 - **Debian / Ubuntu / Raspberry Pi (`.deb`) & Arch / Omarchy (`.pkg.tar.zst`):** Runs `apt`/`pacman` via `pkexec` (polkit authentication prompt), with a clear manual-command fallback if `pkexec` is unavailable or canceled.
@@ -286,11 +286,15 @@ ohf-tui --local --profile ic705 --fps 15 --no-rf-deck
   - **`1`–`5` / `F1`:** Switch tabs (**`1` Chat & Files**, **`2` Rapid QSO**, **`3` Queue & Logs**, **`4` Setup**, **`5` Help & Parity**).
   - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
 - **Command-Bar Slash Commands (in Chat & Files):**
-  - `/connect <CALL> [gear]`, `/disconnect`, `/abort`, `/cq [text]`, `/autocq [interval_s] [timeout_m] | stop`
-  - `/file <path>`, `/qsl [template]`, `/qsy <20m|14.115|+5|-3>`, `/gear <G0..G7|N1..N3>`, `/slot <1..4|wide>`
-  - `/beacon`, `/hold [on|off]`, `/override [on|off]`, `/id`, `/log <CALL> [grid] [S] [R] [note]`
-  - `/report [rig]`, `/update [check|install]`, `/help`, `/quit`
-- **Setup Tab (`4`):** Full keyboard configuration of callsign, grid, audio devices, CAT/PTT driver, BUSY sensitivity, mode toggles, plus 2-press safety-confirmed **Test PTT (`t`)**, **Calibrate TX (`u`)**, and **Save & Restart (`s`)**.
+  - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
+  - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
+  - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
+  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 40m`, `/qsy +5`), `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
+  - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)
+  - Updates: `/update` (check GitHub Releases), `/update-install` (install a release found by `/update`)
+  - `/help` (`/?`), `/quit` (`/q`, `/exit`)
+- **Setup Tab (`4`):** Full keyboard configuration of callsign, grid, audio devices, CAT/PTT driver, BUSY sensitivity and mode toggles. Keys that key the radio or interrupt operation ask for a second press within 3 s: **Test PTT (`t`)**, **Install update (`u`**, when one is available; stops the modem and exits `ohf-tui`), and **Save & reconnect (`s`)** while a link is up. `D` exports a diagnostics bundle.
 
 ---
 

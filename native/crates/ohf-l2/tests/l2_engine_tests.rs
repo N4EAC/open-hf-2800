@@ -807,7 +807,8 @@ fn tx_check_logs_include_cat_rig_metadata_and_dial_freq() {
         assert_eq!(ev.get("peer").and_then(|v| v.as_str()), Some("W7AW"));
         assert_eq!(ev.get("cat_rig_model").and_then(|v| v.as_i64()), Some(1));
         assert_eq!(ev.get("cat_rig_name").and_then(|v| v.as_str()), Some("SimRig"));
-        assert_eq!(ev.get("dial_freq_hz").and_then(|v| v.as_f64()), Some(14_115_000.0));
+        // Whole hertz, encoded as an integer to match the Python core.
+        assert_eq!(ev.get("dial_freq_hz").and_then(|v| v.as_i64()), Some(14_115_000));
         assert!(ev.get("evm_db").and_then(|v| v.as_f64()).is_some());
         assert!(ev.get("reports").and_then(|v| v.as_u64()).unwrap_or(0) >= 1);
     }

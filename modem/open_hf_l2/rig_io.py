@@ -2894,8 +2894,34 @@ class CatPoller:
     def status(self) -> dict[str, Any]:
         if not getattr(self.ptt, "supports_cat", False):
             return {"cat_live": None, "cat_rig_model": None, "cat_rig_name": None}
-        model, name = self.ptt.rig_info()
-        return {"cat_live": self._freq_hz is not None, "cat_rig_model": model, "cat_rig_name": name}
+        live = self._freq_hz is not None
+        # Report the rig's identity only while CAT is answering: CI-V and Kenwood derive the name from
+        # settings, which says nothing when the radio is off (same rule as the Rust CatPoller).
+        model, name = self.ptt.rig_info() if live else (None, None)
+        return {"cat_live": live, "cat_rig_model": model, "cat_rig_name": name}
+
+
+# Give up on FLRIG `rig.get_xcvr` after this many failed calls (matches ohf-rig FLRIG_XCVR_MAX_TRIES).
+FLRIG_XCVR_MAX_TRIES = 3
+
+# Default CI-V addresses -> rig label for telemetry (matches ohf-rig `civ_addr_rig_name`).
+_CIV_ADDR_RIG_NAMES = {
+    0x94: "Icom IC-7300",
+    0xA4: "Icom IC-705",
+    0x98: "Icom IC-7610",
+    0x88: "Icom IC-7100",
+    0x70: "Icom IC-7000",
+    0x76: "Icom IC-7200",
+    0x7A: "Icom IC-7600",
+    0x8E: "Icom IC-7850/7851",
+    0x96: "Icom IC-R8600",
+    0xA2: "Icom IC-9700",
+}
+
+
+def civ_addr_rig_name(rig_addr: int) -> str:
+    name = _CIV_ADDR_RIG_NAMES.get(rig_addr)
+    return f"{name} (CI-V 0x{rig_addr:02X})" if name else f"Icom CI-V (0x{rig_addr:02X})"
 
 
 class FlrigPtt(BasePttDriver):
@@ -2909,6 +2935,37 @@ class FlrigPtt(BasePttDriver):
         # Separate connection for dial polling so a poll never shares a connection with PTT.
         self._poll_proxy = xmlrpc.client.ServerProxy(self.url, allow_none=True)
         self._possibly_keyed: bool = False
+        self._rig_name: str | None = None
+        self._rig_probed = False  # rig.get_xcvr answered (or was given up on) since the link came up
+        self._rig_probe_failures = 0
+
+    @staticmethod
+    def _xcvr_name(value: Any) -> str | None:
+        """Transceiver name from a `rig.get_xcvr` result: None for a non-string, empty or numeric value."""
+        if not isinstance(value, str):
+            return None
+        name = value.strip()
+        if not name or name.isdigit():
+            return None
+        return name
+
+    def _probe_rig_name_once(self) -> None:
+        if self._rig_probed:
+            return
+        try:
+            self._rig_name = self._xcvr_name(self._poll_proxy.rig.get_xcvr())
+            self._rig_probed = True
+        except xmlrpc.client.Fault:
+            # Older FLRIG without get_xcvr: an answer all the same.
+            self._rig_name = None
+            self._rig_probed = True
+        except Exception:
+            self._rig_probe_failures += 1
+            if self._rig_probe_failures >= FLRIG_XCVR_MAX_TRIES:
+                self._rig_probed = True
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (None, self._rig_name)
 
     def set_ptt(self, on: bool) -> bool:
         if on:
@@ -2933,9 +2990,15 @@ class FlrigPtt(BasePttDriver):
     def get_dial_freq_hz(self) -> float | None:
         try:
             val = float(self._poll_proxy.rig.get_vfo())
-            return val if val > 0 else None
         except Exception:
+            # Ask for the rig name again once FLRIG answers (the operator may have switched rigs).
+            self._rig_probed = False
+            self._rig_probe_failures = 0
             return None
+        if not (math.isfinite(val) and val > 0):
+            return None
+        self._probe_rig_name_once()
+        return val
 
     def set_dial_freq_hz(self, freq_hz: float) -> bool:
         """Set VFO frequency via FLRIG XML-RPC `rig.set_vfo`."""
@@ -3178,6 +3241,9 @@ class CivPtt(BasePttDriver):
         except Exception:
             return None
         return None
+
+    def rig_info(self) -> tuple[int | None, str | None]:
+        return (None, civ_addr_rig_name(self.rig_addr))
 
     def close(self) -> None:
         try:

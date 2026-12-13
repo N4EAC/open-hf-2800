@@ -10,7 +10,7 @@ use std::f64::consts::PI;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -620,6 +620,8 @@ fn civ_kenwood_caps_freq_parser_and_resampler_helpers() {
     assert_eq!(civ_addr_rig_name(0x94), "Icom IC-7300 (CI-V 0x94)");
     assert_eq!(civ_addr_rig_name(0xA4), "Icom IC-705 (CI-V 0xA4)");
     assert_eq!(civ_addr_rig_name(0x42), "Icom CI-V (0x42)");
+    assert_eq!(civ_addr_rig_name(0x8E), "Icom IC-7850/7851 (CI-V 0x8E)");
+    assert_eq!(civ_addr_rig_name(0x96), "Icom IC-R8600 (CI-V 0x96)");
 
     let fa = format_kenwood_fa_set(7_088_000.0).unwrap();
     assert_eq!(fa, b"FA00007088000;");
@@ -748,4 +750,124 @@ fn udp_audio_backends_run_two_station_l2_session_end_to_end() {
 
     eng_a.stop();
     eng_b.stop();
+}
+
+/// Scripted FLRIG mock: `rig.get_vfo` fails while `vfo_down` is set, and the first
+/// `xcvr_errors` calls to `rig.get_xcvr` get an HTTP 500 before it answers `xcvr_name`.
+fn spawn_scripted_flrig(
+    vfo_down: Arc<AtomicBool>,
+    xcvr_errors: Arc<std::sync::atomic::AtomicU32>,
+    xcvr_name: Arc<Mutex<String>>,
+    xcvr_calls: Arc<std::sync::atomic::AtomicU32>,
+    stop: Arc<AtomicBool>,
+) -> (u16, thread::JoinHandle<()>) {
+    let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = srv.local_addr().unwrap().port();
+    let h = thread::spawn(move || {
+        srv.set_nonblocking(true).unwrap();
+        while !stop.load(Ordering::Relaxed) {
+            match srv.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+                    let mut req = vec![0u8; 2048];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&req[..n]);
+                    let ok = |v: &str| {
+                        format!("<?xml version=\"1.0\"?><methodResponse><params><param><value>{v}</value></param></params></methodResponse>")
+                    };
+                    let body = if text.contains("rig.get_vfo") {
+                        (!vfo_down.load(Ordering::SeqCst)).then(|| ok("<string>14070000</string>"))
+                    } else if text.contains("rig.get_xcvr") {
+                        xcvr_calls.fetch_add(1, Ordering::SeqCst);
+                        let left = xcvr_errors.load(Ordering::SeqCst);
+                        if left > 0 {
+                            xcvr_errors.store(left - 1, Ordering::SeqCst);
+                            None
+                        } else {
+                            Some(ok(&format!("<string>{}</string>", xcvr_name.lock().unwrap())))
+                        }
+                    } else {
+                        Some(ok("<i4>0</i4>"))
+                    };
+                    let resp = match body {
+                        Some(b) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        ),
+                        None => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    };
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, h)
+}
+
+#[test]
+fn flrig_rig_name_retries_failed_probes_and_follows_reconnects() {
+    use std::sync::atomic::AtomicU32;
+    let vfo_down = Arc::new(AtomicBool::new(false));
+    let xcvr_errors = Arc::new(AtomicU32::new(1));
+    let xcvr_name = Arc::new(Mutex::new("Yaesu FT-710".to_owned()));
+    let xcvr_calls = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, h) = spawn_scripted_flrig(
+        Arc::clone(&vfo_down),
+        Arc::clone(&xcvr_errors),
+        Arc::clone(&xcvr_name),
+        Arc::clone(&xcvr_calls),
+        Arc::clone(&stop),
+    );
+    let fl = FlrigPtt::new("127.0.0.1", port);
+
+    // A failed get_xcvr is retried on the next poll.
+    assert_eq!(fl.get_dial_freq_hz(), Some(14_070_000.0));
+    assert_eq!(fl.rig_info().1, None);
+    assert_eq!(fl.get_dial_freq_hz(), Some(14_070_000.0));
+    assert_eq!(fl.rig_info().1.as_deref(), Some("Yaesu FT-710"));
+    // Once answered, it is not asked again while the link stays up.
+    let calls = xcvr_calls.load(Ordering::SeqCst);
+    assert_eq!(fl.get_dial_freq_hz(), Some(14_070_000.0));
+    assert_eq!(xcvr_calls.load(Ordering::SeqCst), calls);
+
+    // One failed poll keeps the name (no flapping) ...
+    vfo_down.store(true, Ordering::SeqCst);
+    assert_eq!(fl.get_dial_freq_hz(), None);
+    assert_eq!(fl.rig_info().1.as_deref(), Some("Yaesu FT-710"));
+    // ... and the next answer re-reads it, in case the operator switched rigs.
+    *xcvr_name.lock().unwrap() = "Icom IC-7300".to_owned();
+    vfo_down.store(false, Ordering::SeqCst);
+    assert_eq!(fl.get_dial_freq_hz(), Some(14_070_000.0));
+    assert_eq!(fl.rig_info().1.as_deref(), Some("Icom IC-7300"));
+
+    // A FLRIG that keeps failing get_xcvr is given up on after a few tries.
+    vfo_down.store(true, Ordering::SeqCst);
+    let _ = fl.get_dial_freq_hz();
+    vfo_down.store(false, Ordering::SeqCst);
+    xcvr_errors.store(100, Ordering::SeqCst);
+    let before = xcvr_calls.load(Ordering::SeqCst);
+    for _ in 0..6 {
+        assert_eq!(fl.get_dial_freq_hz(), Some(14_070_000.0));
+    }
+    assert_eq!(xcvr_calls.load(Ordering::SeqCst) - before, 3);
+
+    // CatPoller reports the name only while CAT is live.
+    let fl = Arc::new(fl);
+    let poller = CatPoller::with_params(fl.clone(), 0.0, 0.0, 1);
+    assert_eq!(poller.refresh(false), Some(14_070_000.0));
+    assert_eq!(poller.status().cat_rig_name.as_deref(), Some("Icom IC-7300"));
+    vfo_down.store(true, Ordering::SeqCst);
+    assert_eq!(poller.refresh(false), None);
+    let st = poller.status();
+    assert_eq!(st.cat_live, Some(false));
+    assert_eq!(st.cat_rig_name, None);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = h.join();
 }

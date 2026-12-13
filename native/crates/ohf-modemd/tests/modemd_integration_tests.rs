@@ -1235,8 +1235,6 @@ fn modemd_session_log_writes_startup_and_shutdown_calibration_summary() {
     assert_eq!(startup["callsign"], json!("NT7S-9"));
     assert_eq!(startup["daemon_core"], json!("native-rust"));
     assert_eq!(startup["narrow_only"], json!(false));
-    assert!(startup.get("cat_rig_model").is_some());
-    assert!(startup.get("cat_rig_name").is_some());
 
     let shutdown = events
         .iter()

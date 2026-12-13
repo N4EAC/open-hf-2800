@@ -36,7 +36,7 @@ These open-source releases are **not Authenticode code-signed**, so Windows Defe
 
 ### One-Click In-App Updates
 
-When a new stable release is published on GitHub, `ohf-gui` displays a non-intrusive update banner in the Top HUD (and `ohf-tui` exposes `/update` / `/update install`). Clicking **Update Now** downloads the matching Windows package, verifies its SHA-256 checksum against the release's `SHA256SUMS.txt` (rejecting mismatched hashes or non-release URLs), cleanly stops `ohf-modemd.exe` so your rig unkeys safely, and launches the silent per-user installer upgrade (or swaps the portable ZIP binaries) automatically while keeping your config, inbox, logs, and ADIF intact.
+When a new stable release is published on GitHub, `ohf-gui` displays a non-intrusive update banner in the Top HUD (and `ohf-tui` exposes `/update` to check and `/update-install` to install). Clicking **Update Now** downloads the matching Windows package, verifies its SHA-256 checksum against the release's `SHA256SUMS.txt` (rejecting mismatched hashes or non-release URLs), cleanly stops `ohf-modemd.exe` so your rig unkeys safely, and launches the silent per-user installer upgrade (or swaps the portable ZIP binaries) automatically while keeping your config, inbox, logs, and ADIF intact.
 
 ---
 
