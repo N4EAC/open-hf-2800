@@ -1011,17 +1011,22 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         InputMode::SetupEdit => ("EDIT", Color::Yellow),
         InputMode::Normal => ("NORMAL", Color::DarkGray),
     };
+    let prefix = format!("[{mode_tag}] > ");
+    let prefix_w = display_width(&prefix);
+    let text_cols = (rows[0].width as usize).saturating_sub(prefix_w);
+    // Scroll the input horizontally so the cursor is always on screen.
+    let (view_start, cursor_col) = input_view(&app.input, app.input_cursor, text_cols);
     let input_text = if app.input.is_empty() && app.input_mode != InputMode::Command {
         Span::styled(
             "Press 'i' or '/' to send chat or slash command (/connect, /qsy, /file, /help)...",
             Style::default().fg(Color::DarkGray),
         )
     } else {
-        Span::raw(app.input.as_str())
+        Span::raw(&app.input[view_start..])
     };
     let input_box = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!("[{mode_tag}] > "),
+            prefix,
             Style::default()
                 .fg(border_color)
                 .add_modifier(Modifier::BOLD),
@@ -1036,11 +1041,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
     frame.render_widget(input_box, rows[0]);
 
     if app.input_mode == InputMode::Command {
-        let prefix_len = mode_tag.len() + 5; // "[INPUT] > "
         let cur_x = rows[0]
             .x
-            .saturating_add(prefix_len as u16)
-            .saturating_add(app.input[..app.input_cursor].chars().count() as u16)
+            .saturating_add((prefix_w + cursor_col).min(u16::MAX as usize) as u16)
             .min(rows[0].x + rows[0].width.saturating_sub(1));
         frame.set_cursor_position((cur_x, rows[0].y + 1));
     }
@@ -1087,6 +1090,27 @@ fn dbfs_to_percent(db: f32) -> u16 {
     }
     let norm = ((db + 96.0) / 96.0).clamp(0.0, 1.0);
     (norm * 100.0).round() as u16
+}
+
+/// Terminal display width of `s` in columns (wide characters such as emoji and CJK count 2).
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// Horizontal view of a single-line input `cols` columns wide: returns the byte offset of the
+/// first visible character and the cursor's column within the view. Scrolls just enough to
+/// keep the cursor (a byte index on a char boundary) on screen, leaving room for it to sit
+/// after the last character.
+fn input_view(input: &str, cursor: usize, cols: usize) -> (usize, usize) {
+    let cursor = cursor.min(input.len());
+    if cols == 0 {
+        return (cursor, 0);
+    }
+    let mut start = 0;
+    while display_width(&input[start..cursor]) > cols - 1 {
+        start += input[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    (start, display_width(&input[start..cursor]))
 }
 
 /// Top scroll offset that shows the bottom of a wrapped, fully bordered paragraph, moved up by
@@ -1241,6 +1265,25 @@ mod tests {
             );
         }
         TuiApp::new(ctrl, true)
+    }
+
+    #[test]
+    fn input_view_tracks_display_width_and_scrolls_to_the_cursor() {
+        // Wide characters count two columns each.
+        let s = "73 \u{1F44D}\u{1F44D} tnx";
+        assert_eq!(input_view(s, s.len(), 80), (0, 3 + 2 + 2 + 4));
+        // Short input: no scroll; cursor mid-text.
+        assert_eq!(input_view("hello", 2, 10), (0, 2));
+        // Long input scrolls so the cursor (at the end) stays on screen.
+        let long = "x".repeat(50);
+        let (start, col) = input_view(&long, long.len(), 20);
+        assert_eq!(col, 19);
+        assert_eq!(start, 31);
+        // Never splits a multi-byte character.
+        let wide = "\u{1F44D}".repeat(30);
+        let (start, col) = input_view(&wide, wide.len(), 21);
+        assert!(wide.is_char_boundary(start));
+        assert!(col <= 20);
     }
 
     #[test]

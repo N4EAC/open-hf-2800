@@ -1,15 +1,19 @@
 //! Interactive TUI application state and keyboard event handling (`ohf-tui`).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ohf_app::{
-    export_diagnostics_bundle, AppController, ClientConfig, DaemonMode, DiagnosticReportInput,
+    AppController, ClientConfig, DaemonMode, DiagnosticReportInput,
     PttKind, QsoLogEntry, ReportKind, UpdateState, CALLING_BAND_PRESETS,
 };
 
-use crate::commands::{execute_input_line, CommandOutcome};
+use crate::commands::{execute_input_line, export_diagnostics_unlocked, CommandOutcome};
+
+/// How long a "press again to confirm" prompt stays armed.
+pub const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// Narrowband + wide carrier slot presets cycled by hotkey `s` on Tab 2.
 pub const SLOT_PRESETS_HZ: [f32; 5] = [600.0, 1150.0, 1500.0, 1700.0, 2250.0];
@@ -325,6 +329,8 @@ pub struct TuiApp {
     pub saved_conn: ConnSettings,
     /// Attach settings the operator changed on the Setup tab this session.
     pub conn_edits: ConnEdits,
+    /// A radio-affecting single-key action waiting for its confirming second press.
+    pub pending_confirm: Option<(char, Instant)>,
 }
 
 impl TuiApp {
@@ -351,6 +357,7 @@ impl TuiApp {
             should_quit: false,
             saved_conn,
             conn_edits: ConnEdits::default(),
+            pending_confirm: None,
         }
     }
 
@@ -366,6 +373,14 @@ impl TuiApp {
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         let ctrl_mod = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt_mod = key.modifiers.contains(KeyModifiers::ALT);
+
+        // Any key other than the one being confirmed cancels a pending confirmation.
+        if let Some((armed, _)) = self.pending_confirm {
+            let same = matches!(key.code, KeyCode::Char(c) if c.to_ascii_lowercase() == armed);
+            if !same {
+                self.pending_confirm = None;
+            }
+        }
 
         // --- Global safety & navigation hotkeys (active in every mode & tab) ---
         if ctrl_mod {
@@ -397,7 +412,7 @@ impl TuiApp {
                     return true;
                 }
                 KeyCode::Char('s') if self.active_tab == TuiTab::Setup => {
-                    self.save_and_reconnect_setup();
+                    self.request_save_and_reconnect();
                     return true;
                 }
                 _ => {}
@@ -553,6 +568,12 @@ impl TuiApp {
                 }
                 true
             }
+            // Unbound Ctrl/Alt chords (Ctrl+W, Ctrl+U, ...) must not type their bare letter.
+            KeyCode::Char(_)
+                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                false
+            }
             KeyCode::Char(ch) => {
                 self.input.insert(self.input_cursor, ch);
                 self.input_cursor += ch.len_utf8();
@@ -579,6 +600,11 @@ impl TuiApp {
             KeyCode::Backspace => {
                 self.setup_edit_buf.pop();
                 true
+            }
+            KeyCode::Char(_)
+                if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                false
             }
             KeyCode::Char(ch) => {
                 self.setup_edit_buf.push(ch);
@@ -718,18 +744,14 @@ impl TuiApp {
             }
             KeyCode::Char('c') => {
                 let outcome = execute_input_line("/cq", &self.ctrl, self.active_slot_hz());
-                if let CommandOutcome::Notice(m) = outcome {
-                    self.set_notice(m, false);
-                }
+                self.show_outcome(outcome);
                 true
             }
             KeyCode::Char('a') => {
                 let active = self.ctrl.state.lock().unwrap().auto_cq.active;
                 let cmd = if active { "/autocq stop" } else { "/autocq start" };
                 let outcome = execute_input_line(cmd, &self.ctrl, self.active_slot_hz());
-                if let CommandOutcome::Notice(m) = outcome {
-                    self.set_notice(m, false);
-                }
+                self.show_outcome(outcome);
                 true
             }
             KeyCode::Char('l') => {
@@ -877,7 +899,7 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('S') | KeyCode::Char('s') => {
-                self.save_and_reconnect_setup();
+                self.request_save_and_reconnect();
                 true
             }
             KeyCode::Char('R') | KeyCode::Char('r') => {
@@ -886,8 +908,10 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('T') | KeyCode::Char('t') => {
-                self.ctrl.ptt_test(500);
-                self.set_notice("PTT test requested (500 ms).", false);
+                if self.confirm_or_arm('t', "Press t again within 3 s to key PTT for 500 ms.") {
+                    self.ctrl.ptt_test(500);
+                    self.set_notice("PTT test requested (500 ms).", false);
+                }
                 true
             }
             KeyCode::Char('D') | KeyCode::Char('d') => {
@@ -896,22 +920,16 @@ impl TuiApp {
                     summary: "Exported from ohf-tui Setup tab".into(),
                     ..DiagnosticReportInput::default()
                 };
-                let st = self.ctrl.state.lock().unwrap();
-                let logs = self.ctrl.daemon_logs.lock().unwrap();
-                match export_diagnostics_bundle(&st, &logs, &input) {
+                match export_diagnostics_unlocked(&self.ctrl, &input) {
                     Ok(bundle) => {
                         let msg = format!(
                             "Diagnostics saved: {} ({} KiB)",
                             bundle.zip_path.display(),
                             bundle.zip_bytes / 1024
                         );
-                        drop(logs);
-                        drop(st);
                         self.set_notice(msg, false);
                     }
                     Err(e) => {
-                        drop(logs);
-                        drop(st);
                         self.set_notice(format!("Diagnostics export failed: {e}"), true);
                     }
                 }
@@ -927,8 +945,13 @@ impl TuiApp {
                 };
                 if let Some(rel) = avail {
                     let tag = rel.tag_name.clone();
-                    self.ctrl.install_available_update(rel);
-                    self.set_notice(format!("Downloading & applying {tag}..."), false);
+                    let prompt = format!(
+                        "Press u again within 3 s to install {tag} (stops the modem and exits ohf-tui)."
+                    );
+                    if self.confirm_or_arm('u', &prompt) {
+                        self.ctrl.install_available_update(rel);
+                        self.set_notice(format!("Downloading & applying {tag}..."), false);
+                    }
                 } else {
                     self.ctrl.check_for_updates(true);
                     self.set_notice("Checking GitHub Releases for updates...", false);
@@ -1160,6 +1183,47 @@ impl TuiApp {
         }
     }
 
+    /// Show a command outcome in the notice bar (errors included).
+    fn show_outcome(&mut self, outcome: CommandOutcome) {
+        match outcome {
+            CommandOutcome::Notice(m) => self.set_notice(m, false),
+            CommandOutcome::Error(e) => self.set_notice(e, true),
+            _ => {}
+        }
+    }
+
+    /// Return `true` if `key` was already armed within [`CONFIRM_WINDOW`] (the action should
+    /// run now); otherwise arm it, show `prompt`, and return `false`.
+    fn confirm_or_arm(&mut self, key: char, prompt: &str) -> bool {
+        let now = Instant::now();
+        if let Some((armed, at)) = self.pending_confirm {
+            if armed == key && now.duration_since(at) <= CONFIRM_WINDOW {
+                self.pending_confirm = None;
+                return true;
+            }
+        }
+        self.pending_confirm = Some((key, now));
+        self.set_notice(prompt.to_owned(), false);
+        false
+    }
+
+    /// Save + reconnect drops any live link, so it needs a second press while connected.
+    fn request_save_and_reconnect(&mut self) {
+        let link_active = {
+            let st = self.ctrl.state.lock().unwrap();
+            st.link_status.as_ref().is_some_and(|ls| ls.peer.is_some())
+        };
+        if link_active
+            && !self.confirm_or_arm(
+                's',
+                "A link is active: press s again within 3 s to save and reconnect (drops the link).",
+            )
+        {
+            return;
+        }
+        self.save_and_reconnect_setup();
+    }
+
     fn save_and_reconnect_setup(&mut self) {
         // Write the profile with CLI attach overrides replaced by their saved values (unless
         // edited here), then put the live session's attach settings back for the reconnect.
@@ -1284,7 +1348,11 @@ mod tests {
                 let ack = "{\"ok\":true}\n";
                 let _ = writer.write_all(ack.as_bytes());
                 let _ = writer.flush();
-                if line.contains("\"ABORT\"") {
+                // SET_FREQ and ABORT are sent from different threads, so either can arrive
+                // first: keep reading until both have been seen.
+                let saw_freq = g.iter().any(|c| c.contains("SET_FREQ"));
+                let saw_abort = g.iter().any(|c| c.contains("\"ABORT\""));
+                if saw_freq && saw_abort {
                     break;
                 }
             }
@@ -1494,6 +1562,71 @@ mod tests {
             !cmds.iter().any(|c| c.contains("SHUTDOWN")),
             "remote daemon must never be told to SHUTDOWN, got: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn radio_affecting_setup_keys_need_a_second_press() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+        app.active_tab = TuiTab::Setup;
+        let press = |app: &mut TuiApp, c: char| {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        };
+        let notice = |app: &TuiApp| app.status_banner.clone().unwrap_or_default().0.to_lowercase();
+
+        press(&mut app, 't');
+        assert!(notice(&app).contains("press t again"), "{}", notice(&app));
+        assert_eq!(app.pending_confirm.map(|p| p.0), Some('t'));
+        press(&mut app, 't');
+        assert!(notice(&app).contains("ptt test requested"), "{}", notice(&app));
+        assert!(app.pending_confirm.is_none());
+
+        // Another key in between cancels the pending confirmation.
+        press(&mut app, 't');
+        press(&mut app, 'j');
+        assert!(app.pending_confirm.is_none());
+        press(&mut app, 't');
+        assert!(notice(&app).contains("press t again"));
+
+        // An expired confirmation re-arms instead of firing.
+        app.pending_confirm = Some(('t', Instant::now() - CONFIRM_WINDOW - Duration::from_millis(1)));
+        press(&mut app, 't');
+        assert!(notice(&app).contains("press t again"));
+
+        // Save asks for confirmation only while a link is up.
+        ctrl.state.lock().unwrap().link_status = Some(
+            serde_json::from_value(serde_json::json!({
+                "callsign": "NT7S", "state": "CONNECTED", "peer": "W7AW", "session_id": 1,
+                "last_disconnect_reason": null, "tx_gear": "G2", "tx_bps": 1800,
+                "narrow_only": false, "narrow_locked": false, "unattended": false,
+                "regulatory_blocks": 0, "channel_busy": false, "ignore_busy": false,
+                "session_carrier_hz": 1500.0, "narrow_slots_hz": [600.0, 1150.0, 1700.0, 2250.0],
+                "monitor_dgrams": true, "dial_freq_hz": null, "rx_snr_db": null, "rx_evm_db": null,
+                "tx_check": { "state": "--", "reports": 0, "best_evm_db": null },
+                "rx_cfo_hz": 0.0, "hum_freq_hz": 0.0, "delay_spread_ms": 0.0,
+                "doppler_coherence": 1.0, "tx_queue_bytes": 0, "pending_dgrams": 0,
+                "pending_beacons": 0, "heard_count": 0, "in_flight_seq": null,
+                "in_flight_rv": null, "frames_tx": 0, "frames_rx": 0, "harq_repairs_tx": 0,
+                "harq_repairs_rx": 0, "bytes_tx_app": 0, "bytes_rx_app": 0,
+                "bytes_tx_wire": 0, "id_due_in_sec": 580.0
+            }))
+            .unwrap(),
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(notice(&app).contains("press s again"), "{}", notice(&app));
+        assert_eq!(app.pending_confirm.map(|p| p.0), Some('s'));
+    }
+
+    #[test]
+    fn unbound_ctrl_and_alt_chords_do_not_type_letters() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(ctrl, false);
+        app.input_mode = InputMode::Command;
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "hi");
     }
 
     #[test]

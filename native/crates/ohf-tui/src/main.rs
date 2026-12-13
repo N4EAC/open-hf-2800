@@ -79,10 +79,15 @@ fn main() -> io::Result<()> {
         DaemonMode::ManagedLocal => "Launching supervised local ohf-modemd...".into(),
     };
 
-    // Ensure panics always restore the operator's terminal before printing diagnostics.
+    // A panic on the UI (main) thread ends the TUI, so restore the operator's terminal before
+    // printing diagnostics. A panic on a background thread doesn't stop the draw loop: leaving
+    // raw mode / the alternate screen then would leave the TUI drawing into a broken terminal.
+    let main_thread = std::thread::current().id();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal_state();
+        if std::thread::current().id() == main_thread {
+            restore_terminal_state();
+        }
         prev_hook(info);
     }));
 

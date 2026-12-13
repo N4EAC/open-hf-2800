@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ohf_app::{
-    export_diagnostics_bundle, parse_qsy_input_hz, AppController, DiagnosticReportInput,
+    capture_diagnostics_snapshot, parse_qsy_input_hz, reports_dir, write_diagnostics_bundle,
+    AppController, DiagnosticReportInput, ExportedBundle,
     QsoLogEntry, ReportKind, UpdateState,
 };
 
@@ -56,6 +57,35 @@ pub fn parse_qsy_or_offset_hz(arg: &str, current_freq_hz: Option<f64>) -> Option
         };
     }
     parse_qsy_input_hz(trimmed)
+}
+
+/// Calling CQ identifies the station, so refuse it until a real callsign is configured
+/// (blank or the `N0CALL` placeholder a fresh profile starts with).
+fn missing_callsign_error(ctrl: &AppController) -> Option<CommandOutcome> {
+    let unset = {
+        let st = ctrl.state.lock().unwrap();
+        let call = st.config.callsign.trim();
+        call.is_empty() || call.eq_ignore_ascii_case("N0CALL")
+    };
+    unset.then(|| {
+        CommandOutcome::Error(
+            "Set your callsign first (Setup tab, Callsign) — CQ must identify your station.".into(),
+        )
+    })
+}
+
+/// Export a diagnostics bundle without holding the state or daemon-log locks during the zip
+/// write (session logs and WAVs can take seconds), so telemetry threads never stall on it.
+pub fn export_diagnostics_unlocked(
+    ctrl: &AppController,
+    input: &DiagnosticReportInput,
+) -> std::io::Result<ExportedBundle> {
+    let snap = {
+        let st = ctrl.state.lock().unwrap();
+        let logs = ctrl.daemon_logs.lock().unwrap();
+        capture_diagnostics_snapshot(&st, &logs, input)
+    };
+    write_diagnostics_bundle(&reports_dir(), &snap, input)
 }
 
 fn parse_on_off(tok: Option<&str>, current: bool) -> Result<bool, String> {
@@ -143,6 +173,9 @@ pub fn execute_input_line(
         }
 
         "/cq" => {
+            if let Some(err) = missing_callsign_error(ctrl) {
+                return err;
+            }
             let msg_body = line["/cq".len()..].trim();
             let (call, grid, gear) = {
                 let st = ctrl.state.lock().unwrap();
@@ -180,6 +213,9 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Auto-CQ stopped.".into())
                 }
                 Some("start" | "on") | None => {
+                    if let Some(err) = missing_callsign_error(ctrl) {
+                        return err;
+                    }
                     let (call, grid, def_int, def_to, stop_reply, gear) = {
                         let st = ctrl.state.lock().unwrap();
                         (
@@ -464,9 +500,7 @@ pub fn execute_input_line(
                 summary,
                 ..DiagnosticReportInput::default()
             };
-            let st = ctrl.state.lock().unwrap();
-            let logs = ctrl.daemon_logs.lock().unwrap();
-            match export_diagnostics_bundle(&st, &logs, &input) {
+            match export_diagnostics_unlocked(ctrl, &input) {
                 Ok(bundle) => CommandOutcome::Notice(format!(
                     "Diagnostics saved: {} ({} KiB, {} logs, {} WAVs)",
                     bundle.zip_path.display(),
@@ -565,6 +599,33 @@ mod tests {
         assert!(matches!(
             execute_input_line("/unknown", &ctrl, 1500.0),
             CommandOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn cq_and_autocq_refuse_to_transmit_without_a_callsign() {
+        // A fresh profile (N0CALL placeholder) and a blank callsign are both refused.
+        let blank = ClientConfig {
+            callsign: "  ".into(),
+            ..ClientConfig::default()
+        };
+        let fresh = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        assert!(matches!(
+            execute_input_line("/cq", &fresh, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        let ctrl = Arc::new(AppController::new(blank, Arc::new(|| {})));
+        for cmd in ["/cq", "/cq hello", "/autocq", "/autocq start 30 5 test"] {
+            match execute_input_line(cmd, &ctrl, 1500.0) {
+                CommandOutcome::Error(e) => assert!(e.contains("callsign"), "{cmd}: {e}"),
+                other => panic!("{cmd} must be refused without a callsign, got {other:?}"),
+            }
+        }
+        assert!(!ctrl.state.lock().unwrap().auto_cq.active);
+        // Stopping Auto-CQ never needs a callsign.
+        assert!(matches!(
+            execute_input_line("/autocq stop", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
         ));
     }
 }
