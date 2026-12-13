@@ -25,7 +25,7 @@ use crate::config::{ClientConfig, DaemonMode};
 use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
 use crate::updater::{
-    apply_verified_update, check_latest_release, detect_install_kind,
+    apply_verified_update, check_latest_release, default_update_stage_root, detect_install_kind,
     download_and_verify_release_asset_for, ApplyUpdateResult, InstallKind, ReleaseInfo,
     UpdateCheckOutcome, UpdateState,
 };
@@ -2554,7 +2554,15 @@ impl AppController {
         thread::Builder::new()
             .name("ohf-update-install".into())
             .spawn(move || {
-                let stage_root = std::env::temp_dir().join("open-hf-2800-update");
+                let stage_root = match default_update_stage_root() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let mut st = ctrl_c.state.lock().unwrap();
+                        st.update_state = UpdateState::Error(e);
+                        (ctrl_c.wake_ui)();
+                        return;
+                    }
+                };
                 let Some(asset) = release.asset_for(&install_kind) else {
                     let mut st = ctrl_c.state.lock().unwrap();
                     st.update_state = UpdateState::Error(format!(
@@ -2606,16 +2614,26 @@ impl AppController {
                 }
                 (ctrl_c.wake_ui)();
 
+                // Remember whether we took the modem down, so a canceled or failed apply
+                // (pkexec dismissed, partial tarball replace, ...) can bring it back up.
+                let mut modem_stopped_was_active = None;
                 let res = apply_verified_update(
                     &install_kind,
                     &ver,
                     &verified_path,
                     &stage_root,
                     || {
+                        let was_active = matches!(
+                            ctrl_c.state.lock().unwrap().conn_state,
+                            ConnectionState::Connected { .. } | ConnectionState::Connecting
+                        );
+                        modem_stopped_was_active = Some(was_active);
                         ctrl_c.save_config();
                         ctrl_c.stop_or_disconnect();
                     },
                 );
+                let restore_modem = !matches!(res, Ok(ApplyUpdateResult::Relaunching { .. }))
+                    && modem_stopped_was_active == Some(true);
 
                 match res {
                     Ok(ApplyUpdateResult::Relaunching { detail }) => {
@@ -2645,6 +2663,9 @@ impl AppController {
                     }
                 }
                 (ctrl_c.wake_ui)();
+                if restore_modem {
+                    ctrl_c.start_or_connect();
+                }
             })
             .ok();
     }

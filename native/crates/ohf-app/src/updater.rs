@@ -361,7 +361,14 @@ pub fn default_include_prereleases() -> bool {
     CURRENT_VERSION.contains('-')
 }
 
+/// Detect how this binary was installed. The result is computed once per process and cached,
+/// because on Linux it may spawn `pacman`/`dpkg-query`, and the UI asks for it every frame.
 pub fn detect_install_kind() -> InstallKind {
+    static CACHED: std::sync::OnceLock<InstallKind> = std::sync::OnceLock::new();
+    CACHED.get_or_init(detect_install_kind_uncached).clone()
+}
+
+fn detect_install_kind_uncached() -> InstallKind {
     let exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let pkg_mgr = if cfg!(target_os = "linux") {
@@ -981,10 +988,18 @@ pub fn replace_appimage_in_place(verified_new: &Path, target_appimage: &Path) ->
     Ok(())
 }
 
-/// Atomically replace every file in `app_dir` from an extracted Linux tarball root directory.
-/// Replaces binaries via sibling temp file + `rename` so running Linux binaries never hit `ETXTBSY`.
+/// Replace every file in `app_dir` from an extracted Linux tarball root directory.
+///
+/// Two phases: every file is first copied to a sibling temp file, and only when all of them
+/// staged cleanly are they renamed over their targets. A failure while staging (disk full,
+/// permission denied) therefore leaves the install untouched instead of half-upgraded.
+/// Renaming over running binaries never hits `ETXTBSY`.
 pub fn replace_dir_tree_atomic(src_root: &Path, dst_root: &Path) -> Result<(), String> {
-    fn walk(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fn stage(
+        src_dir: &Path,
+        dst_dir: &Path,
+        staged: &mut Vec<(PathBuf, PathBuf)>,
+    ) -> Result<(), String> {
         fs::create_dir_all(dst_dir)
             .map_err(|e| format!("failed to create {}: {e}", dst_dir.display()))?;
         let entries = fs::read_dir(src_dir)
@@ -998,7 +1013,7 @@ pub fn replace_dir_tree_atomic(src_root: &Path, dst_root: &Path) -> Result<(), S
                 .metadata()
                 .map_err(|e| format!("metadata error for {}: {e}", src_path.display()))?;
             if meta.is_dir() {
-                walk(&src_path, &dst_path)?;
+                stage(&src_path, &dst_path, staged)?;
             } else if meta.is_file() {
                 let tmp_name = format!(
                     ".ohf-upd-{}-{}",
@@ -1007,22 +1022,125 @@ pub fn replace_dir_tree_atomic(src_root: &Path, dst_root: &Path) -> Result<(), S
                 );
                 let tmp_dst = dst_dir.join(tmp_name);
                 let _ = fs::remove_file(&tmp_dst);
-                fs::copy(&src_path, &tmp_dst).map_err(|e| {
-                    format!("failed to stage {}: {e}", dst_path.display())
-                })?;
+                fs::copy(&src_path, &tmp_dst)
+                    .map_err(|e| format!("failed to stage {}: {e}", dst_path.display()))?;
+                staged.push((tmp_dst.clone(), dst_path));
                 #[cfg(unix)]
                 {
                     let _ = fs::set_permissions(&tmp_dst, meta.permissions());
                 }
-                fs::rename(&tmp_dst, &dst_path).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_dst);
-                    format!("failed to replace {}: {e}", dst_path.display())
-                })?;
             }
         }
         Ok(())
     }
-    walk(src_root, dst_root)
+
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Err(e) = stage(src_root, dst_root, &mut staged) {
+        for (tmp, _) in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(format!("{e} (install left unchanged)"));
+    }
+    for (i, (tmp, dst)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(tmp, dst) {
+            for (rest, _) in &staged[i..] {
+                let _ = fs::remove_file(rest);
+            }
+            return Err(format!("failed to replace {}: {e}", dst.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Private per-user staging folder for downloaded updates.
+///
+/// On Unix this is `$XDG_CACHE_HOME/open-hf-2800/updates` (Linux, falling back to
+/// `~/.cache`) or `~/Library/Caches/open-hf-2800/updates` (macOS), forced to mode 0700.
+/// The shared `/tmp` is never used: another local user could replace a verified package
+/// there before it is installed (as root, for `.deb`/Arch packages).
+pub fn default_update_stage_root() -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set; cannot choose a private update folder.".to_owned())?;
+        let cache_base = if cfg!(target_os = "macos") {
+            home.join("Library").join("Caches")
+        } else {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".cache"))
+        };
+        let app_dir = cache_base.join("open-hf-2800");
+        let stage = app_dir.join("updates");
+        fs::create_dir_all(&stage)
+            .map_err(|e| format!("cannot create update folder {}: {e}", stage.display()))?;
+        for dir in [&app_dir, &stage] {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Update folder {} is not a plain directory; refusing to stage updates there.",
+                    dir.display()
+                ));
+            }
+            // chmod only succeeds for the owner, so this also rejects a folder someone else owns.
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                format!(
+                    "Update folder {} is not owned by you ({e}); refusing to stage updates there.",
+                    dir.display()
+                )
+            })?;
+        }
+        Ok(stage)
+    }
+    #[cfg(not(unix))]
+    {
+        // %TEMP% is already per-user on Windows.
+        Ok(std::env::temp_dir().join("open-hf-2800-update"))
+    }
+}
+
+/// Strip the ` (deleted)` suffix Linux appends to `/proc/self/exe` once the running binary
+/// has been replaced on disk (e.g. by dpkg or pacman during an upgrade).
+pub fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
+/// POSIX shell helper that waits (up to 30 s) for the old GUI process to exit, then `exec`s
+/// the updated binary. Arguments arrive as `$1` (pid) and `$2..` (program and its args).
+pub const RELAUNCH_AFTER_EXIT_SCRIPT: &str = r#"
+pid="$1"
+shift
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+exec "$@"
+"#;
+
+/// Relaunch `program` once this process has exited, so the new instance never races the old
+/// one for config saves or audio/serial/PTT devices.
+#[cfg(target_os = "linux")]
+fn spawn_relaunch_after_exit(program: &Path) -> Result<(), String> {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(RELAUNCH_AFTER_EXIT_SCRIPT)
+        .arg("ohf-relaunch")
+        .arg(std::process::id().to_string())
+        .arg(program)
+        .args(forward_profile_args())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to schedule relaunch of {}: {e}", program.display()))
 }
 
 #[cfg(unix)]
@@ -1113,12 +1231,14 @@ fn forward_profile_args() -> Vec<String> {
 }
 
 /// POSIX shell helper executed by macOS after `ohf-gui` exits to atomically swap `.app` bundles
-/// and relaunch via `open -a`. All paths arrive safely as `$1..$4` (no shell interpolation).
+/// and relaunch via `open -a`. All paths arrive safely as `$1..$4` (no shell interpolation);
+/// any further arguments (e.g. `--profile <name>`) are passed to the relaunched app.
 pub const MACOS_SWAP_HELPER_SCRIPT: &str = r#"
 pid="$1"
 staged_app="$2"
 target_app="$3"
 stage_root="$4"
+shift 4
 backup_app="${target_app}.ohf-update-bak"
 
 # Wait up to 15 seconds for the running ohf-gui process to exit cleanly.
@@ -1137,7 +1257,11 @@ if mv "$staged_app" "$target_app"; then
     rm -rf "$stage_root"
     xattr -dr com.apple.quarantine "$target_app" 2>/dev/null || true
     if [ -z "${OHF_UPDATER_SKIP_RELAUNCH:-}" ]; then
-        open -a "$target_app" >/dev/null 2>&1 || true
+        if [ "$#" -gt 0 ]; then
+            open -a "$target_app" --args "$@" >/dev/null 2>&1 || true
+        else
+            open -a "$target_app" >/dev/null 2>&1 || true
+        fi
     fi
 else
     if [ -e "$backup_app" ]; then
@@ -1197,13 +1321,8 @@ where
                 }
                 before_replace();
                 replace_appimage_in_place(verified_file, appimage_path)?;
-                let mut relaunch = Command::new(appimage_path);
-                relaunch.args(forward_profile_args());
-                relaunch.spawn().map_err(|e| {
-                    format!(
-                        "Updated AppImage in place, but failed to relaunch {}: {e}",
-                        appimage_path.display()
-                    )
+                spawn_relaunch_after_exit(appimage_path).map_err(|e| {
+                    format!("Updated AppImage in place, but {e}. Start it again manually.")
                 })?;
                 Ok(ApplyUpdateResult::Relaunching {
                     detail: format!(
@@ -1235,17 +1354,22 @@ where
                         ),
                     });
                 }
+                // Resolve the relaunch path before the package manager replaces the binary:
+                // afterwards /proc/self/exe reads "/usr/bin/ohf-gui (deleted)".
+                let relaunch_bin = std::env::current_exe()
+                    .map(strip_deleted_exe_suffix)
+                    .unwrap_or_else(|_| PathBuf::from("/usr/bin/ohf-gui"));
                 before_replace();
                 let out = Command::new("pkexec")
                     .args(&pkexec_args)
                     .output()
                     .map_err(|e| format!("failed to launch pkexec: {e}"))?;
                 if out.status.success() {
-                    let relaunch_bin = std::env::current_exe()
-                        .unwrap_or_else(|_| PathBuf::from("/usr/bin/ohf-gui"));
-                    let mut cmd = Command::new(&relaunch_bin);
-                    cmd.args(forward_profile_args());
-                    let _ = cmd.spawn();
+                    if let Err(e) = spawn_relaunch_after_exit(&relaunch_bin) {
+                        return Err(format!(
+                            "Package upgraded to v{version}, but {e}. Start open-hf-2800 again manually."
+                        ));
+                    }
                     return Ok(ApplyUpdateResult::Relaunching {
                         detail: format!(
                             "Package upgraded to v{version} — relaunching open-hf-2800 automatically."
@@ -1309,10 +1433,8 @@ where
                 let replace_res = replace_dir_tree_atomic(&bundle_root, app_dir);
                 let _ = fs::remove_dir_all(&extract_dir);
                 replace_res?;
-                let mut cmd = Command::new(app_dir.join("ohf-gui"));
-                cmd.args(forward_profile_args());
-                cmd.spawn().map_err(|e| {
-                    format!("Updated binaries in place, but failed to relaunch ohf-gui: {e}")
+                spawn_relaunch_after_exit(&app_dir.join("ohf-gui")).map_err(|e| {
+                    format!("Updated binaries in place, but {e}. Start ohf-gui again manually.")
                 })?;
                 Ok(ApplyUpdateResult::Relaunching {
                     detail: format!(
@@ -1382,6 +1504,7 @@ where
                     .arg(&staged_app)
                     .arg(app_bundle)
                     .arg(&extract_dir)
+                    .args(forward_profile_args())
                     .spawn()
                     .map_err(|e| format!("failed to launch macOS bundle updater helper: {e}"))?;
                 Ok(ApplyUpdateResult::Relaunching {
@@ -1846,6 +1969,77 @@ mod tests {
             "sudo apt install -y '/tmp/my updates/open-hf-2800.pkg.tar.zst'"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strips_deleted_suffix_from_replaced_exe_path() {
+        assert_eq!(
+            strip_deleted_exe_suffix(PathBuf::from("/usr/bin/ohf-gui (deleted)")),
+            PathBuf::from("/usr/bin/ohf-gui")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(PathBuf::from("/usr/bin/ohf-gui")),
+            PathBuf::from("/usr/bin/ohf-gui")
+        );
+    }
+
+    #[test]
+    fn tree_replace_leaves_install_unchanged_when_staging_fails() {
+        let root = std::env::temp_dir().join(format!("ohf_updater_twophase_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("share")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("ohf-gui"), b"new-gui").unwrap();
+        fs::write(src.join("share").join("icon.png"), b"new-icon").unwrap();
+        fs::write(dst.join("ohf-gui"), b"old-gui").unwrap();
+        // A plain file where the tarball has a directory makes staging fail partway.
+        fs::write(dst.join("share"), b"not-a-dir").unwrap();
+
+        assert!(replace_dir_tree_atomic(&src, &dst).is_err());
+        assert_eq!(fs::read(dst.join("ohf-gui")).unwrap(), b"old-gui");
+        let leftovers: Vec<_> = fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ohf-upd-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staged temp files must be cleaned up");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_helper_waits_for_parent_then_execs_program() {
+        let root = std::env::temp_dir().join(format!("ohf_relaunch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let marker = root.join("relaunched");
+
+        let mut sleeper = Command::new("sleep").arg("0.5").spawn().unwrap();
+        let sleeper_pid = sleeper.id();
+        // Reap it as soon as it exits; an unreaped zombie still answers `kill -0`.
+        let reaper = std::thread::spawn(move || sleeper.wait());
+        let started = std::time::Instant::now();
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(RELAUNCH_AFTER_EXIT_SCRIPT)
+            .arg("ohf-relaunch")
+            .arg(sleeper_pid.to_string())
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(format!("echo ok > {}", shell_quote_posix(&marker)))
+            .status()
+            .unwrap();
+        let _ = reaper.join();
+        assert!(status.success());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(400),
+            "helper must wait for the old process to exit"
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "ok");
         let _ = fs::remove_dir_all(&root);
     }
 
