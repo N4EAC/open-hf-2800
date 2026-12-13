@@ -332,9 +332,10 @@ jobs:
           path: |
             /tmp/ohf-arch-sccache
             /tmp/ohf-arch-cargo-home/registry/cache
-          key: arch-sccache-${{ hashFiles('native/Cargo.lock') }}
+            /tmp/ohf-arch-cargo-home/registry/index
+          key: arch-sccache-v2-${{ hashFiles('native/Cargo.lock') }}
           restore-keys: |
-            arch-sccache-
+            arch-sccache-v2-
 
       - name: Determine release version
         id: meta
@@ -366,7 +367,7 @@ jobs:
           useradd -m builder
           mkdir -p /tmp/ohf-arch-build /tmp/ohf-arch-sccache /tmp/ohf-arch-cargo-home dist/arch/release
           chown -R builder:builder /tmp/ohf-arch-build /tmp/ohf-arch-sccache /tmp/ohf-arch-cargo-home dist/arch/release
-          su - builder -c "CARGO_HOME=/tmp/ohf-arch-cargo-home RUSTC_WRAPPER=/usr/bin/sccache SCCACHE_DIR=/tmp/ohf-arch-sccache SCCACHE_CACHE_SIZE=2G python3 '${GITHUB_WORKSPACE}/packaging/arch/build_arch.py' --version '${{ steps.meta.outputs.version }}' --work-dir /tmp/ohf-arch-build --out-dir '${GITHUB_WORKSPACE}/dist/arch/release'"
+          su - builder -c "CARGO_HOME=/tmp/ohf-arch-cargo-home CARGO_INCREMENTAL=0 RUSTC_WRAPPER=/usr/bin/sccache SCCACHE_DIR=/tmp/ohf-arch-sccache SCCACHE_CACHE_SIZE=2G python3 '${GITHUB_WORKSPACE}/packaging/arch/build_arch.py' --version '${{ steps.meta.outputs.version }}' --work-dir /tmp/ohf-arch-build --out-dir '${GITHUB_WORKSPACE}/dist/arch/release'"
           su - builder -c "SCCACHE_DIR=/tmp/ohf-arch-sccache sccache --show-stats" || true
 
       - name: Install built .pkg.tar.zst and smoke-test ohf-modemd
