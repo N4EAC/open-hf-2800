@@ -2150,3 +2150,58 @@ fn qsy_wide_from_narrow_slot_evaluates_1500hz_carrier_and_accepts_uk_4m() {
     assert_eq!(p.rig_b.get_dial_freq_hz(), Some(70_155_000.0));
     assert!(qid >= 1);
 }
+
+#[test]
+fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
+    use ohf_l2::{evaluate_tx_policy_with_profile, TxPolicyInput};
+    use ohf_proto::{builtin_profile, AdvisoryKind, GearId, StreamId};
+
+    let uk = builtin_profile("uk-rsgb").unwrap();
+    let eval = |dial_hz: f64, gear: GearId, carrier_hz: f64, unattended: bool, enforce: bool| {
+        evaluate_tx_policy_with_profile(
+            &uk,
+            enforce,
+            TxPolicyInput {
+                unattended,
+                narrow_locked: false,
+                dial_hz: Some(dial_hz),
+                has_live_cat: true,
+                gear,
+                carrier_hz,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: true,
+            },
+        )
+    };
+
+    // 1. UK 60m 5357 kHz FT8 trap: Bandlet G ends legally at 5358.0 kHz.
+    //    Dial 5357.0 kHz at 1500 Hz carrier (even 500 Hz narrow -> 5358.25-5358.75 kHz) MUST hard-block!
+    assert!(!eval(5_357_000.0, GearId::G2, 1500.0, false, false).allowed);
+    assert!(!eval(5_357_000.0, GearId::N1, 1500.0, false, false).allowed);
+    //    Dial 5357.0 kHz on Slot 1 (600 Hz -> 5357.35-5357.85 kHz) fits inside 5354-5358 kHz!
+    assert!(eval(5_357_000.0, GearId::N1, 600.0, false, false).allowed);
+    //    All three UK 60m calling presets (5354 N, 5367 Wide above WRC-15, 5403.5 US/UK Ch5) are clean.
+    assert!(eval(5_354_000.0, GearId::N1, 1500.0, false, true).allowed);
+    assert!(eval(5_367_000.0, GearId::G2, 1500.0, false, true).allowed);
+    assert!(eval(5_403_500.0, GearId::G2, 1500.0, false, true).allowed);
+
+    // 2. UK 80m: 3570-3580 is <=200 Hz, 3580-3600 is <=500 Hz, 3600-3620 is 2.7 kHz unattended.
+    let n_3575 = eval(3_575_000.0, GearId::N1, 1500.0, false, false);
+    assert!(n_3575.allowed && n_3575.advisory.is_some(), "500 Hz N1 in 3570-3580 (200 Hz) must warn");
+    assert!(eval(3_605_000.0, GearId::G2, 1500.0, true, true).allowed, "3600-3620 allows unattended wide");
+
+    // 3. UK 20m: 14.112-14.125 excludes digimodes -> US 14.115 warns under uk-rsgb, 14.105 is clean.
+    let us_20m = eval(14_115_000.0, GearId::G2, 1500.0, false, false);
+    assert!(us_20m.allowed);
+    assert_eq!(us_20m.advisory.as_ref().map(|a| a.kind), Some(AdvisoryKind::ModeOrChannel));
+    let uk_20m = eval(14_105_000.0, GearId::G2, 1500.0, true, true);
+    assert!(uk_20m.allowed && uk_20m.advisory.is_none());
+
+    // 4. UK 30m: RSGB says unattended stations should avoid 10 MHz.
+    assert!(!eval(10_133_000.0, GearId::N1, 1500.0, true, false).allowed);
+
+    // 5. UK 6m: 50.400-50.500 is Propagation Beacons Only keep-out.
+    let bcn_6m = eval(50_450_000.0, GearId::N1, 1500.0, false, false);
+    assert_eq!(bcn_6m.advisory.as_ref().map(|a| a.kind), Some(AdvisoryKind::Keepout));
+}
