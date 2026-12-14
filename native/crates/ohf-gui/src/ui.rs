@@ -2854,6 +2854,62 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
+                    ui.label("PSKReporter:");
+                    ui.vertical(|ui| {
+                        ui.checkbox(
+                            &mut cfg.pskreporter_enabled,
+                            "Report stations I decode to PSKReporter (and show this station as a monitor)",
+                        )
+                        .on_hover_text(
+                            "Off by default. Changes apply on Save & Start / Restart Modem.",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Opt-in. When enabled, sends your callsign, grid square, optional antenna/rig, \
+                                 and decoded spots (callsign, frequency, SNR, mode) to report.pskreporter.info via UDP. \
+                                 Nothing is sent while unchecked.",
+                            )
+                            .size(11.0)
+                            .color(Color32::from_rgb(165, 178, 195)),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Antenna (optional):");
+                            let ant_hint = if !cfg.qsl_ant.trim().is_empty() {
+                                format!("Fallback: {} (from QSL Antenna)", cfg.qsl_ant.trim())
+                            } else {
+                                "e.g. 40/20m Dipole (falls back to QSL Antenna)".to_owned()
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cfg.pskreporter_antenna)
+                                    .desired_width(260.0)
+                                    .hint_text(ant_hint),
+                            );
+                        });
+                        if cfg.pskreporter_enabled {
+                            if cfg.callsign.trim().is_empty() || cfg.grid.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Set both your callsign and Maidenhead grid above — PSKReporter pauses without them.",
+                                    )
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                            let uses_cat = matches!(
+                                cfg.ptt_kind,
+                                PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
+                            ) && cfg.audio_backend != "udp";
+                            if !uses_cat && cfg.manual_freq_hz <= 0.0 {
+                                ui.label(
+                                    RichText::new("PSKReporter needs CAT or a manual dial frequency.")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Auto-Join Talkgroups:");
                     ui.vertical(|ui| {
                         let resp = ui

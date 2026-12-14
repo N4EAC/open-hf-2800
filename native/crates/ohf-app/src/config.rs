@@ -225,6 +225,22 @@ pub struct ClientConfig {
     // In-app software update checks (GitHub Releases)
     pub auto_check_updates: bool,
     pub update_include_prereleases: bool,
+
+    // Opt-in PSKReporter spotting & monitor presence (default OFF)
+    #[serde(default)]
+    pub pskreporter_enabled: bool,
+    #[serde(default)]
+    pub pskreporter_antenna: String,
+    #[serde(default)]
+    pub pskreporter_rig: String,
+    #[serde(default = "default_pskreporter_host")]
+    pub pskreporter_host: String,
+    #[serde(default = "default_pskreporter_port")]
+    pub pskreporter_port: u16,
+    #[serde(default = "default_pskreporter_mode")]
+    pub pskreporter_mode: String,
+    #[serde(default)]
+    pub pskreporter_include_hdr_only: bool,
 }
 
 impl Default for ClientConfig {
@@ -314,6 +330,13 @@ impl Default for ClientConfig {
             peak_hold: true,
             auto_check_updates: true,
             update_include_prereleases: crate::updater::default_include_prereleases(),
+            pskreporter_enabled: false,
+            pskreporter_antenna: String::new(),
+            pskreporter_rig: String::new(),
+            pskreporter_host: default_pskreporter_host(),
+            pskreporter_port: default_pskreporter_port(),
+            pskreporter_mode: default_pskreporter_mode(),
+            pskreporter_include_hdr_only: false,
         }
     }
 }
@@ -335,6 +358,22 @@ fn default_true() -> bool {
 
 fn default_bandplan_profile_id() -> String {
     ohf_proto::DEFAULT_PROFILE_ID.to_owned()
+}
+
+pub const DEFAULT_PSKREPORTER_HOST: &str = "report.pskreporter.info";
+pub const DEFAULT_PSKREPORTER_PORT: u16 = 4739;
+pub const DEFAULT_PSKREPORTER_MODE: &str = "HF2800";
+
+fn default_pskreporter_host() -> String {
+    DEFAULT_PSKREPORTER_HOST.to_owned()
+}
+
+fn default_pskreporter_port() -> u16 {
+    DEFAULT_PSKREPORTER_PORT
+}
+
+fn default_pskreporter_mode() -> String {
+    DEFAULT_PSKREPORTER_MODE.to_owned()
 }
 
 /// Longest auto-expire accepted in Setup (24 hours).
@@ -476,6 +515,55 @@ pub fn format_tx_expire_input(v: Option<f32>) -> String {
 }
 
 impl ClientConfig {
+    /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`).
+    pub fn effective_pskreporter_antenna(&self) -> &str {
+        let a = self.pskreporter_antenna.trim();
+        if !a.is_empty() {
+            a
+        } else {
+            self.qsl_ant.trim()
+        }
+    }
+
+    /// Effective PSKReporter rig description (`pskreporter_rig`, falling back to `qsl_rig`).
+    pub fn effective_pskreporter_rig(&self) -> &str {
+        let r = self.pskreporter_rig.trim();
+        if !r.is_empty() {
+            r
+        } else {
+            self.qsl_rig.trim()
+        }
+    }
+
+    /// Effective PSKReporter UDP collector hostname.
+    pub fn effective_pskreporter_host(&self) -> &str {
+        let h = self.pskreporter_host.trim();
+        if !h.is_empty() {
+            h
+        } else {
+            DEFAULT_PSKREPORTER_HOST
+        }
+    }
+
+    /// Effective PSKReporter UDP collector port.
+    pub fn effective_pskreporter_port(&self) -> u16 {
+        if self.pskreporter_port > 0 {
+            self.pskreporter_port
+        } else {
+            DEFAULT_PSKREPORTER_PORT
+        }
+    }
+
+    /// Effective PSKReporter mode string (defaults to `"HF2800"`).
+    pub fn effective_pskreporter_mode(&self) -> &str {
+        let m = self.pskreporter_mode.trim();
+        if !m.is_empty() {
+            m
+        } else {
+            DEFAULT_PSKREPORTER_MODE
+        }
+    }
+
     /// Auto-expire for pending TX in seconds, or `None` = never. Zero, negative and non-finite values count as never.
     pub fn effective_tx_expire_sec(&self) -> Option<f32> {
         // A hand-edited client.toml may hold a tiny positive value; never let it round to "0.0" (never).
@@ -696,5 +784,37 @@ mod tests {
         assert_eq!(format_auto_bands(&["40m".into(), "20m".into()]), "40m, 20m");
         assert!(parse_auto_bands_input("2m").is_err());
         assert!(parse_auto_bands_input("70cm").is_err());
+    }
+
+    #[test]
+    fn pskreporter_defaults_opt_in_off_and_falls_back_to_qsl_fields() {
+        let cfg = ClientConfig::default();
+        assert!(!cfg.pskreporter_enabled, "PSKReporter must default to off");
+        assert_eq!(cfg.pskreporter_host, "report.pskreporter.info");
+        assert_eq!(cfg.pskreporter_port, 4739);
+        assert_eq!(cfg.pskreporter_mode, "HF2800");
+        assert!(!cfg.pskreporter_include_hdr_only);
+        assert_eq!(cfg.effective_pskreporter_antenna(), "");
+        assert_eq!(cfg.effective_pskreporter_rig(), "");
+
+        // Existing client.toml without pskreporter_* keys must remain opted out
+        let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\nqsl_ant = \"Dipole\"\nqsl_rig = \"IC-7300\"\n").unwrap();
+        assert!(!old.pskreporter_enabled);
+        assert_eq!(old.effective_pskreporter_antenna(), "Dipole");
+        assert_eq!(old.effective_pskreporter_rig(), "IC-7300");
+        assert_eq!(old.effective_pskreporter_host(), "report.pskreporter.info");
+        assert_eq!(old.effective_pskreporter_port(), 4739);
+        assert_eq!(old.effective_pskreporter_mode(), "HF2800");
+
+        // Explicit pskreporter_antenna / pskreporter_rig override QSL values
+        let mut custom = old;
+        custom.pskreporter_antenna = "Hexbeam".into();
+        custom.pskreporter_rig = "Flex 6400".into();
+        assert_eq!(custom.effective_pskreporter_antenna(), "Hexbeam");
+        assert_eq!(custom.effective_pskreporter_rig(), "Flex 6400");
+
+        // Named profiles also default to off
+        let prof = ClientConfig::default_for_profile(Some("v05"));
+        assert!(!prof.pskreporter_enabled);
     }
 }

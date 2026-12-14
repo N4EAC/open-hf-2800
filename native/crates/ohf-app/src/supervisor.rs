@@ -551,6 +551,28 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push("--save-failed-wavs".into());
         }
     }
+    if cfg.pskreporter_enabled {
+        args.push("--pskreporter".into());
+        args.push("--pskreporter-host".into());
+        args.push(cfg.effective_pskreporter_host().into());
+        args.push("--pskreporter-port".into());
+        args.push(cfg.effective_pskreporter_port().to_string());
+        args.push("--pskreporter-mode".into());
+        args.push(cfg.effective_pskreporter_mode().into());
+        let ant = cfg.effective_pskreporter_antenna();
+        if !ant.is_empty() {
+            args.push("--pskreporter-antenna".into());
+            args.push(ant.into());
+        }
+        let rig = cfg.effective_pskreporter_rig();
+        if !rig.is_empty() {
+            args.push("--pskreporter-rig".into());
+            args.push(rig.into());
+        }
+        if cfg.pskreporter_include_hdr_only {
+            args.push("--pskreporter-include-hdr-only".into());
+        }
+    }
 
     match cfg.ptt_kind {
         PttKind::Flrig => {
@@ -1113,6 +1135,43 @@ mod tests {
         cfg.audio_backend = "udp".into();
         let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+    }
+
+    #[test]
+    fn pskreporter_daemon_args_omitted_by_default_and_passed_when_enabled() {
+        let mut cfg = ClientConfig::default();
+        let default_args = build_daemon_args(&cfg, None);
+        assert!(
+            !default_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "default config must not enable PSKReporter: {default_args:?}"
+        );
+
+        // Enabling falls back to qsl_ant and qsl_rig when pskreporter_* are blank
+        cfg.pskreporter_enabled = true;
+        cfg.qsl_ant = "40/20m Dipole".into();
+        cfg.qsl_rig = "IC-7300".into();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.iter().any(|a| a == "--pskreporter"));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-host", "report.pskreporter.info"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-port", "4739"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-mode", "HF2800"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-antenna", "40/20m Dipole"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-rig", "IC-7300"]));
+        assert!(!args.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+
+        // Explicit antenna/rig/host/port/mode and include_hdr_only override defaults & QSL fallbacks
+        cfg.pskreporter_antenna = "Hexbeam".into();
+        cfg.pskreporter_rig = "Flex 6400".into();
+        cfg.pskreporter_host = "127.0.0.1".into();
+        cfg.pskreporter_port = 14739;
+        cfg.pskreporter_mode = "HF2800".into();
+        cfg.pskreporter_include_hdr_only = true;
+        let args2 = build_daemon_args(&cfg, None);
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-port", "14739"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-antenna", "Hexbeam"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-rig", "Flex 6400"]));
+        assert!(args2.iter().any(|a| a == "--pskreporter-include-hdr-only"));
     }
 
 }
