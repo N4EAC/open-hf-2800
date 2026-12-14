@@ -6,6 +6,7 @@
 
 mod api_srv;
 mod kiss;
+mod pskreporter;
 mod telemetry_srv;
 mod winlink;
 
@@ -36,6 +37,7 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::api_srv::L2ApiServer;
 use crate::kiss::KissTncServer;
+use crate::pskreporter::{PskReporter, PskReporterConfig};
 use crate::telemetry_srv::OhftTelemetryServer;
 use crate::winlink::WinlinkTncShim;
 
@@ -216,6 +218,24 @@ struct Cli {
     tnc_data_port: u16,
     #[arg(long, default_value_t = 0)]
     kiss_port: u16,
+
+    /// Opt-in PSKReporter spotting & active monitor presence (off by default).
+    #[arg(long = "pskreporter", action = ArgAction::SetTrue, overrides_with = "no_pskreporter")]
+    pskreporter: bool,
+    #[arg(long = "no-pskreporter", action = ArgAction::SetTrue, overrides_with = "pskreporter")]
+    no_pskreporter: bool,
+    #[arg(long, default_value = crate::pskreporter::DEFAULT_HOST)]
+    pskreporter_host: String,
+    #[arg(long, default_value_t = crate::pskreporter::DEFAULT_PORT)]
+    pskreporter_port: u16,
+    #[arg(long, default_value = crate::pskreporter::DEFAULT_MODE)]
+    pskreporter_mode: String,
+    #[arg(long, default_value = "")]
+    pskreporter_antenna: String,
+    #[arg(long, default_value = "")]
+    pskreporter_rig: String,
+    #[arg(long)]
+    pskreporter_include_hdr_only: bool,
 }
 
 fn build_version() -> String {
@@ -247,6 +267,38 @@ fn build_version_from(exe_dir: Option<&Path>) -> String {
         }
     }
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn attach_pskreporter_callbacks(
+    engine: &OpenHFLinkEngine,
+    backend: &Arc<dyn L2RigBackend>,
+    psk: &Arc<PskReporter>,
+) {
+    let psk_spot = Arc::clone(psk);
+    let be_spot = Arc::clone(backend);
+    let include_hdr_only = psk.include_hdr_only();
+    let psk_hdr = Arc::clone(psk);
+    let be_hdr = Arc::clone(backend);
+    engine.update_callbacks(|cbs| {
+        let prev_spot = cbs.on_spot_rx.take();
+        cbs.on_spot_rx = Some(Arc::new(move |spot| {
+            psk_spot.submit_spot_json(&spot, be_spot.is_tx_active());
+            if let Some(ref prev) = prev_spot {
+                prev(spot);
+            }
+        }));
+        if include_hdr_only {
+            let prev_telem = cbs.on_burst_telemetry.take();
+            cbs.on_burst_telemetry = Some(Arc::new(move |rx, spot| {
+                if spot.get("ftype").and_then(JsonValue::as_str) == Some("HDR_ONLY") {
+                    psk_hdr.submit_spot_json(&spot, be_hdr.is_tx_active());
+                }
+                if let Some(ref prev) = prev_telem {
+                    prev(rx, spot);
+                }
+            }));
+        }
+    });
 }
 
 fn parse_hex_u8(s: &str, default: u8) -> u8 {
@@ -1146,6 +1198,28 @@ fn main() -> ExitCode {
         None
     };
 
+    let pskreporter: Option<Arc<PskReporter>> = if cli.pskreporter && !cli.no_pskreporter {
+        let psk_cfg = PskReporterConfig {
+            enabled: true,
+            host: cli.pskreporter_host.clone(),
+            port: cli.pskreporter_port,
+            mode: cli.pskreporter_mode.clone(),
+            receiver_callsign: engine.local_callsign(),
+            receiver_locator: cli.grid.trim().to_owned(),
+            decoder_software: format!("open-hf-2800 {}", build_version()),
+            antenna: cli.pskreporter_antenna.trim().to_owned(),
+            rig: cli.pskreporter_rig.trim().to_owned(),
+            include_hdr_only: cli.pskreporter_include_hdr_only,
+        };
+        PskReporter::start(psk_cfg).map(Arc::new)
+    } else {
+        None
+    };
+
+    if let Some(ref psk) = pskreporter {
+        attach_pskreporter_callbacks(&engine, &backend, psk);
+    }
+
     engine.start();
 
     let mut banner = format!(
@@ -1171,6 +1245,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref k) = kiss {
         banner.push_str(&format!(" | KISS={}:{}", cli.host, k.bound_port()));
+    }
+    if let Some(ref psk) = pskreporter {
+        banner.push_str(&format!(" | PSKReporter={}", psk.target_summary()));
     }
     if let Some(ref d) = rx_dir {
         banner.push_str(&format!(" | Inbox={}", d.display()));
@@ -1247,6 +1324,9 @@ fn main() -> ExitCode {
         l.log_event("shutdown", fields);
     }
     engine.stop();
+    if let Some(ref psk) = pskreporter {
+        psk.stop();
+    }
     api.stop();
     if let Some(ref k) = kiss {
         k.stop();
@@ -1318,5 +1398,108 @@ mod tests {
         d.id = "USB Audio CODEC, ALSA".into();
         d.index = Some(3);
         assert_eq!(crate::list_audio_line(&d), "  [ 3] \"USB Audio CODEC, ALSA\" (default=false, sr=48000 Hz)");
+    }
+
+    #[test]
+    fn cli_pskreporter_flags_default_off_and_respect_overrides() {
+        use clap::Parser;
+        use super::Cli;
+
+        let default_cli = Cli::try_parse_from(["ohf-modemd"]).unwrap();
+        assert!(!default_cli.pskreporter, "pskreporter must default to off");
+        assert!(!default_cli.no_pskreporter);
+        assert_eq!(default_cli.pskreporter_host, "report.pskreporter.info");
+        assert_eq!(default_cli.pskreporter_port, 4739);
+        assert_eq!(default_cli.pskreporter_mode, "HF2800");
+        assert!(default_cli.pskreporter_antenna.is_empty());
+        assert!(default_cli.pskreporter_rig.is_empty());
+        assert!(!default_cli.pskreporter_include_hdr_only);
+
+        let on_cli = Cli::try_parse_from([
+            "ohf-modemd",
+            "--pskreporter",
+            "--pskreporter-host",
+            "127.0.0.1",
+            "--pskreporter-port",
+            "14739",
+            "--pskreporter-mode",
+            "HF2800",
+            "--pskreporter-antenna",
+            "EFHW 40-10",
+            "--pskreporter-rig",
+            "Flex 6400",
+            "--pskreporter-include-hdr-only",
+        ])
+        .unwrap();
+        assert!(on_cli.pskreporter && !on_cli.no_pskreporter);
+        assert_eq!(on_cli.pskreporter_host, "127.0.0.1");
+        assert_eq!(on_cli.pskreporter_port, 14739);
+        assert_eq!(on_cli.pskreporter_antenna, "EFHW 40-10");
+        assert_eq!(on_cli.pskreporter_rig, "Flex 6400");
+        assert!(on_cli.pskreporter_include_hdr_only);
+
+        let overridden_off =
+            Cli::try_parse_from(["ohf-modemd", "--pskreporter", "--no-pskreporter"]).unwrap();
+        assert!(!(overridden_off.pskreporter && !overridden_off.no_pskreporter));
+
+        let overridden_on =
+            Cli::try_parse_from(["ohf-modemd", "--no-pskreporter", "--pskreporter"]).unwrap();
+        assert!(overridden_on.pskreporter && !overridden_on.no_pskreporter);
+    }
+
+    #[test]
+    fn pskreporter_callback_chains_existing_on_spot_rx() {
+        use std::sync::{Arc, Mutex};
+        use ohf_l2::{EngineConfig, L2RigBackend, OpenHFLinkEngine, SimChannelHub};
+        use serde_json::{json, Value as JsonValue};
+
+        let hub = SimChannelHub::new();
+        let sim = hub.attach("K5PO");
+        let backend: Arc<dyn L2RigBackend> = sim;
+        let engine = OpenHFLinkEngine::new(
+            EngineConfig::new("K5PO"),
+            Arc::clone(&backend),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let forwarded: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
+        let fwd_c = Arc::clone(&forwarded);
+        engine.update_callbacks(|cbs| {
+            cbs.on_spot_rx = Some(Arc::new(move |spot| {
+                fwd_c.lock().unwrap().push(spot);
+            }));
+        });
+
+        let (psk, sent) = crate::pskreporter::tests_support::start_mock_reporter();
+        let psk = Arc::new(psk);
+        super::attach_pskreporter_callbacks(&engine, &backend, &psk);
+
+        // Invoke the chained on_spot_rx callback directly (offline, zero network)
+        let spot = json!({
+            "rx_call": "K5PO",
+            "src": "NT7S",
+            "rf_freq_hz": 14_116_500.0,
+            "snr_db": 8.0,
+            "tx_grid": "CN85",
+        });
+        let mut cb = None;
+        engine.update_callbacks(|cbs| {
+            cb = cbs.on_spot_rx.clone();
+        });
+        cb.unwrap()(spot.clone());
+
+        assert_eq!(
+            forwarded.lock().unwrap().as_slice(),
+            &[spot],
+            "existing SPOT_RX callback must still receive the spot"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        psk.stop();
+        assert!(
+            !sent.lock().unwrap().is_empty(),
+            "PSKReporter worker should have received and encoded the spot"
+        );
     }
 }
