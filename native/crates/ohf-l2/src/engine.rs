@@ -23,7 +23,8 @@ use ohf_phy::{
     CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM,
 };
 use ohf_proto::{
-    GearId, LinkStatus, StreamId, TxHistoryItem, TxQueueItem, AUDIO_FS_HZ, USB_CARRIER_HZ,
+    default_profile, validate_profile, BandplanProfile, GearId, LinkStatus, StreamId,
+    TxHistoryItem, TxQueueItem, AUDIO_FS_HZ, USB_CARRIER_HZ,
 };
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
@@ -41,8 +42,8 @@ use crate::frames::{
     SubFrame, MAX_BURST_SUBFRAMES,
 };
 use crate::regulatory::{
-    evaluate_tx_policy, in_acds_narrow_subband, in_acds_wide_subband, TxPolicyDecision,
-    TxPolicyInput,
+    evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
+    in_profile_acds_wide, TxPolicyDecision, TxPolicyInput,
 };
 use crate::telemetry::FieldTrialLogger;
 use crate::tx_quality::TxQualityMonitor;
@@ -271,8 +272,17 @@ pub struct EngineConfig {
     pub cw_id_enabled: bool,
     pub cw_id_wpm: f64,
     pub cw_id_tone_hz: f64,
+    /// Regional bandplan & regulatory profile (defaults to built-in `us-fcc`).
+    pub bandplan_profile: BandplanProfile,
+    /// When true, voluntary `bandplan` segment limits are hard-enforced like statutory `legal` limits.
+    pub enforce_bandplan: bool,
     /// Optional deterministic seed for internal L2 sequence/session PRNG (tests & virtual-time benchmarks).
     pub deterministic_seed: Option<u64>,
+}
+
+/// Station-ID tracker interval for `profile`: one minute of margin under its legal ID interval.
+fn profile_id_interval_sec(profile: &BandplanProfile) -> f64 {
+    (profile.rules.id_interval_sec as f64 - 60.0).max(60.0)
 }
 
 impl EngineConfig {
@@ -299,6 +309,8 @@ impl EngineConfig {
             cw_id_enabled: true,
             cw_id_wpm: CW_ID_DEFAULT_WPM,
             cw_id_tone_hz: CW_ID_DEFAULT_TONE_HZ,
+            bandplan_profile: default_profile(),
+            enforce_bandplan: false,
             deterministic_seed: None,
         }
     }
@@ -646,6 +658,10 @@ struct EngineState {
     narrow_locked: bool,
     unattended: bool,
     ignore_busy: bool,
+    profile: Arc<BandplanProfile>,
+    enforce_bandplan: bool,
+    /// True when the ID interval follows the active profile (no explicit `--id-interval-sec`).
+    id_interval_from_profile: bool,
     regulatory_blocks: u64,
     last_interrogation_mono: Option<MonoTime>,
     last_peer_rx_mono: Option<MonoTime>,
@@ -1755,7 +1771,18 @@ impl OpenHFLinkEngine {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, EngineError> {
         let local_addr = CallsignAddress::parse(&config.callsign)?;
-        let id_tracker = StationIdTracker::new(&config.callsign, config.id_interval_sec)?;
+        // 540 s is EngineConfig's default: treat it as "follow the profile's ID interval".
+        // Any other value was chosen by the operator (`--id-interval-sec`) and is kept as is,
+        // including across live profile switches.
+        let id_interval_from_profile = (config.id_interval_sec - 540.0).abs() < 1e-6;
+        let effective_id_sec = if id_interval_from_profile {
+            profile_id_interval_sec(&config.bandplan_profile)
+        } else {
+            config.id_interval_sec
+        };
+        let id_tracker = StationIdTracker::new(&config.callsign, effective_id_sec)?;
+        let profile = Arc::new(config.bandplan_profile);
+        let enforce_bandplan = config.enforce_bandplan;
         let narrow_only = config.narrow_only;
         let narrow_locked = config.narrow_locked.unwrap_or(narrow_only);
         let unattended = config.unattended;
@@ -1793,6 +1820,9 @@ impl OpenHFLinkEngine {
             narrow_locked,
             unattended,
             ignore_busy,
+            profile,
+            enforce_bandplan,
+            id_interval_from_profile,
             regulatory_blocks: 0,
             last_interrogation_mono: None,
             last_peer_rx_mono: None,
@@ -2372,22 +2402,28 @@ impl OpenHFLinkEngine {
     pub fn set_narrow_only(&self, enabled: bool) -> bool {
         let dial_hz = self.core.backend.get_dial_freq_hz();
         let has_live_cat = self.core.backend.has_live_cat_freq();
-        let mut trace_msg: Option<&'static str> = None;
+        let mut trace_msg: Option<String> = None;
         let ok = {
             let mut st = self.core.state.lock().unwrap();
             if !enabled {
                 if st.narrow_locked {
                     st.regulatory_blocks += 1;
-                    trace_msg = Some("[REGULATORY] Wide mode refused: --narrow-only ceiling is locked (<=500 Hz).");
+                    trace_msg = Some(
+                        "[REGULATORY] Wide mode refused: --narrow-only ceiling is locked (<=500 Hz)."
+                            .to_owned(),
+                    );
                     false
                 } else if st.unattended
-                    && (!has_live_cat
-                        || dial_hz.is_none_or(|d| !in_acds_wide_subband(d, USB_CARRIER_HZ as f64, GearId::G1)))
+                    && ((!has_live_cat && st.profile.rules.unattended_requires_cat)
+                        || dial_hz.is_none_or(|d| {
+                            !in_profile_acds_wide(&st.profile, d, USB_CARRIER_HZ as f64, GearId::G1)
+                        }))
                 {
                     st.regulatory_blocks += 1;
-                    trace_msg = Some(
-                        "[REGULATORY] Wide mode refused in --unattended mode: live CAT frequency is unknown or outside § 97.221(b) ACDS wide subbands.",
-                    );
+                    trace_msg = Some(format!(
+                        "[REGULATORY] Wide mode refused in --unattended mode under {}: live CAT frequency is unknown or outside wide unattended subbands.",
+                        st.profile.name
+                    ));
                     false
                 } else {
                     st.narrow_only = false;
@@ -2407,9 +2443,83 @@ impl OpenHFLinkEngine {
             }
         };
         if let Some(m) = trace_msg {
-            self.core.trace(m);
+            self.core.trace(&m);
+        }
+        if ok {
+            self.core.emit_status();
         }
         ok
+    }
+
+    /// Replace the active regional bandplan & regulatory profile live.
+    pub fn set_profile(
+        &self,
+        profile: BandplanProfile,
+        enforce_bandplan: Option<bool>,
+    ) -> Result<(), String> {
+        validate_profile(&profile).map_err(|e| e.to_string())?;
+        let id_str = profile.id.clone();
+        let name_str = profile.name.clone();
+        let rev_str = profile.revision.clone();
+        let (enf, id_sec) = {
+            let mut st = self.core.state.lock().unwrap();
+            // The profile decides where an unattended station may transmit (wide ACDS
+            // subbands, beacon segments, whether live CAT is required). Swapping it on a
+            // running --unattended daemon would let any API client lift those limits, so
+            // only an identical profile (e.g. the GUI re-pushing the startup one) is accepted.
+            if st.unattended && *st.profile != profile {
+                st.regulatory_blocks += 1;
+                drop(st);
+                let msg = format!(
+                    "Bandplan profile change to {id_str} refused in --unattended mode; restart ohf-modemd with --profile {id_str} instead."
+                );
+                self.core.trace(&format!("[REGULATORY] {msg}"));
+                return Err(msg);
+            }
+            if st.id_interval_from_profile {
+                st.id_tracker.max_interval_sec = profile_id_interval_sec(&profile);
+            }
+            st.profile = Arc::new(profile);
+            if let Some(e) = enforce_bandplan {
+                st.enforce_bandplan = e;
+            }
+            (st.enforce_bandplan, st.id_tracker.max_interval_sec)
+        };
+        self.core.trace(&format!(
+            "[BANDPLAN] Active profile set to {} ({}, rev {}, enforce_bandplan={}, id_interval={:.0}s)",
+            id_str, name_str, rev_str, enf, id_sec
+        ));
+        if let Some(logger) = &self.core.logger {
+            let mut m = JsonMap::new();
+            m.insert("profile_id".to_owned(), json!(id_str));
+            m.insert("profile_name".to_owned(), json!(name_str));
+            m.insert("profile_revision".to_owned(), json!(rev_str));
+            m.insert("enforce_bandplan".to_owned(), json!(enf));
+            logger.log_event("profile_changed", m);
+        }
+        self.core.emit_status();
+        Ok(())
+    }
+
+    pub fn set_enforce_bandplan(&self, enabled: bool) {
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.enforce_bandplan = enabled;
+        }
+        self.core.emit_status();
+    }
+
+    /// Current periodic station-ID interval in seconds (profile-derived or `--id-interval-sec`).
+    pub fn id_interval_sec(&self) -> f64 {
+        self.core.state.lock().unwrap().id_tracker.max_interval_sec
+    }
+
+    pub fn active_profile(&self) -> Arc<BandplanProfile> {
+        self.core.state.lock().unwrap().profile.clone()
+    }
+
+    pub fn is_enforce_bandplan(&self) -> bool {
+        self.core.state.lock().unwrap().enforce_bandplan
     }
 
     pub fn open_stream(
@@ -2437,17 +2547,21 @@ impl OpenHFLinkEngine {
         let mut reg_trace: Option<String> = None;
         let res = {
             let mut st = self.core.state.lock().unwrap();
-            let dec = evaluate_tx_policy(TxPolicyInput {
-                unattended: st.unattended,
-                narrow_locked: st.narrow_locked,
-                dial_hz,
-                has_live_cat,
-                gear: st.acm.current_gear().gear_id,
-                carrier_hz: USB_CARRIER_HZ as f64,
-                tx_kind: "data",
-                stream_id: Some(stream_id),
-                is_interrogation_reply: st.connect_originator == "remote",
-            });
+            let dec = evaluate_tx_policy_with_profile(
+                &st.profile,
+                st.enforce_bandplan,
+                TxPolicyInput {
+                    unattended: st.unattended,
+                    narrow_locked: st.narrow_locked,
+                    dial_hz,
+                    has_live_cat,
+                    gear: st.acm.current_gear().gear_id,
+                    carrier_hz: USB_CARRIER_HZ as f64,
+                    tx_kind: "data",
+                    stream_id: Some(stream_id),
+                    is_interrogation_reply: st.connect_originator == "remote",
+                },
+            );
             if !dec.allowed && stream_id == StreamId::Voice as u8 {
                 st.regulatory_blocks += 1;
                 reg_trace = Some(format!("[REGULATORY] {}", dec.reason));
@@ -2534,17 +2648,21 @@ impl OpenHFLinkEngine {
                 Some(hz) if g.is_narrow() => hz,
                 _ => USB_CARRIER_HZ as f64,
             };
-            let dec = evaluate_tx_policy(TxPolicyInput {
-                unattended: st.unattended,
-                narrow_locked: st.narrow_locked,
-                dial_hz,
-                has_live_cat,
-                gear: g,
-                carrier_hz: c_hz,
-                tx_kind: "dgram",
-                stream_id: Some(stream_id),
-                is_interrogation_reply: false,
-            });
+            let dec = evaluate_tx_policy_with_profile(
+                &st.profile,
+                st.enforce_bandplan,
+                TxPolicyInput {
+                    unattended: st.unattended,
+                    narrow_locked: st.narrow_locked,
+                    dial_hz,
+                    has_live_cat,
+                    gear: g,
+                    carrier_hz: c_hz,
+                    tx_kind: "dgram",
+                    stream_id: Some(stream_id),
+                    is_interrogation_reply: false,
+                },
+            );
             if !dec.allowed && (stream_id == StreamId::Voice as u8 || st.narrow_locked) {
                 st.regulatory_blocks += 1;
                 reg_trace = Some(format!("[REGULATORY] {}", dec.reason));
@@ -2819,7 +2937,7 @@ impl OpenHFLinkEngine {
         if m != "burst_g4" && m != "tone" {
             return Err(format!("Unsupported CALIBRATE_TX mode: {mode:?}"));
         }
-        let (narrow_only, narrow_locked, callsign) = {
+        let (narrow_only, narrow_locked, callsign, profile, enforce_bandplan) = {
             let st = self.core.state.lock().unwrap();
             if st.unattended {
                 return Err("CALIBRATE_TX is disabled in --unattended mode".to_owned());
@@ -2833,20 +2951,30 @@ impl OpenHFLinkEngine {
             if st.calibrating_tx || self.core.backend.is_tx_active() {
                 return Err("Transmitter is already active".to_owned());
             }
-            (st.narrow_only, st.narrow_locked, st.local_addr.format_call())
+            (
+                st.narrow_only,
+                st.narrow_locked,
+                st.local_addr.format_call(),
+                st.profile.clone(),
+                st.enforce_bandplan,
+            )
         };
         let cal_gear = if narrow_only { GearId::N1 } else { GearId::G4 };
-        let dec = evaluate_tx_policy(TxPolicyInput {
-            unattended: false,
-            narrow_locked,
-            dial_hz: self.core.backend.get_dial_freq_hz(),
-            has_live_cat: self.core.backend.has_live_cat_freq(),
-            gear: cal_gear,
-            carrier_hz: USB_CARRIER_HZ as f64,
-            tx_kind: "dgram",
-            stream_id: None,
-            is_interrogation_reply: false,
-        });
+        let dec = evaluate_tx_policy_with_profile(
+            &profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked,
+                dial_hz: self.core.backend.get_dial_freq_hz(),
+                has_live_cat: self.core.backend.has_live_cat_freq(),
+                gear: cal_gear,
+                carrier_hz: USB_CARRIER_HZ as f64,
+                tx_kind: "dgram",
+                stream_id: None,
+                is_interrogation_reply: false,
+            },
+        );
         if !dec.allowed {
             return Err(dec.reason);
         }
@@ -3362,6 +3490,15 @@ impl EngineCore {
             peer_rx_snr_db: st.last_peer_rx_snr_db.map(|v| round2(v) as f32),
             peer_rx_evm_db: st.last_peer_rx_evm_db.map(|v| round2(v) as f32),
             peer_tx_gear: st.last_peer_tx_gear.map(|g| g.as_str().to_owned()),
+            profile_id: st.profile.id.clone(),
+            profile_name: st.profile.name.clone(),
+            enforce_bandplan: st.enforce_bandplan,
+            bandplan_advisory: evaluate_bandplan_advisory(
+                &st.profile,
+                dial_hz,
+                st.session_carrier_hz,
+                st.narrow_only || st.narrow_locked,
+            ),
         }
     }
 
@@ -3850,21 +3987,30 @@ impl EngineCore {
     ) -> TxPolicyDecision {
         let dial_hz = self.backend.get_dial_freq_hz();
         let has_live_cat = self.backend.has_live_cat_freq();
-        let (unattended, narrow_locked) = {
+        let (unattended, narrow_locked, profile, enforce_bandplan) = {
             let st = self.state.lock().unwrap();
-            (st.unattended, st.narrow_locked)
+            (
+                st.unattended,
+                st.narrow_locked,
+                st.profile.clone(),
+                st.enforce_bandplan,
+            )
         };
-        let dec = evaluate_tx_policy(TxPolicyInput {
-            unattended,
-            narrow_locked,
-            dial_hz,
-            has_live_cat,
-            gear: gear_id,
-            carrier_hz,
-            tx_kind,
-            stream_id,
-            is_interrogation_reply,
-        });
+        let dec = evaluate_tx_policy_with_profile(
+            &profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended,
+                narrow_locked,
+                dial_hz,
+                has_live_cat,
+                gear: gear_id,
+                carrier_hz,
+                tx_kind,
+                stream_id,
+                is_interrogation_reply,
+            },
+        );
         if !dec.allowed {
             self.state.lock().unwrap().regulatory_blocks += 1;
             self.trace(&format!("[REGULATORY] {}", dec.reason));
@@ -5934,8 +6080,10 @@ impl EngineCore {
                     st.last_interrogation_mono = Some(now_mono);
                     if st.unattended {
                         let dial_hz = self.backend.get_dial_freq_hz();
-                        if !self.backend.has_live_cat_freq()
-                            || dial_hz.is_none_or(|d| !in_acds_wide_subband(d, pkt.carrier_hz, GearId::G2))
+                        if (!self.backend.has_live_cat_freq() && st.profile.rules.unattended_requires_cat)
+                            || dial_hz.is_none_or(|d| {
+                                !in_profile_acds_wide(&st.profile, d, pkt.carrier_hz, GearId::G2)
+                            })
                         {
                             fn_flag = true;
                         }
@@ -6144,12 +6292,14 @@ impl EngineCore {
                         let mut force_n_busy = hdr.narrow_mode || st.narrow_only || st.narrow_locked;
                         let mut allow_busy_tx = true;
                         if st.unattended {
-                            if !has_live_cat || dial_hz.is_none_or(|d| d <= 0.0) {
+                            if (!has_live_cat && st.profile.rules.unattended_requires_cat)
+                                || dial_hz.is_none_or(|d| d <= 0.0)
+                            {
                                 allow_busy_tx = false;
                             } else if let Some(d) = dial_hz {
-                                if !in_acds_wide_subband(d, rx_slot_hz, GearId::G1) {
+                                if !in_profile_acds_wide(&st.profile, d, rx_slot_hz, GearId::G1) {
                                     force_n_busy = true;
-                                    if !in_acds_narrow_subband(d, rx_slot_hz, GearId::N1) {
+                                    if !in_profile_acds_narrow(&st.profile, d, rx_slot_hz, GearId::N1) {
                                         allow_busy_tx = false;
                                     }
                                 }
@@ -6191,7 +6341,9 @@ impl EngineCore {
 
                 let mut reg_blocked = false;
                 if st.unattended {
-                    if !has_live_cat || dial_hz.is_none_or(|d| d <= 0.0) {
+                    if (!has_live_cat && st.profile.rules.unattended_requires_cat)
+                        || dial_hz.is_none_or(|d| d <= 0.0)
+                    {
                         st.regulatory_blocks += 1;
                         traces.push(
                             "[REGULATORY] Inbound CONNECT ignored in --unattended mode: live CAT dial frequency is unknown or stale.".to_owned(),
@@ -6201,13 +6353,14 @@ impl EngineCore {
                         let allow_wide = !st.narrow_locked
                             && !st.base_narrow_only
                             && !hdr.narrow_mode
-                            && in_acds_wide_subband(d, rx_slot_hz, GearId::G1);
+                            && in_profile_acds_wide(&st.profile, d, rx_slot_hz, GearId::G1);
                         if !allow_wide {
-                            if !in_acds_narrow_subband(d, rx_slot_hz, GearId::N1) {
+                            if !in_profile_acds_narrow(&st.profile, d, rx_slot_hz, GearId::N1) {
                                 st.regulatory_blocks += 1;
                                 traces.push(format!(
-                                    "[REGULATORY] Inbound CONNECT ignored at {:.4} MHz in --unattended mode: outside US HF RTTY/data subbands authorized under § 97.221.",
-                                    d / 1e6
+                                    "[REGULATORY] Inbound CONNECT ignored at {:.4} MHz in --unattended mode under {}: outside authorized unattended data subbands.",
+                                    d / 1e6,
+                                    st.profile.name
                                 ));
                                 reg_blocked = true;
                             } else {

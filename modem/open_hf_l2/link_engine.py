@@ -44,6 +44,8 @@ from .frames import (
 )
 from .phy_bridge import HARQPhyModem, HARQRxResult
 from .regulatory import (
+    PROFILE_ID,
+    PROFILE_NAME,
     TxPolicyDecision,
     evaluate_tx_policy,
     in_acds_narrow_subband,
@@ -2006,6 +2008,11 @@ class OpenHFLinkEngine:
                 "tx_bps": g.net_bps,
                 "narrow_only": self.narrow_only,
                 "narrow_locked": self.narrow_locked,
+                # Same keys as ohf-modemd's LinkStatus; this reference always enforces us-fcc.
+                "profile_id": PROFILE_ID,
+                "profile_name": PROFILE_NAME,
+                "enforce_bandplan": False,
+                "bandplan_advisory": None,
                 "unattended": self.unattended,
                 "regulatory_blocks": self.regulatory_blocks,
                 "channel_busy": self.backend.is_channel_busy(),

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ohf_app::{
-    capture_diagnostics_snapshot, parse_qsy_input_hz, reports_dir, write_diagnostics_bundle,
-    AppController, DiagnosticReportInput, ExportedBundle,
-    QsoLogEntry, ReportKind, UpdateState,
+    capture_diagnostics_snapshot, parse_qsy_input_for_profile, parse_qsy_input_hz, reports_dir,
+    write_diagnostics_bundle, AppController, DiagnosticReportInput, ExportedBundle, QsoLogEntry,
+    ReportKind, UpdateState,
 };
 
 /// Result of executing a command-line entry in `ohf-tui`.
@@ -277,12 +277,13 @@ pub fn execute_input_line(
             let arg = line["/qsy".len()..].trim();
             if arg.is_empty() {
                 return CommandOutcome::Error(
-                    "Usage: /qsy <freq|band|+kHz|-kHz> (e.g. /qsy 14.115, /qsy 40m, /qsy +5)".into(),
+                    "Usage: /qsy <freq|band|+kHz|-kHz> (e.g. /qsy 14.115, /qsy 80m, /qsy 80m n, /qsy +5)".into(),
                 );
             }
-            let cur_hz = {
+            let (cur_hz, active_prof) = {
                 let st = ctrl.state.lock().unwrap();
-                st.link_status
+                let hz = st
+                    .link_status
                     .as_ref()
                     .and_then(|ls| ls.dial_freq_hz)
                     .or_else(|| {
@@ -291,8 +292,18 @@ pub fn execute_input_line(
                         } else {
                             None
                         }
-                    })
+                    });
+                (hz, st.active_bandplan().profile.clone())
             };
+            if let Some((hz, Some(mode))) = parse_qsy_input_for_profile(arg, &active_prof) {
+                ctrl.select_calling_preset(hz, mode);
+                let tag = if mode.is_narrow() { "500 Hz" } else { "Wide" };
+                return CommandOutcome::Notice(format!(
+                    "QSY preset ({}): {:.4} MHz [{tag}]",
+                    active_prof.id,
+                    hz / 1e6
+                ));
+            }
             match parse_qsy_or_offset_hz(arg, cur_hz) {
                 Some(hz) => {
                     ctrl.set_freq_hz(hz);
@@ -301,6 +312,134 @@ pub fn execute_input_line(
                 None => CommandOutcome::Error(format!(
                     "Could not parse QSY target '{arg}' (relative +/-kHz requires a known dial frequency)."
                 )),
+            }
+        }
+
+        "/narrow" => {
+            let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
+            match arg.as_str() {
+                "on" | "1" | "true" => {
+                    ctrl.set_narrow_only_live(true);
+                    CommandOutcome::Notice("Switching session to 500 Hz Narrow Only...".into())
+                }
+                "off" | "0" | "false" | "wide" => {
+                    ctrl.set_narrow_only_live(false);
+                    CommandOutcome::Notice("Switching session to Wide mode...".into())
+                }
+                _ => CommandOutcome::Error("Usage: /narrow on|off".into()),
+            }
+        }
+
+        "/profile" => {
+            let sub = rest.first().copied().unwrap_or("");
+            if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+                let st = ctrl.state.lock().unwrap();
+                let active_id = st.active_bandplan().profile.id.clone();
+                let summary: Vec<String> = st
+                    .bandplan_registry
+                    .list()
+                    .into_iter()
+                    .map(|e| {
+                        let mark = if e.profile.id == active_id { "*" } else { "" };
+                        format!("{mark}{}[{}]", e.profile.id, e.source.badge())
+                    })
+                    .collect();
+                return CommandOutcome::Notice(format!(
+                    "Profiles (*active): {} | /profile <id|sync|import <path>|duplicate <id>|enforce on|off>",
+                    summary.join(", ")
+                ));
+            }
+            match sub.to_ascii_lowercase().as_str() {
+                "sync" | "update" => {
+                    ctrl.check_verified_profiles();
+                    CommandOutcome::Notice("Checking verified bandplan profile catalog...".into())
+                }
+                "reload" => {
+                    ctrl.reload_bandplan_profiles();
+                    CommandOutcome::Notice("Reloaded bandplan profiles from disk.".into())
+                }
+                "import" => {
+                    let tail = line
+                        .splitn(3, char::is_whitespace)
+                        .nth(2)
+                        .unwrap_or("")
+                        .trim();
+                    let (overwrite, path_s) = if let Some(after) = tail.strip_prefix("--force") {
+                        if after.is_empty() || after.starts_with(char::is_whitespace) {
+                            (true, after.trim())
+                        } else {
+                            (false, tail)
+                        }
+                    } else if let Some(before) = tail.strip_suffix("--force") {
+                        if before.is_empty() || before.ends_with(char::is_whitespace) {
+                            (true, before.trim())
+                        } else {
+                            (false, tail)
+                        }
+                    } else {
+                        (false, tail)
+                    };
+                    if path_s.is_empty() {
+                        return CommandOutcome::Error(
+                            "Usage: /profile import [--force] <path.toml>".into(),
+                        );
+                    }
+                    match ctrl.import_profile_file(&PathBuf::from(path_s), overwrite) {
+                        Ok((p, dest)) => CommandOutcome::Notice(format!(
+                            "Imported {} ({}) -> {}",
+                            p.name,
+                            p.id,
+                            dest.display()
+                        )),
+                        Err(ohf_proto::BandplanError::AlreadyExists(id)) => CommandOutcome::Error(
+                            format!(
+                                "Custom profile '{id}' already exists — rerun with '/profile import --force {path_s}' to overwrite it."
+                            ),
+                        ),
+                        Err(e) => CommandOutcome::Error(format!("Import failed: {e}")),
+                    }
+                }
+                "duplicate" | "clone" => {
+                    let new_id = rest.get(1).copied().unwrap_or("");
+                    if new_id.is_empty() {
+                        return CommandOutcome::Error(
+                            "Usage: /profile duplicate <new-id> [Display Name]".into(),
+                        );
+                    }
+                    let new_name = if rest.len() > 2 {
+                        rest[2..].join(" ")
+                    } else {
+                        String::new()
+                    };
+                    match ctrl.duplicate_active_profile(new_id, &new_name) {
+                        Ok((p, dest)) => CommandOutcome::Notice(format!(
+                            "Duplicated as {} -> {}",
+                            p.id,
+                            dest.display()
+                        )),
+                        Err(e) => CommandOutcome::Error(format!("Duplicate failed: {e}")),
+                    }
+                }
+                "enforce" => {
+                    let val = rest.get(1).copied().unwrap_or("").to_ascii_lowercase();
+                    match val.as_str() {
+                        "on" | "true" | "1" => {
+                            ctrl.set_enforce_bandplan(true);
+                            CommandOutcome::Notice("Strict bandplan enforcement enabled.".into())
+                        }
+                        "off" | "false" | "0" => {
+                            ctrl.set_enforce_bandplan(false);
+                            CommandOutcome::Notice(
+                                "Bandplan enforcement set to advisory warnings.".into(),
+                            )
+                        }
+                        _ => CommandOutcome::Error("Usage: /profile enforce on|off".into()),
+                    }
+                }
+                other => match ctrl.set_bandplan_profile(other) {
+                    Ok(name) => CommandOutcome::Notice(format!("Switched bandplan profile to {name} ({other}).")),
+                    Err(e) => CommandOutcome::Error(e),
+                },
             }
         }
 
@@ -627,5 +766,125 @@ mod tests {
             execute_input_line("/autocq stop", &ctrl, 1500.0),
             CommandOutcome::Notice(_)
         ));
+    }
+
+    #[test]
+    fn profile_and_narrow_slash_commands_drive_regional_qsy() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let test_prof_name = format!("_test_bandplan_{}", std::process::id());
+        ctrl.state.lock().unwrap().profile_name = Some(test_prof_name.clone());
+
+        // List profiles
+        match execute_input_line("/profile", &ctrl, 1500.0) {
+            CommandOutcome::Notice(m) => {
+                assert!(m.contains("*us-fcc"), "expected *us-fcc in {m}");
+                assert!(m.contains("uk-rsgb"), "expected uk-rsgb in {m}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // Switch to uk-rsgb and check 80m Wide vs 80m N
+        match execute_input_line("/profile uk-rsgb", &ctrl, 1500.0) {
+            CommandOutcome::Notice(m) => assert!(m.contains("uk-rsgb")),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/qsy 80m", &ctrl, 1500.0) {
+            CommandOutcome::Notice(m) => assert!(m.contains("3.6050"), "got {m}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/qsy 80m n", &ctrl, 1500.0) {
+            CommandOutcome::Notice(m) => {
+                assert!(m.contains("3.5810") && m.contains("500 Hz"), "got {m}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        assert!(matches!(
+            execute_input_line("/profile enforce on", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(ctrl.state.lock().unwrap().config.enforce_bandplan);
+        assert!(matches!(
+            execute_input_line("/narrow on", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/profile nonexistent-xyz", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+
+        // `/profile import` refuses to clobber an existing custom profile unless `--force` is passed.
+        let tmp_dir = std::env::temp_dir().join(format!("ohf_tui_import_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        ctrl.state.lock().unwrap().bandplan_registry =
+            ohf_proto::ProfileRegistry::load_from_dir(&tmp_dir);
+
+        let mut p1 = ohf_proto::builtin_profile("uk-rsgb").unwrap();
+        p1.id = "shack-custom".into();
+        p1.summary = "First version".into();
+        let src1 = tmp_dir.join("v1.toml");
+        std::fs::write(&src1, p1.to_toml_pretty().unwrap()).unwrap();
+
+        let mut p2 = p1.clone();
+        p2.summary = "Second version".into();
+        let src2 = tmp_dir.join("v2.toml");
+        std::fs::write(&src2, p2.to_toml_pretty().unwrap()).unwrap();
+
+        assert!(matches!(
+            execute_input_line(&format!("/profile import {}", src1.display()), &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert_eq!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .bandplan_registry
+                .get("shack-custom")
+                .unwrap()
+                .profile
+                .summary,
+            "First version"
+        );
+
+        match execute_input_line(&format!("/profile import {}", src2.display()), &ctrl, 1500.0) {
+            CommandOutcome::Error(e) => {
+                assert!(e.contains("already exists") && e.contains("--force"), "got: {e}");
+            }
+            other => panic!("expected overwrite refusal Error, got {other:?}"),
+        }
+        assert_eq!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .bandplan_registry
+                .get("shack-custom")
+                .unwrap()
+                .profile
+                .summary,
+            "First version"
+        );
+
+        assert!(matches!(
+            execute_input_line(
+                &format!("/profile import --force {}", src2.display()),
+                &ctrl,
+                1500.0
+            ),
+            CommandOutcome::Notice(_)
+        ));
+        assert_eq!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .bandplan_registry
+                .get("shack-custom")
+                .unwrap()
+                .profile
+                .summary,
+            "Second version"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_file(ClientConfig::config_path_for(Some(&test_prof_name)));
     }
 }

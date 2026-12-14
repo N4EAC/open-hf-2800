@@ -948,6 +948,10 @@ mod tests {
             peer_rx_snr_db: None,
             peer_rx_evm_db: None,
             peer_tx_gear: None,
+            profile_id: "us-fcc".into(),
+            profile_name: "United States (FCC Part 97)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
         }
     }
 

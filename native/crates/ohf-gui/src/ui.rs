@@ -8,13 +8,16 @@ use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
-    list_qsl_templates, parse_qsy_input_hz, render_qsl_for_state, AppController, ConnectionState,
-    DaemonMode, DiagnosticReportInput, ExportedBundle, FeatureSupport, FrontendParity, PttKind,
-    QslTemplateEntry, QsoLogEntry, ReportKind, TransferDir, UiFeature, UpdateState,
-    AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
-    GITHUB_RELEASES_PAGE,
+    list_qsl_templates, parse_qsy_input_for_profile, render_qsl_for_state, AppController,
+    ConnectionState, DaemonMode, DiagnosticReportInput, ExportedBundle, FeatureSupport,
+    FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
+    TransferDir, UiFeature, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
+    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
 };
-use ohf_proto::{state_flags, CalibrateMode, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+use ohf_proto::{
+    state_flags, AdvisoryKind, BandplanError, BandplanProfile, CalibrateMode, CallingMode,
+    CallingPreset, ProfileSource, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ,
+};
 
 use crate::rf_deck::show_rf_deck;
 
@@ -24,6 +27,13 @@ pub enum ActiveTab {
     RapidQso,
     Winlink,
     Setup,
+}
+
+#[derive(Debug, Clone)]
+enum ProfileImportOutcome {
+    Imported(String),
+    ConfirmOverwrite { id: String, src: PathBuf },
+    Error(String),
 }
 
 pub struct OhfGuiApp {
@@ -64,6 +74,19 @@ pub struct OhfGuiApp {
     show_logs_drawer: bool,
     show_report_modal: bool,
     show_update_modal: bool,
+    // Bandplan Profile Duplicate & Customize modal state
+    show_profile_modal: bool,
+    profile_edit_draft: Option<BandplanProfile>,
+    profile_edit_id: String,
+    profile_edit_name: String,
+    profile_edit_new_band: String,
+    profile_edit_new_label: String,
+    profile_edit_new_mhz: String,
+    profile_edit_new_narrow: bool,
+    profile_edit_new_note: String,
+    profile_edit_feedback: Option<String>,
+    profile_import_result: Arc<Mutex<Option<ProfileImportOutcome>>>,
+    pending_profile_overwrite: Option<(String, PathBuf)>,
     /// Per-tab: was anything pending (or TX Hold on) last frame? Used to pop the TX queue panel open once.
     txq_was_active: std::collections::HashMap<String, bool>,
     report_input: DiagnosticReportInput,
@@ -175,6 +198,18 @@ impl OhfGuiApp {
             show_logs_drawer: false,
             show_report_modal: false,
             show_update_modal: false,
+            show_profile_modal: false,
+            profile_edit_draft: None,
+            profile_edit_id: String::new(),
+            profile_edit_name: String::new(),
+            profile_edit_new_band: "80m".into(),
+            profile_edit_new_label: String::new(),
+            profile_edit_new_mhz: String::new(),
+            profile_edit_new_narrow: false,
+            profile_edit_new_note: String::new(),
+            profile_edit_feedback: None,
+            profile_import_result: Arc::new(Mutex::new(None)),
+            pending_profile_overwrite: None,
             txq_was_active: Default::default(),
             report_input: DiagnosticReportInput::default(),
             last_exported_bundle: None,
@@ -218,6 +253,7 @@ impl OhfGuiApp {
             auto_cq,
             update_state,
             coaching,
+            active_bandplan,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             (
@@ -231,6 +267,7 @@ impl OhfGuiApp {
                 st.auto_cq.clone(),
                 st.update_state.clone(),
                 st.coaching.snapshot(std::time::Instant::now()),
+                st.active_bandplan().profile.clone(),
             )
         };
 
@@ -365,12 +402,18 @@ impl OhfGuiApp {
                         })
                         .clicked();
                     if enter_pressed || qsy_clicked {
-                        if let Some(hz) = parse_qsy_input_hz(&self.freq_mhz_input) {
+                        if let Some((hz, preset_mode)) =
+                            parse_qsy_input_for_profile(&self.freq_mhz_input, &active_bandplan)
+                        {
                             self.freq_mhz_input = format!("{:.4}", hz / 1e6);
-                            self.ctrl.set_freq_hz(hz);
+                            if let Some(m) = preset_mode {
+                                self.ctrl.select_calling_preset(hz, m);
+                            } else {
+                                self.ctrl.set_freq_hz(hz);
+                            }
                         } else {
                             self.ctrl.state.lock().unwrap().last_notice = Some(
-                                "Invalid QSY frequency — enter MHz (14.115), kHz (14115), Hz, or band (20m)."
+                                "Invalid QSY frequency — enter MHz (14.115), kHz (14115), Hz, or band (20m, 80m n)."
                                     .into(),
                             );
                         }
@@ -381,24 +424,43 @@ impl OhfGuiApp {
                         .map(freq_to_band)
                         .filter(|b| !b.is_empty())
                         .unwrap_or("Band");
+                    let wide_tag = format!("{:.1}k", active_bandplan.rules.wide_max_bw_hz as f64 / 1000.0);
                     egui::ComboBox::from_id_salt("qsy_band_pick")
                         .width(66.0)
                         .selected_text(cur_band)
                         .show_ui(ui, |ui| {
-                            for &(lbl, mhz, note) in BAND_QSY_PRESETS {
-                                let target_hz = mhz * 1e6;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Profile: {} ({})",
+                                    active_bandplan.name, active_bandplan.id
+                                ))
+                                .size(10.5)
+                                .color(Color32::from_rgb(155, 190, 220)),
+                            );
+                            ui.separator();
+                            for (_band_def, preset) in active_bandplan.all_calling_presets() {
+                                let target_hz = preset.dial_hz as f64;
+                                let mhz = target_hz / 1e6;
                                 let selected = cur_dial_hz
                                     .map(|f| (f - target_hz).abs() < 500.0)
                                     .unwrap_or(false);
-                                let row_txt = if note.is_empty() {
-                                    format!("{lbl:<8}  {mhz:>7.4} MHz")
+                                let mode_tag = if preset.mode.is_narrow() {
+                                    "500 Hz"
                                 } else {
-                                    format!("{lbl:<8}  {mhz:>7.4} MHz  ({note})")
+                                    wide_tag.as_str()
+                                };
+                                let row_txt = if preset.note.is_empty() {
+                                    format!("{:<10}  {:>7.4} MHz  [{mode_tag}]", preset.label, mhz)
+                                } else {
+                                    format!(
+                                        "{:<10}  {:>7.4} MHz  [{mode_tag}]  ({})",
+                                        preset.label, mhz, preset.note
+                                    )
                                 };
                                 let tip = if cat_live {
-                                    format!("QSY via CAT to {mhz:.4} MHz ({lbl})")
+                                    format!("QSY via CAT to {mhz:.4} MHz ({} · {mode_tag})", preset.label)
                                 } else {
-                                    format!("Set dial frequency to {mhz:.4} MHz ({lbl})")
+                                    format!("Set dial frequency to {mhz:.4} MHz ({} · {mode_tag})", preset.label)
                                 };
                                 if ui
                                     .selectable_label(selected, RichText::new(row_txt).monospace().size(11.5))
@@ -406,12 +468,15 @@ impl OhfGuiApp {
                                     .clicked()
                                 {
                                     self.freq_mhz_input = format!("{mhz:.4}");
-                                    self.ctrl.set_freq_hz(target_hz);
+                                    self.ctrl.select_calling_preset(target_hz, preset.mode);
                                 }
                             }
                         })
                         .response
-                        .on_hover_text("Select an amateur band calling frequency (160m–6m)");
+                        .on_hover_text(format!(
+                            "Select a calling frequency preset for active profile: {} ({})",
+                            active_bandplan.name, active_bandplan.id
+                        ));
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -706,6 +771,36 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 234, 165),
                         )
                         .on_hover_text(alert.tooltip());
+                    }
+
+                    if let Some(adv) = &st.bandplan_advisory {
+                        let (adv_lbl, adv_bg, adv_fg) = match adv.kind {
+                            AdvisoryKind::SuggestNarrow => (
+                                format!("BANDPLAN: ≤{} Hz", adv.max_bw_hz.max(500)),
+                                Color32::from_rgb(132, 84, 16),
+                                Color32::from_rgb(255, 236, 170),
+                            ),
+                            AdvisoryKind::Keepout => (
+                                "KEEP-OUT".to_owned(),
+                                Color32::from_rgb(148, 42, 24),
+                                Color32::from_rgb(255, 225, 210),
+                            ),
+                            AdvisoryKind::ModeOrChannel => (
+                                "BANDPLAN".to_owned(),
+                                Color32::from_rgb(138, 72, 20),
+                                Color32::from_rgb(255, 230, 180),
+                            ),
+                        };
+                        pill(ui, &adv_lbl, adv_bg, adv_fg).on_hover_text(&adv.message);
+                        if adv.kind == AdvisoryKind::SuggestNarrow
+                            && !st.narrow_only
+                            && ui
+                                .small_button("Switch to 500 Hz Narrow")
+                                .on_hover_text("Switch this session to 500 Hz Narrow Only (G0/N1–N3) without restarting the modem")
+                                .clicked()
+                        {
+                            self.ctrl.set_narrow_only_live(true);
+                        }
                     }
 
                     if st.rx_audio_drops > 0 {
@@ -1932,6 +2027,30 @@ impl OhfGuiApp {
         let mut live_gain_update: Option<(f32, bool)> = None;
         let mut live_busy_update = false;
         let mut live_expire_update: Option<Option<f32>> = None;
+        let mut live_profile_select: Option<String> = None;
+        let mut live_enforce_bandplan: Option<bool> = None;
+        let mut sync_profiles_clicked = false;
+        let mut import_profile_clicked = false;
+        let mut reload_profiles_clicked = false;
+        let mut open_customizer_for: Option<BandplanProfile> = None;
+
+        // Drain any background local-file profile import result
+        if let Ok(mut slot) = self.profile_import_result.lock() {
+            if let Some(res) = slot.take() {
+                match res {
+                    ProfileImportOutcome::Imported(msg) => {
+                        self.ctrl.state.lock().unwrap().last_notice = Some(msg);
+                    }
+                    ProfileImportOutcome::ConfirmOverwrite { id, src } => {
+                        self.pending_profile_overwrite = Some((id, src));
+                    }
+                    ProfileImportOutcome::Error(err) => {
+                        self.ctrl.state.lock().unwrap().last_notice =
+                            Some(format!("Profile import failed: {err}"));
+                    }
+                }
+            }
+        }
 
         if first_run {
             egui::Frame::group(ui.style())
@@ -1968,6 +2087,32 @@ impl OhfGuiApp {
             };
             // fix11 review: only claim "doesn't report" once a status frame has arrived.
             let have_link_status = is_connected && st.link_status.is_some();
+            let profile_list: Vec<(String, String, ProfileSource, String, String, u32, u32)> = st
+                .bandplan_registry
+                .list()
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.profile.id.clone(),
+                        e.profile.name.clone(),
+                        e.source,
+                        e.profile.authority.clone(),
+                        e.profile.revision.clone(),
+                        e.profile.rules.id_interval_sec,
+                        e.profile.rules.wide_max_bw_hz,
+                    )
+                })
+                .collect();
+            let active_bp = st.active_bandplan().clone();
+            let suggested_bp = st
+                .suggested_bandplan_for_callsign()
+                .map(|e| (e.profile.id.clone(), e.profile.name.clone()));
+            let sync_state = st.profile_sync_state.clone();
+            let custom_dir_hint = st
+                .bandplan_registry
+                .custom_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             let cfg = &mut st.config;
 
             // STEP 1: Station Identity & Daemon Mode
@@ -2019,9 +2164,139 @@ impl OhfGuiApp {
                         ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
                         ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
                             .on_hover_text(
-                                "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM per § 97.119(b)(1)) \
-                                 after QSO disconnect and when the 10-minute periodic ID timer expires.",
+                                "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
+                                 after QSO disconnect and when the periodic station ID timer expires.",
                             );
+                    });
+                    ui.end_row();
+
+                    ui.label("Bandplan Profile:");
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let sel_text = format!(
+                                "{} [{}]",
+                                active_bp.profile.name,
+                                active_bp.source.badge()
+                            );
+                            egui::ComboBox::from_id_salt("bandplan_profile_pick")
+                                .width(270.0)
+                                .selected_text(sel_text)
+                                .show_ui(ui, |ui| {
+                                    for (id, name, src, _auth, rev, id_s, wide_bw) in &profile_list {
+                                        let is_sel = *id == cfg.bandplan_profile_id;
+                                        let row = format!(
+                                            "{name}  [{}]  ({id}, {:.1}k, ID {}m)",
+                                            src.badge(),
+                                            *wide_bw as f64 / 1000.0,
+                                            id_s / 60
+                                        );
+                                        if ui
+                                            .selectable_label(is_sel, row)
+                                            .on_hover_text(format!("Revision {rev}"))
+                                            .clicked()
+                                        {
+                                            cfg.bandplan_profile_id = id.clone();
+                                            live_profile_select = Some(id.clone());
+                                        }
+                                    }
+                                });
+                            if ui
+                                .add_enabled(
+                                    !matches!(sync_state, ProfileSyncState::Checking),
+                                    egui::Button::new("Check Verified Profiles").small(),
+                                )
+                                .on_hover_text(
+                                    "Fetch curated country/regional bandplan profiles from NT7S/open-hf-2800 (main branch over HTTPS; SHA-256 checked against manifest.json for download integrity)",
+                                )
+                                .clicked()
+                            {
+                                sync_profiles_clicked = true;
+                            }
+                            if ui
+                                .small_button("Import (.toml)…")
+                                .on_hover_text("Validate and import a local .toml bandplan profile into your custom profiles folder")
+                                .clicked()
+                            {
+                                import_profile_clicked = true;
+                            }
+                            if ui
+                                .small_button("Duplicate & Customize…")
+                                .on_hover_text("Clone the active profile into your custom folder and edit its calling presets")
+                                .clicked()
+                            {
+                                open_customizer_for = Some(active_bp.profile.clone());
+                            }
+                            if ui
+                                .small_button("Reload")
+                                .on_hover_text(format!("Reload profiles from disk ({custom_dir_hint})"))
+                                .clicked()
+                            {
+                                reload_profiles_clicked = true;
+                            }
+                        });
+
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · rev {} · wide {:.1} kHz · ID every {} min",
+                                active_bp.profile.authority,
+                                active_bp.profile.revision,
+                                active_bp.profile.rules.wide_max_bw_hz as f64 / 1000.0,
+                                active_bp.profile.rules.id_interval_sec / 60
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(155, 185, 210)),
+                        );
+
+                        if let Some((sug_id, sug_name)) = &suggested_bp {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Callsign {} matches {sug_name} ({sug_id})",
+                                        cfg.callsign.trim()
+                                    ))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(255, 222, 130)),
+                                );
+                                if ui.small_button(format!("Switch to {sug_id}")).clicked() {
+                                    cfg.bandplan_profile_id = sug_id.clone();
+                                    live_profile_select = Some(sug_id.clone());
+                                }
+                            });
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut cfg.enforce_bandplan,
+                                    "Enforce bandplan bandwidth limits (strict)",
+                                )
+                                .on_hover_text(
+                                    "When unchecked (default), voluntary bandplan limits (e.g. RSGB 80m ≤500 Hz) \
+                                     show a non-blocking coaching alert with a 1-click Switch to Narrow button. \
+                                     When checked, they hard-block wide TX just like statutory legal limits.",
+                                )
+                                .changed()
+                            {
+                                live_enforce_bandplan = Some(cfg.enforce_bandplan);
+                            }
+                            ui.checkbox(
+                                &mut cfg.auto_narrow_on_preset,
+                                "Auto-narrow on 500 Hz presets",
+                            )
+                            .on_hover_text(
+                                "Automatically switch session mode to 500 Hz Narrow when selecting a 500 Hz calling preset (e.g. 30m N, 80m N).",
+                            );
+                        });
+
+                        let sync_msg = sync_state.summary();
+                        if !sync_msg.is_empty() {
+                            let col = match &sync_state {
+                                ProfileSyncState::Error(_) => Color32::from_rgb(255, 145, 130),
+                                ProfileSyncState::Updated { .. } => Color32::from_rgb(125, 240, 170),
+                                _ => Color32::from_rgb(155, 200, 235),
+                            };
+                            ui.label(RichText::new(sync_msg).size(11.0).color(col));
+                        }
                     });
                     ui.end_row();
                 });
@@ -2416,6 +2691,67 @@ impl OhfGuiApp {
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
+            }
+            if let Some(pid) = live_profile_select {
+                let _ = self.ctrl.set_bandplan_profile(&pid);
+            }
+            if let Some(enf) = live_enforce_bandplan {
+                self.ctrl.set_enforce_bandplan(enf);
+            }
+            if sync_profiles_clicked {
+                self.ctrl.check_verified_profiles();
+            }
+            if reload_profiles_clicked {
+                self.ctrl.reload_bandplan_profiles();
+            }
+            if import_profile_clicked {
+                let ctrl_c = Arc::clone(&self.ctrl);
+                let out_slot = Arc::clone(&self.profile_import_result);
+                std::thread::spawn(move || {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .set_title("Import Bandplan Profile (.toml)")
+                        .add_filter("TOML Bandplan Profile", &["toml"])
+                        .pick_file()
+                    {
+                        let outcome = match ctrl_c.import_profile_file(&src, false) {
+                            Ok((p, dest)) => ProfileImportOutcome::Imported(format!(
+                                "Imported {} ({}) -> {}",
+                                p.name,
+                                p.id,
+                                dest.display()
+                            )),
+                            Err(BandplanError::AlreadyExists(id)) => {
+                                ProfileImportOutcome::ConfirmOverwrite { id, src }
+                            }
+                            Err(e) => ProfileImportOutcome::Error(e.to_string()),
+                        };
+                        if let Ok(mut s) = out_slot.lock() {
+                            *s = Some(outcome);
+                        }
+                    }
+                });
+            }
+            if let Some(draft) = open_customizer_for {
+                let base_id = draft.id.clone();
+                let new_id = if base_id.ends_with("-custom") {
+                    base_id
+                } else {
+                    format!("{base_id}-custom")
+                };
+                self.profile_edit_id = new_id;
+                self.profile_edit_name = format!("{} (Custom)", draft.name);
+                self.profile_edit_new_band = draft
+                    .bands
+                    .first()
+                    .map(|b| b.band.clone())
+                    .unwrap_or_else(|| "80m".into());
+                self.profile_edit_new_label.clear();
+                self.profile_edit_new_mhz.clear();
+                self.profile_edit_new_note.clear();
+                self.profile_edit_new_narrow = false;
+                self.profile_edit_feedback = None;
+                self.profile_edit_draft = Some(draft);
+                self.show_profile_modal = true;
             }
             ui.add_space(8.0);
 
@@ -2960,6 +3296,12 @@ impl eframe::App for OhfGuiApp {
             }
             if self.show_update_modal {
                 self.show_update_dialog(ctx);
+            }
+            if self.show_profile_modal {
+                self.show_profile_customizer_dialog(ctx);
+            }
+            if self.pending_profile_overwrite.is_some() {
+                self.show_profile_overwrite_confirm(ctx);
             }
 
             // Tab Bar
@@ -3690,6 +4032,273 @@ impl OhfGuiApp {
         self.show_update_modal = open && !close_clicked;
     }
 
+    fn show_profile_customizer_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_profile_modal;
+        let mut save_and_close = false;
+        let custom_dir = self
+            .ctrl
+            .state
+            .lock()
+            .unwrap()
+            .bandplan_registry
+            .custom_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "profiles/custom".into());
+
+        egui::Window::new("Duplicate & Customize Bandplan Profile")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Saves an editable TOML profile into {custom_dir} (never overwritten by updates)."
+                    ))
+                    .size(11.0)
+                    .color(Color32::from_rgb(155, 185, 210)),
+                );
+                ui.add_space(4.0);
+
+                egui::Grid::new("profile_custom_meta")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Profile ID (slug):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_edit_id)
+                                .desired_width(220.0)
+                                .hint_text("e.g. uk-rsgb-custom"),
+                        );
+                        ui.end_row();
+                        ui.label("Display Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_edit_name)
+                                .desired_width(300.0)
+                                .hint_text("e.g. UK RSGB (My Shack)"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                ui.label(RichText::new("Calling Frequency Presets").strong());
+
+                let mut to_remove: Option<(usize, usize)> = None;
+                let mut band_names: Vec<String> = Vec::new();
+                if let Some(draft) = &self.profile_edit_draft {
+                    band_names = draft.bands.iter().map(|b| b.band.clone()).collect();
+                    egui::ScrollArea::vertical()
+                        .id_salt("profile_custom_presets")
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("profile_presets_tbl")
+                                .striped(true)
+                                .num_columns(5)
+                                .spacing([10.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Band");
+                                    ui.strong("Label");
+                                    ui.strong("Dial (MHz)");
+                                    ui.strong("Mode");
+                                    ui.strong("");
+                                    ui.end_row();
+                                    for (bi, b) in draft.bands.iter().enumerate() {
+                                        for (pi, c) in b.calling.iter().enumerate() {
+                                            ui.monospace(&b.band);
+                                            ui.monospace(&c.label);
+                                            ui.monospace(format!("{:.4}", c.dial_hz as f64 / 1e6));
+                                            ui.label(if c.mode.is_narrow() {
+                                                "500 Hz"
+                                            } else {
+                                                "Wide"
+                                            });
+                                            if ui.small_button("Remove").clicked() {
+                                                to_remove = Some((bi, pi));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+                }
+                if let (Some((bi, pi)), Some(draft)) = (to_remove, self.profile_edit_draft.as_mut()) {
+                    if let Some(band) = draft.bands.get_mut(bi) {
+                        if pi < band.calling.len() {
+                            band.calling.remove(pi);
+                        }
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Add Calling Preset").strong().size(12.0));
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("profile_add_band")
+                        .width(64.0)
+                        .selected_text(&self.profile_edit_new_band)
+                        .show_ui(ui, |ui| {
+                            for b in &band_names {
+                                ui.selectable_value(&mut self.profile_edit_new_band, b.clone(), b);
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_edit_new_label)
+                            .desired_width(90.0)
+                            .hint_text("Label (80m Net)"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_edit_new_mhz)
+                            .desired_width(78.0)
+                            .hint_text("MHz (3.608)"),
+                    );
+                    ui.checkbox(&mut self.profile_edit_new_narrow, "500 Hz");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_edit_new_note)
+                            .desired_width(110.0)
+                            .hint_text("Note (optional)"),
+                    );
+                    if ui.small_button("+ Add").clicked() {
+                        match self.profile_edit_new_mhz.trim().parse::<f64>() {
+                            Ok(mhz) if mhz.is_finite() && mhz > 0.1 && mhz < 1500.0 => {
+                                let hz = (mhz * 1e6).round() as u64;
+                                let lbl = if self.profile_edit_new_label.trim().is_empty() {
+                                    format!(
+                                        "{}{}",
+                                        self.profile_edit_new_band,
+                                        if self.profile_edit_new_narrow { " N" } else { "" }
+                                    )
+                                } else {
+                                    self.profile_edit_new_label.trim().to_owned()
+                                };
+                                if let Some(draft) = self.profile_edit_draft.as_mut() {
+                                    if let Some(band) = draft
+                                        .bands
+                                        .iter_mut()
+                                        .find(|b| b.band == self.profile_edit_new_band)
+                                    {
+                                        band.calling.push(CallingPreset {
+                                            label: lbl,
+                                            dial_hz: hz,
+                                            mode: if self.profile_edit_new_narrow {
+                                                CallingMode::Narrow
+                                            } else {
+                                                CallingMode::Wide
+                                            },
+                                            carrier_hz: None,
+                                            note: self.profile_edit_new_note.trim().to_owned(),
+                                        });
+                                        self.profile_edit_new_label.clear();
+                                        self.profile_edit_new_mhz.clear();
+                                        self.profile_edit_new_note.clear();
+                                        self.profile_edit_feedback = None;
+                                    } else {
+                                        self.profile_edit_feedback = Some(format!(
+                                            "Band {} not found in profile",
+                                            self.profile_edit_new_band
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.profile_edit_feedback =
+                                    Some("Enter a valid dial frequency in MHz (e.g. 3.608).".into());
+                            }
+                        }
+                    }
+                });
+
+                if let Some(msg) = &self.profile_edit_feedback {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.5)
+                            .color(Color32::from_rgb(255, 145, 130)),
+                    );
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Save & Activate Custom Profile").strong())
+                        .clicked()
+                    {
+                        if let Some(base) = &self.profile_edit_draft {
+                            match base.clone_as_custom(&self.profile_edit_id, &self.profile_edit_name)
+                            {
+                                Ok(custom_prof) => match self.ctrl.save_custom_profile(custom_prof.clone()) {
+                                    Ok(_) => {
+                                        let _ = self.ctrl.set_bandplan_profile(&custom_prof.id);
+                                        save_and_close = true;
+                                    }
+                                    Err(e) => {
+                                        self.profile_edit_feedback = Some(e);
+                                    }
+                                },
+                                Err(e) => {
+                                    self.profile_edit_feedback = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        save_and_close = true;
+                    }
+                });
+            });
+        self.show_profile_modal = open && !save_and_close;
+    }
+
+    fn show_profile_overwrite_confirm(&mut self, ctx: &egui::Context) {
+        let Some((id, src)) = self.pending_profile_overwrite.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new("Overwrite Existing Custom Profile?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "A custom bandplan profile with ID '{id}' already exists."
+                ));
+                ui.label(
+                    RichText::new(format!("Source file: {}", src.display()))
+                        .size(11.0)
+                        .color(Color32::from_rgb(165, 190, 215)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Overwrite Custom Profile").strong())
+                        .clicked()
+                    {
+                        match self.ctrl.import_profile_file(&src, true) {
+                            Ok((p, dest)) => {
+                                self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                    "Overwrote custom profile {} ({}) -> {}",
+                                    p.name,
+                                    p.id,
+                                    dest.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.ctrl.state.lock().unwrap().last_notice =
+                                    Some(format!("Profile import failed: {e}"));
+                            }
+                        }
+                        done = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+        if !open || done {
+            self.pending_profile_overwrite = None;
+        }
+    }
+
     /// Dock the TX queue panel at the bottom of `ui`; the caller lays out its columns in what remains.
     fn show_tx_queues_bottom(&mut self, ui: &mut egui::Ui, id_salt: &str) {
         let scroll_max_h = txq_scroll_max_height(ui.available_height());
@@ -4212,6 +4821,7 @@ mod cat_ui_tests {
 
     #[test]
     fn parse_qsy_input_handles_mhz_khz_hz_and_bands() {
+        use ohf_app::parse_qsy_input_hz;
         assert_eq!(parse_qsy_input_hz("14.115"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("14.115 MHz"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("7088"), Some(7_088_000.0));
@@ -4245,12 +4855,33 @@ mod cat_ui_tests {
 
     #[test]
     fn qsy_bar_has_80m_preset_at_3581_matching_typed_preset() {
-        let b80 = BAND_QSY_PRESETS.iter().find(|(lbl, _, _)| *lbl == "80m");
-        assert_eq!(b80.map(|(_, mhz, _)| *mhz), Some(3.581));
+        use ohf_app::parse_qsy_input_hz;
+        let us = ohf_proto::builtin_profile("us-fcc").unwrap();
+        let b80 = us
+            .all_calling_presets()
+            .into_iter()
+            .find(|(_, c)| c.label == "80m")
+            .map(|(_, c)| c.dial_hz as f64);
+        assert_eq!(b80, Some(3_581_000.0));
         // Preset and typed band name agree.
-        assert_eq!(parse_qsy_input_hz("80m"), b80.map(|(_, mhz, _)| mhz * 1e6));
+        assert_eq!(parse_qsy_input_hz("80m"), b80);
+        assert_eq!(
+            parse_qsy_input_for_profile("80m", &us),
+            Some((3_581_000.0, Some(CallingMode::Wide)))
+        );
         // 3.585-3.600 MHz is the 80 m Winlink ACDS segment; the calling dial must be below it.
-        assert!(b80.unwrap().1 < 3.585);
+        assert!(b80.unwrap() < 3_585_000.0);
+
+        // UK/RSGB splits 80m Wide (3.605 MHz) and 80m Narrow (3.581 MHz).
+        let uk = ohf_proto::builtin_profile("uk-rsgb").unwrap();
+        assert_eq!(
+            parse_qsy_input_for_profile("80m", &uk),
+            Some((3_605_000.0, Some(CallingMode::Wide)))
+        );
+        assert_eq!(
+            parse_qsy_input_for_profile("80m n", &uk),
+            Some((3_581_000.0, Some(CallingMode::Narrow)))
+        );
     }
 
     #[test]
@@ -4298,25 +4929,6 @@ fn session_banner_spec(
     }
 }
 
-/// Full 160m–6m amateur band QSY calling presets: `(label, usb_dial_mhz, note)`.
-const BAND_QSY_PRESETS: &[(&str, f64, &str)] = &[
-    ("160m", 1.8420, ""),
-    ("80m", 3.5810, ""),
-    ("60m Ch1", 5.3305, "US 2.8k"),
-    ("60m Ch2", 5.3465, "US 2.8k"),
-    ("60m Ch3", 5.3570, "US 2.8k"),
-    ("60m Ch4", 5.3715, "US 2.8k"),
-    ("60m Ch5", 5.4035, "US 2.8k"),
-    ("40m", 7.0880, ""),
-    ("30m N", 10.1330, "500 Hz"),
-    ("20m", 14.1150, ""),
-    ("17m", 18.1060, ""),
-    ("15m", 21.1150, ""),
-    ("12m", 24.9260, ""),
-    ("10m", 28.1100, ""),
-    ("6m", 50.3200, ""),
-];
-
 /// Compiler-enforced parity contract for `ohf-gui`.
 ///
 /// Must match every [`UiFeature`] exhaustively (no `_ =>` wildcard) so adding any
@@ -4349,6 +4961,9 @@ impl FrontendParity for GuiParity {
             UiFeature::DiagnosticsBundleExport => FeatureSupport::Supported("Report Issue / Diagnostics .zip modal"),
             UiFeature::AutoUpdater => FeatureSupport::Supported("Top HUD Update pill + one-click modal"),
             UiFeature::SafetyHotkeysAbortHoldId => FeatureSupport::Supported("Top HUD Abort, TX Hold & ID Now buttons"),
+            UiFeature::BandplanProfiles => FeatureSupport::Supported(
+                "Setup regional profile picker, verified catalog sync, TOML import, Duplicate & Customize, and HUD bandplan coaching",
+            ),
         }
     }
 }

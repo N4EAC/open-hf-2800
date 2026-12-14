@@ -1,0 +1,577 @@
+# IARU Region 1 General HF Bandplan Profile (Europe, Africa, Middle East, Northern Asia)
+schema_version = 1
+id = "iaru-r1"
+name = "IARU Region 1 (Europe / Africa)"
+iaru_region = 1
+countries = []
+callsign_prefixes = ["DL", "DA", "DB", "DC", "DD", "DF", "DG", "DH", "DJ", "DK", "DM", "DN", "DO", "F", "PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PI", "ON", "OO", "OP", "OQ", "OR", "OS", "OT", "EA", "EB", "EC", "ED", "EE", "EF", "EG", "EH", "I", "IK", "IZ", "IU", "IW", "SM", "SA", "SB", "SC", "SD", "SE", "SF", "SG", "SH", "SI", "SJ", "SK", "SL", "LA", "LB", "LC", "OH", "OZ", "OE", "HB", "SP", "OK", "OM", "EI", "CT", "ZS"]
+authority = "IARU Region 1 HF Band Plan (check your national licence for legal overrides)"
+source_url = "https://www.iaru-r1.org/about-us/committees-and-working-groups/hf-committee-c4/hf-band-plan/"
+effective_date = "2026-01-01"
+revision = "2026-12-13"
+summary = "General IARU Region 1 HF bandplan (2.7 kHz wide & 500 Hz narrow segments, WRC-15 60m, 10-min ID)."
+
+[rules]
+id_interval_sec = 600
+cw_id_default = false
+wide_max_bw_hz = 2700
+narrow_max_bw_hz = 500
+unattended_requires_cat = true
+mains_hz = 50
+
+[[bands]]
+band = "160m"
+edges_hz = [1810000, 2000000]
+power_note = "Check national limits above 1.850 MHz"
+
+  [[bands.segments]]
+  lo_hz = 1810000
+  hi_hz = 1838000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment (1.810–1.838 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 1838000
+  hi_hz = 1840000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (1.838–1.840 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 1840000
+  hi_hz = 1843000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all-mode digimodes ≤2.7 kHz (1.840–1.843 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 1843000
+  hi_hz = 2000000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "160m Wide"
+  dial_hz = 1840000
+  mode = "wide"
+  note = "R1 2.7k digi"
+
+[[bands]]
+band = "80m"
+edges_hz = [3500000, 3800000]
+power_note = "IARU Region 1 80m (3.500–3.800 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 3500000
+  hi_hz = 3570000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment (3.500–3.570 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 3570000
+  hi_hz = 3600000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (3.570–3.600 MHz); use 500 Hz Narrow or QSY to 3.605 MHz for wide"
+
+  [[bands.segments]]
+  lo_hz = 3600000
+  hi_hz = 3620000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all-mode digimodes ≤2.7 kHz (3.600–3.620 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 3620000
+  hi_hz = 3800000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "80m Wide"
+  dial_hz = 3605000
+  mode = "wide"
+  note = "R1 2.7k digi"
+
+  [[bands.calling]]
+  label = "80m N"
+  dial_hz = 3581000
+  mode = "narrow"
+  note = "500 Hz / global"
+
+[[bands]]
+band = "60m"
+edges_hz = [5351500, 5366500]
+secondary = true
+power_note = "WRC-15 secondary allocation (5351.5–5366.5 kHz, 15 W EIRP typical; verify national licence)"
+
+  [[bands.segments]]
+  lo_hz = 5351500
+  hi_hz = 5354000
+  max_bw_hz = 500
+  modes = ["cw", "data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "WRC-15 60m CW / narrowband digimodes"
+
+  [[bands.segments]]
+  lo_hz = 5354000
+  hi_hz = 5366000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "WRC-15 60m all modes ≤2.7 kHz (USB)"
+
+  [[bands.segments]]
+  lo_hz = 5366000
+  hi_hz = 5366500
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "WRC-15 60m weak-signal narrowband"
+
+  [[bands.calling]]
+  label = "60m Wide"
+  dial_hz = 5357000
+  mode = "wide"
+  note = "WRC-15 USB"
+
+  [[bands.calling]]
+  label = "60m N"
+  dial_hz = 5354000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "40m"
+edges_hz = [7000000, 7200000]
+power_note = "IARU Region 1 40m (7.000–7.200 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7000000
+  hi_hz = 7040000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW preferred (7.000–7.040 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7040000
+  hi_hz = 7050000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (7.040–7.050 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7050000
+  hi_hz = 7060000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all-mode digimodes ≤2.7 kHz (7.050–7.060 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7060000
+  hi_hz = 7200000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "40m Wide"
+  dial_hz = 7055000
+  mode = "wide"
+  note = "R1 2.7k digi"
+
+  [[bands.calling]]
+  label = "40m N"
+  dial_hz = 7044000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "30m"
+edges_hz = [10100000, 10150000]
+secondary = true
+power_note = "WARC band (no contests, no telephony, ≤500 Hz)"
+
+  [[bands.segments]]
+  lo_hz = 10100000
+  hi_hz = 10130000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment (10.100–10.130 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 10130000
+  hi_hz = 10150000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (10.130–10.150 MHz)"
+
+  [[bands.calling]]
+  label = "30m N"
+  dial_hz = 10133000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "20m"
+edges_hz = [14000000, 14350000]
+power_note = "IARU Region 1 20m"
+
+  [[bands.segments]]
+  lo_hz = 14000000
+  hi_hz = 14070000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment (14.000–14.070 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 14070000
+  hi_hz = 14099000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (14.070–14.099 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 14099000
+  hi_hz = 14101000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "NCDXF/IARU International Beacon Project (14.100 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 14101000
+  hi_hz = 14112000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all-mode digimodes / store-and-forward ≤2.7 kHz (14.101–14.112 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 14112000
+  hi_hz = 14350000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "20m Wide"
+  dial_hz = 14105000
+  mode = "wide"
+  note = "R1 2.7k digi"
+
+  [[bands.calling]]
+  label = "20m N"
+  dial_hz = 14095000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "17m"
+edges_hz = [18068000, 18168000]
+power_note = "WARC band (no contests)"
+
+  [[bands.segments]]
+  lo_hz = 18068000
+  hi_hz = 18095000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment"
+
+  [[bands.segments]]
+  lo_hz = 18095000
+  hi_hz = 18109000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz (18.095–18.109 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 18109000
+  hi_hz = 18111000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "NCDXF/IARU International Beacon Project (18.110 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 18111000
+  hi_hz = 18168000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "17m Wide"
+  dial_hz = 18112000
+  mode = "wide"
+  note = "R1 2.7k"
+
+  [[bands.calling]]
+  label = "17m N"
+  dial_hz = 18105000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "15m"
+edges_hz = [21000000, 21450000]
+
+  [[bands.segments]]
+  lo_hz = 21000000
+  hi_hz = 21070000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment"
+
+  [[bands.segments]]
+  lo_hz = 21070000
+  hi_hz = 21110000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz"
+
+  [[bands.segments]]
+  lo_hz = 21110000
+  hi_hz = 21120000
+  max_bw_hz = 2700
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: wide digimodes / automated data ≤2.7 kHz"
+
+  [[bands.segments]]
+  lo_hz = 21120000
+  hi_hz = 21149000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz"
+
+  [[bands.segments]]
+  lo_hz = 21149000
+  hi_hz = 21151000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "NCDXF/IARU International Beacon Project (21.150 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 21151000
+  hi_hz = 21450000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "15m Wide"
+  dial_hz = 21115000
+  mode = "wide"
+  note = "R1/US 2.7k digi"
+
+  [[bands.calling]]
+  label = "15m N"
+  dial_hz = 21095000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "12m"
+edges_hz = [24890000, 24990000]
+power_note = "WARC band (no contests)"
+
+  [[bands.segments]]
+  lo_hz = 24890000
+  hi_hz = 24915000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment"
+
+  [[bands.segments]]
+  lo_hz = 24915000
+  hi_hz = 24929000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz"
+
+  [[bands.segments]]
+  lo_hz = 24929000
+  hi_hz = 24931000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "NCDXF/IARU International Beacon Project (24.930 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 24931000
+  hi_hz = 24990000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "12m Wide"
+  dial_hz = 24932000
+  mode = "wide"
+  note = "R1 2.7k"
+
+  [[bands.calling]]
+  label = "12m N"
+  dial_hz = 24925000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "10m"
+edges_hz = [28000000, 29700000]
+
+  [[bands.segments]]
+  lo_hz = 28000000
+  hi_hz = 28070000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW segment"
+
+  [[bands.segments]]
+  lo_hz = 28070000
+  hi_hz = 28190000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: narrowband digimodes ≤500 Hz"
+
+  [[bands.segments]]
+  lo_hz = 28190000
+  hi_hz = 28225000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 IBP / regional beacons — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 28225000
+  hi_hz = 28300000
+  max_bw_hz = 500
+  modes = ["data", "beacon"]
+  unattended = "narrow_interrogation"
+  auto_beacon = true
+  enforcement = "bandplan"
+  note = "IARU R1 beacons (28.225–28.300 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 28300000
+  hi_hz = 29700000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: all modes ≤2.7 kHz"
+
+  [[bands.calling]]
+  label = "10m Wide"
+  dial_hz = 28310000
+  mode = "wide"
+  note = "R1 2.7k"
+
+  [[bands.calling]]
+  label = "10m N"
+  dial_hz = 28110000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "6m"
+edges_hz = [50000000, 52000000]
+
+  [[bands.segments]]
+  lo_hz = 50000000
+  hi_hz = 50100000
+  max_bw_hz = 0
+  modes = ["cw", "beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "IARU R1 bandplan: CW / beacons (50.000–50.100 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 50100000
+  hi_hz = 52000000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  auto_beacon = true
+  enforcement = "bandplan"
+  note = "IARU R1 6m all-mode segment"
+
+  [[bands.calling]]
+  label = "6m"
+  dial_hz = 50320000
+  mode = "wide"
+  note = "6m digital calling"

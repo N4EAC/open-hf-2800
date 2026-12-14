@@ -54,12 +54,14 @@ pub use qso::{
     gear_1cw_user_bytes, pack_qso_cbor, unpack_qso_cbor, AdifRecordInput, QsoError, QsoMessage,
 };
 pub use regulatory::{
-    emission_bw_hz, evaluate_tx_policy, in_6m_cw_only_segment, in_acds_narrow_subband,
+    emission_bw_hz, emission_bw_hz_for_profile, evaluate_bandplan_advisory, evaluate_tx_policy,
+    evaluate_tx_policy_with_profile, in_6m_cw_only_segment, in_acds_narrow_subband,
     in_acds_wide_subband, in_auto_beacon_subband, in_hf_data_no_phone_segment,
-    in_hf_phone_no_data_segment, in_us_60m_channel, rf_edges_hz, TxPolicyDecision, TxPolicyInput,
-    ACDS_WIDE_HF_SEGMENTS_HZ, HF_ACDS_NARROW_SEGMENTS_HZ, HF_AUTO_BEACON_SEGMENTS_HZ,
-    HF_DATA_NO_PHONE_SEGMENTS_HZ, HF_PHONE_NO_DATA_SEGMENTS_HZ, US_60M_CHANNELS_HZ,
-    VHF_6M_CW_ONLY_SEGMENTS_HZ,
+    in_hf_phone_no_data_segment, in_profile_acds_narrow, in_profile_acds_wide,
+    in_profile_auto_beacon, in_us_60m_channel, rf_edges_hz, rf_edges_hz_for_profile,
+    TxPolicyDecision, TxPolicyInput, ACDS_WIDE_HF_SEGMENTS_HZ, HF_ACDS_NARROW_SEGMENTS_HZ,
+    HF_AUTO_BEACON_SEGMENTS_HZ, HF_DATA_NO_PHONE_SEGMENTS_HZ, HF_PHONE_NO_DATA_SEGMENTS_HZ,
+    US_60M_CHANNELS_HZ, VHF_6M_CW_ONLY_SEGMENTS_HZ,
 };
 pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger};
 pub use tx_quality::{TxQualityMonitor, CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, POOR_EVM_DB};

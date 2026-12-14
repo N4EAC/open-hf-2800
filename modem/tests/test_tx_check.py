@@ -228,6 +228,43 @@ def test_shutdown_summary_matches_modemd_fields() -> None:
     print("[PASS] shutdown event carries the same summary fields as ohf-modemd")
 
 
+def test_profile_flags_and_fields_match_modemd() -> None:
+    """The GUI supervisor passes `--profile <id>` (and maybe `--enforce-bandplan`) to whichever
+    daemon it launches; the Python reference must accept them and report the same telemetry /
+    status keys as ohf-modemd (always `us-fcc`, the only rules it enforces)."""
+    from open_hf_l2.cli import build_daemon_parser, shutdown_summary
+    from open_hf_l2.regulatory import PROFILE_ID, profile_arg_warnings, profile_revision
+
+    args = build_daemon_parser().parse_args(["--profile", "uk-rsgb", "--enforce-bandplan"])
+    assert args.profile == "uk-rsgb" and args.enforce_bandplan is True
+    assert build_daemon_parser().parse_args([]).profile == "us-fcc"
+    assert profile_arg_warnings("us-fcc", False) == []
+    warns = profile_arg_warnings("uk-rsgb", True)
+    assert len(warns) == 2 and "us-fcc" in warns[0]
+
+    import tomllib
+    from pathlib import Path
+    toml_path = Path(__file__).resolve().parents[2] / "profiles" / "us-fcc.toml"
+    assert profile_revision() == tomllib.loads(toml_path.read_text(encoding="utf-8"))["revision"] != ""
+
+    f = shutdown_summary("stdin closed", {"profile_id": PROFILE_ID, "enforce_bandplan": False})
+    assert f["profile_id"] == "us-fcc" and f["enforce_bandplan"] is False
+    print("[PASS] --profile/--enforce-bandplan accepted; profile fields match ohf-modemd")
+
+
+def test_link_status_reports_profile_keys() -> None:
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+    from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
+
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=20.0), seed=9)
+    eng = OpenHFLinkEngine("NT7S-1", hub.register("NT7S-1"), initial_gear="G4")
+    st = eng.get_status()
+    assert st["profile_id"] == "us-fcc"
+    assert st["profile_name"] == "United States (FCC Part 97)"
+    assert st["enforce_bandplan"] is False and st["bandplan_advisory"] is None
+    print("[PASS] LINK_STATUS carries profile_id/profile_name/enforce_bandplan/bandplan_advisory")
+
+
 if __name__ == "__main__":
     test_monitor_states()
     test_monitor_hints_at_distortion_only_after_many_poor_reports()
@@ -236,3 +273,5 @@ if __name__ == "__main__":
     test_tx_check_logs_include_cat_rig_metadata()
     test_flrig_rig_name_probe_civ_names_and_cat_gating()
     test_shutdown_summary_matches_modemd_fields()
+    test_profile_flags_and_fields_match_modemd()
+    test_link_status_reports_profile_keys()

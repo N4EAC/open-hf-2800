@@ -7,11 +7,15 @@ REMOTE_HOST="${REMOTE_HOST:-random}"
 REMOTE_DIR="${REMOTE_DIR:-~/builds/open-hf-2800/native}"
 CARGO_CMD="${*:-test --workspace}"
 
-echo "[sync] Syncing native/ to ${REMOTE_HOST}:${REMOTE_DIR} ..."
-ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}"
+echo "[sync] Syncing native/ and profiles/ to ${REMOTE_HOST}:${REMOTE_DIR} ..."
+ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR} ${REMOTE_DIR}/../profiles"
 rsync -az --delete \
   --exclude 'target' \
   "${SCRIPT_DIR}/" "${REMOTE_HOST}:${REMOTE_DIR}/"
+if [ -d "${SCRIPT_DIR}/../profiles" ]; then
+  rsync -az --delete \
+    "${SCRIPT_DIR}/../profiles/" "${REMOTE_HOST}:${REMOTE_DIR}/../profiles/"
+fi
 
 echo "[cargo] Running 'cargo ${CARGO_CMD}' on ${REMOTE_HOST} ..."
 ssh "${REMOTE_HOST}" "bash -lc '

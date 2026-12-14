@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use directories::ProjectDirs;
 use ohf_l2::{AutoFileReceiver, FileRxEvent, OpenHFLinkEngine, FILE_STREAM_ID};
-use ohf_proto::{GearId, LinkStatus};
+use ohf_proto::{resolve_profile_id, BandplanProfile, GearId, LinkStatus};
 use ohf_rig::{format_busy_levels, list_serial_ports, parse_freq_input_hz, probe_audio_devices};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
@@ -86,7 +87,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -127,6 +128,9 @@ impl ApiInner {
             st.tx_expire_sec,
             st.rx_channel_seq,
             st.peer_report_seq,
+            st.profile_id,
+            st.enforce_bandplan,
+            st.bandplan_advisory,
         )
     }
 
@@ -437,6 +441,63 @@ impl ApiInner {
                 let hold = self.engine.set_tx_hold(enabled);
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "tx_hold": hold})
+            }
+            "SET_NARROW_ONLY" => {
+                let enabled = req_bool!("enabled", true);
+                let ok = self.engine.set_narrow_only(enabled);
+                let cur = self.engine.is_narrow_only();
+                self.broadcast_status(None);
+                if ok {
+                    json!({"ok": true, "cmd": cmd, "narrow_only": cur})
+                } else {
+                    json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "narrow_only": cur,
+                        "error": "Wide mode refused: --narrow-only is locked or outside unattended wide subbands"
+                    })
+                }
+            }
+            "SET_ENFORCE_BANDPLAN" => {
+                let enabled = req_bool!("enabled", false);
+                self.engine.set_enforce_bandplan(enabled);
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "enforce_bandplan": enabled})
+            }
+            "SET_PROFILE" => {
+                let enforce = req_opt_bool!("enforce_bandplan");
+                let resolved = if let Some(prof_val) = req.get("profile").filter(|v| !v.is_null()) {
+                    serde_json::from_value::<BandplanProfile>(prof_val.clone())
+                        .map_err(|e| format!("Invalid 'profile' object: {e}"))
+                } else if let Some(id_val) = req.get("profile_id").filter(|v| !v.is_null()) {
+                    match id_val.as_str() {
+                        Some(id_s) => {
+                            let root = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800")
+                                .map(|p| p.data_local_dir().join("profiles"));
+                            // IDs only: a path here would let any API client make the daemon
+                            // read arbitrary files (and echo them back in the TOML parse error).
+                            resolve_profile_id(id_s, root.as_deref()).map_err(|e| e.to_string())
+                        }
+                        None => Err(format!("'profile_id' must be a string, got {id_val}")),
+                    }
+                } else {
+                    Err("SET_PROFILE requires 'profile' or 'profile_id'".to_owned())
+                };
+                match resolved.and_then(|p| self.engine.set_profile(p, enforce)) {
+                    Ok(()) => {
+                        let p = self.engine.active_profile();
+                        let enf = self.engine.is_enforce_bandplan();
+                        self.broadcast_status(None);
+                        json!({
+                            "ok": true,
+                            "cmd": cmd,
+                            "profile_id": p.id,
+                            "profile_name": p.name,
+                            "enforce_bandplan": enf,
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
             }
             "TX_CANCEL" => {
                 let seq = req_opt_u16!("seq");
@@ -1408,5 +1469,96 @@ mod tests {
         }
 
         srv.stop();
+    }
+
+    #[test]
+    fn api_set_profile_narrow_only_and_enforce_bandplan() {
+        let hub = SimChannelHub::new();
+        let backend = hub.attach("NT7S-1");
+        let engine = Arc::new(
+            OpenHFLinkEngine::new(
+                ohf_l2::EngineConfig::new("NT7S-1"),
+                backend,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let inner = ApiInner {
+            engine: Arc::clone(&engine),
+            telemetry: None,
+            on_shutdown: None,
+            file_receiver: None,
+            running: AtomicBool::new(false),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(Vec::new()),
+            cal_owner_id: Mutex::new(None),
+            status_cache: Mutex::new((None, Instant::now())),
+            busy_watch: Mutex::new((None, Instant::now())),
+        };
+        // Switch by built-in profile_id
+        let r1 = inner.handle_cmd(
+            r#"{"cmd":"SET_PROFILE","profile_id":"uk-rsgb","enforce_bandplan":true}"#,
+            1,
+        );
+        assert_eq!(r1["ok"], json!(true));
+        assert_eq!(r1["profile_id"], json!("uk-rsgb"));
+        assert_eq!(r1["enforce_bandplan"], json!(true));
+        assert_eq!(inner.engine.active_profile().id, "uk-rsgb");
+        assert!(inner.engine.is_enforce_bandplan());
+
+        // Invalid profile_id must return ok=false and preserve uk-rsgb
+        let r_bad = inner.handle_cmd(
+            r#"{"cmd":"SET_PROFILE","profile_id":"nonexistent-xyz"}"#,
+            1,
+        );
+        assert_eq!(r_bad["ok"], json!(false));
+        assert_eq!(inner.engine.active_profile().id, "uk-rsgb");
+
+        // A file path must never be opened: the TOML parse error would echo the file's contents.
+        let secret_dir = std::env::temp_dir().join(format!("ohf_api_secret_{}", std::process::id()));
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret = secret_dir.join("secret.toml");
+        std::fs::write(&secret, "TOP-SECRET-LINE do not leak\n").unwrap();
+        for arg in [secret.display().to_string(), "secret.toml".to_owned(), "../secret".to_owned()] {
+            let req = json!({"cmd": "SET_PROFILE", "profile_id": arg}).to_string();
+            let r = inner.handle_cmd(&req, 1);
+            assert_eq!(r["ok"], json!(false), "path {arg} must be rejected");
+            let err = r["error"].as_str().unwrap_or_default();
+            assert!(!err.contains("TOP-SECRET"), "file contents leaked: {err}");
+            assert!(err.contains("invalid bandplan profile id"), "unexpected error: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&secret_dir);
+        assert_eq!(inner.engine.active_profile().id, "uk-rsgb");
+
+        // Non-boolean enforce_bandplan must be rejected strictly
+        let r_bad_bool = inner.handle_cmd(
+            r#"{"cmd":"SET_ENFORCE_BANDPLAN","enabled":"yes"}"#,
+            1,
+        );
+        assert_eq!(r_bad_bool["ok"], json!(false));
+        assert!(inner.engine.is_enforce_bandplan());
+
+        // Toggle enforce_bandplan off & narrow_only on/off
+        let r_enf = inner.handle_cmd(r#"{"cmd":"SET_ENFORCE_BANDPLAN","enabled":false}"#, 1);
+        assert_eq!(r_enf["ok"], json!(true));
+        assert!(!inner.engine.is_enforce_bandplan());
+
+        let r_n_on = inner.handle_cmd(r#"{"cmd":"SET_NARROW_ONLY","enabled":true}"#, 1);
+        assert_eq!(r_n_on["ok"], json!(true));
+        assert!(inner.engine.is_narrow_only());
+
+        let r_n_off = inner.handle_cmd(r#"{"cmd":"SET_NARROW_ONLY","enabled":false}"#, 1);
+        assert_eq!(r_n_off["ok"], json!(true));
+        assert!(!inner.engine.is_narrow_only());
+
+        // Inline JSON profile works even for custom profiles unknown to the daemon's disk
+        let mut custom = ohf_proto::builtin_profile("iaru-r1").unwrap();
+        custom.id = "custom-inline".to_owned();
+        custom.name = "Custom Inline".to_owned();
+        let req_inline = json!({"cmd": "SET_PROFILE", "profile": custom}).to_string();
+        let r_in = inner.handle_cmd(&req_inline, 1);
+        assert_eq!(r_in["ok"], json!(true));
+        assert_eq!(r_in["profile_id"], json!("custom-inline"));
     }
 }

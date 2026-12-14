@@ -3156,6 +3156,7 @@ dependencies = [
  "base64",
  "clap",
  "ctrlc",
+ "directories",
  "libc",
  "num-complex",
  "ohf-l2",
@@ -3188,7 +3189,9 @@ version = "0.5.1-beta.1"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

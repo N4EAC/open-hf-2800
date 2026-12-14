@@ -12,8 +12,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use ohf_proto::{
-    state_flags, AudioDeviceInfo, CalibrateMode, ControlCmd, LinkStatus, SerialPortInfo,
-    ServerEvent, StreamId, TelemetryFrame,
+    state_flags, AudioDeviceInfo, BandplanProfile, CalibrateMode, CallingMode, ControlCmd,
+    LinkStatus, ProfileEntry, ProfileRegistry, SerialPortInfo, ServerEvent, StreamId,
+    TelemetryFrame,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +23,9 @@ use crate::adif::{append_adif, QsoLogEntry};
 use crate::client::OhfConnection;
 use crate::coaching::CoachingMonitor;
 use crate::config::{ClientConfig, DaemonMode};
+use crate::profiles_sync::{
+    default_profiles_dir, sync_verified_profiles_online, ProfileSyncState,
+};
 use crate::qsl::{render_qsl_for_state, QslRenderResult};
 use crate::supervisor::{probe_local_devices, SupervisedDaemon};
 use crate::updater::{
@@ -285,6 +289,8 @@ pub struct AppState {
     pub gpu_is_software: bool,
     pub conn_epoch: u64,
     pub coaching: CoachingMonitor,
+    pub bandplan_registry: ProfileRegistry,
+    pub profile_sync_state: ProfileSyncState,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -320,9 +326,64 @@ impl AppState {
             gpu_is_software: false,
             conn_epoch: 1,
             coaching: CoachingMonitor::default(),
+            bandplan_registry: ProfileRegistry::load_from_dir(&default_profiles_dir()),
+            profile_sync_state: ProfileSyncState::Idle,
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
+        }
+    }
+
+    /// Return the currently selected regional bandplan profile entry (falling back to `us-fcc`).
+    pub fn active_bandplan(&self) -> &ProfileEntry {
+        self.bandplan_registry
+            .resolve_or_default(&self.config.bandplan_profile_id)
+    }
+
+    /// Record a verified-catalog sync result. On success, reloads the live registry from disk
+    /// (keeping any custom profile saved while the sync ran) and, when the active profile was
+    /// among those installed, returns it with the enforce flag so the caller can push it to the
+    /// running daemon, which would otherwise keep enforcing the old revision until restart.
+    pub fn apply_profile_sync_outcome(
+        &mut self,
+        outcome: Result<(Vec<String>, usize), String>,
+    ) -> Option<(BandplanProfile, bool)> {
+        match outcome {
+            Ok((installed, unchanged)) => {
+                self.bandplan_registry.reload();
+                let active = self.active_bandplan().profile.clone();
+                let push = installed.contains(&active.id);
+                self.profile_sync_state = if installed.is_empty() {
+                    ProfileSyncState::UpToDate {
+                        checked_count: unchanged,
+                    }
+                } else {
+                    ProfileSyncState::Updated {
+                        installed,
+                        unchanged,
+                    }
+                };
+                self.last_notice = Some(self.profile_sync_state.summary());
+                push.then_some((active, self.config.enforce_bandplan))
+            }
+            Err(e) => {
+                self.profile_sync_state = ProfileSyncState::Error(e.clone());
+                self.last_notice = Some(format!("Verified profile sync failed: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Return a suggested regional bandplan profile for the current callsign if it differs
+    /// from the currently active profile.
+    pub fn suggested_bandplan_for_callsign(&self) -> Option<&ProfileEntry> {
+        let sug = self
+            .bandplan_registry
+            .suggest_for_callsign(&self.config.callsign)?;
+        if sug.profile.id != self.active_bandplan().profile.id {
+            Some(sug)
+        } else {
+            None
         }
     }
 
@@ -1161,6 +1222,16 @@ impl AppController {
                     };
                 }
                 self.refresh_devices();
+                if managed {
+                    let (prof, enf) = {
+                        let st = self.state.lock().unwrap();
+                        (
+                            st.active_bandplan().profile.clone(),
+                            st.config.enforce_bandplan,
+                        )
+                    };
+                    self.push_profile_to_daemon(prof, Some(enf));
+                }
                 (self.wake_ui)();
             }
             Err(e) => {
@@ -2214,6 +2285,286 @@ impl AppController {
         }
     }
 
+    /// Switch the active regional bandplan profile, persist config, and apply live to `ohf-modemd`.
+    pub fn set_bandplan_profile(&self, profile_id: &str) -> Result<String, String> {
+        let (profile, enforce) = {
+            let mut st = self.state.lock().unwrap();
+            let entry = st
+                .bandplan_registry
+                .get(profile_id)
+                .ok_or_else(|| format!("Unknown bandplan profile {profile_id:?}"))?;
+            let p = entry.profile.clone();
+            st.config.bandplan_profile_id = p.id.clone();
+            let enf = st.config.enforce_bandplan;
+            st.last_notice = Some(format!("Bandplan profile set to {} ({})", p.name, p.id));
+            (p, enf)
+        };
+        self.save_config();
+        (self.wake_ui)();
+        let name = profile.name.clone();
+        self.push_profile_to_daemon(profile, Some(enforce));
+        Ok(name)
+    }
+
+    /// Toggle whether voluntary `bandplan` segment limits are hard-enforced like legal limits.
+    pub fn set_enforce_bandplan(&self, enabled: bool) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.enforce_bandplan = enabled;
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.enforce_bandplan = enabled;
+            }
+            st.last_notice = Some(if enabled {
+                "Bandplan bandwidth enforcement enabled (strict).".into()
+            } else {
+                "Bandplan bandwidth enforcement set to advisory warnings.".into()
+            });
+        }
+        self.save_config();
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::SetEnforceBandplan { enabled });
+    }
+
+    /// Toggle 500 Hz Narrow Only mode live on the running daemon (without restarting).
+    pub fn set_narrow_only_live(&self, enabled: bool) {
+        let prev = {
+            let mut st = self.state.lock().unwrap();
+            st.link_status.as_mut().map(|ls| {
+                let old = ls.narrow_only;
+                ls.narrow_only = enabled;
+                old
+            })
+        };
+        (self.wake_ui)();
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                // No running modem: this is a *session* toggle, so there is nothing to switch.
+                // Writing `config.narrow_only` here would turn it into Setup's permanent option,
+                // which the next modem start passes as `--narrow-only` = a hard narrow lock.
+                if let Ok(mut s) = st_c.lock() {
+                    if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
+                        ls.narrow_only = old;
+                    }
+                    s.last_notice = Some(
+                        "No modem connected: narrow/wide session mode applies to a running modem. \
+                         Use Setup → Narrow Only for a permanent 500 Hz lock."
+                            .into(),
+                    );
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled }) {
+                Ok(resp) if resp.ok => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let (Some(ls), Some(actual)) = (
+                            s.link_status.as_mut(),
+                            resp.extra.get("narrow_only").and_then(|v| v.as_bool()),
+                        ) {
+                            ls.narrow_only = actual;
+                        }
+                        s.last_notice = Some(if enabled {
+                            "Switched session to 500 Hz Narrow Only (G0/N1–N3).".into()
+                        } else {
+                            "Switched session to Wide mode (G0–G7).".into()
+                        });
+                    }
+                    wake();
+                }
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
+                            ls.narrow_only = old;
+                        }
+                        s.last_notice = Some(
+                            resp.error
+                                .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
+                        );
+                    }
+                    wake();
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
+                            ls.narrow_only = old;
+                        }
+                        s.last_notice = Some(format!("Narrow/wide switch failed: {e}"));
+                    }
+                    wake();
+                }
+            }
+        });
+    }
+
+    /// QSY to a calling preset and optionally auto-switch session narrow/wide mode
+    /// (never overrides a hard `--narrow-only` lock or Setup's permanent `narrow_only`).
+    pub fn select_calling_preset(&self, dial_hz: f64, mode: CallingMode) {
+        self.set_freq_hz(dial_hz);
+        let switch_to = {
+            let st = self.state.lock().unwrap();
+            if !st.config.auto_narrow_on_preset {
+                None
+            } else if let Some(ls) = &st.link_status {
+                if ls.narrow_locked {
+                    None
+                } else if mode.is_narrow() && !ls.narrow_only {
+                    Some(true)
+                } else if !mode.is_narrow() && ls.narrow_only && !st.config.narrow_only {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(en) = switch_to {
+            self.set_narrow_only_live(en);
+        }
+    }
+
+    fn push_profile_to_daemon(&self, profile: BandplanProfile, enforce_bandplan: Option<bool>) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || push_profile_blocking(conn, &st_c, &wake, profile, enforce_bandplan));
+    }
+
+    /// Fetch and SHA-256-verify updated country/regional profiles from GitHub in the background.
+    pub fn check_verified_profiles(&self) {
+        let root_dir = {
+            let mut st = self.state.lock().unwrap();
+            if matches!(st.profile_sync_state, ProfileSyncState::Checking) {
+                return;
+            }
+            st.profile_sync_state = ProfileSyncState::Checking;
+            st.bandplan_registry
+                .root_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_profiles_dir)
+        };
+        (self.wake_ui)();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let conn = self.conn.lock().unwrap().clone();
+        thread::spawn(move || {
+            let mut reg = ProfileRegistry::load_from_dir(&root_dir);
+            let outcome = sync_verified_profiles_online(&mut reg);
+            let to_push = st_c
+                .lock()
+                .ok()
+                .and_then(|mut st| st.apply_profile_sync_outcome(outcome));
+            wake();
+            if let Some((profile, enf)) = to_push {
+                push_profile_blocking(conn, &st_c, &wake, profile, Some(enf));
+            }
+        });
+    }
+
+    /// Validate and import a local `.toml` profile file into `<data_dir>/profiles/custom/`,
+    /// then select it as the active profile.
+    ///
+    /// When `overwrite` is `false` and a custom profile with the same ID already exists,
+    /// returns `Err(BandplanError::AlreadyExists(id))` without modifying disk.
+    pub fn import_profile_file(
+        &self,
+        src: &Path,
+        overwrite: bool,
+    ) -> Result<(BandplanProfile, PathBuf), ohf_proto::BandplanError> {
+        let (profile, dest) = {
+            let mut st = self.state.lock().unwrap();
+            let (p, path) = st.bandplan_registry.import_local_file(src, overwrite)?;
+            st.config.bandplan_profile_id = p.id.clone();
+            st.last_notice = Some(format!(
+                "Imported custom profile {} ({}) -> {}",
+                p.name,
+                p.id,
+                path.display()
+            ));
+            (p, path)
+        };
+        self.save_config();
+        (self.wake_ui)();
+        let enf = self.state.lock().unwrap().config.enforce_bandplan;
+        self.push_profile_to_daemon(profile.clone(), Some(enf));
+        Ok((profile, dest))
+    }
+
+    /// Clone the currently active profile into `<data_dir>/profiles/custom/<new_id>.toml`
+    /// and switch to it.
+    pub fn duplicate_active_profile(
+        &self,
+        new_id: &str,
+        new_name: &str,
+    ) -> Result<(BandplanProfile, PathBuf), String> {
+        let (cloned, dest) = {
+            let mut st = self.state.lock().unwrap();
+            let active = st.active_bandplan().profile.clone();
+            let cloned = active
+                .clone_as_custom(new_id, new_name)
+                .map_err(|e| e.to_string())?;
+            let path = st
+                .bandplan_registry
+                .save_custom(&cloned)
+                .map_err(|e| e.to_string())?;
+            st.config.bandplan_profile_id = cloned.id.clone();
+            st.last_notice = Some(format!(
+                "Duplicated profile as {} -> {}",
+                cloned.id,
+                path.display()
+            ));
+            (cloned, path)
+        };
+        self.save_config();
+        (self.wake_ui)();
+        let enf = self.state.lock().unwrap().config.enforce_bandplan;
+        self.push_profile_to_daemon(cloned.clone(), Some(enf));
+        Ok((cloned, dest))
+    }
+
+    /// Save edits to a custom profile and re-push it live if it is currently active.
+    pub fn save_custom_profile(&self, profile: BandplanProfile) -> Result<PathBuf, String> {
+        let (path, is_active, enf) = {
+            let mut st = self.state.lock().unwrap();
+            let path = st
+                .bandplan_registry
+                .save_custom(&profile)
+                .map_err(|e| e.to_string())?;
+            let active = st.config.bandplan_profile_id == profile.id;
+            st.last_notice = Some(format!(
+                "Saved custom profile {} ({})",
+                profile.id,
+                path.display()
+            ));
+            (path, active, st.config.enforce_bandplan)
+        };
+        (self.wake_ui)();
+        if is_active {
+            self.push_profile_to_daemon(profile, Some(enf));
+        }
+        Ok(path)
+    }
+
+    /// Reload custom/verified profiles from disk (e.g. after editing a TOML file externally).
+    pub fn reload_bandplan_profiles(&self) {
+        let (profile, enf) = {
+            let mut st = self.state.lock().unwrap();
+            st.bandplan_registry.reload();
+            let p = st.active_bandplan().profile.clone();
+            let enf = st.config.enforce_bandplan;
+            st.last_notice = Some(format!(
+                "Reloaded {} bandplan profile(s) from disk.",
+                st.bandplan_registry.list().len()
+            ));
+            (p, enf)
+        };
+        (self.wake_ui)();
+        self.push_profile_to_daemon(profile, Some(enf));
+    }
+
     /// Start periodic Auto-CQ calling with an operator safety timeout timer.
     #[allow(clippy::too_many_arguments)]
     pub fn start_auto_cq(
@@ -2689,6 +3040,64 @@ impl AppController {
                 }
             })
             .ok();
+    }
+}
+
+/// Send `SET_PROFILE` on `conn` (if connected) and mirror the daemon's answer into `state`.
+fn push_profile_blocking(
+    conn: Option<Arc<OhfConnection>>,
+    st_c: &Arc<Mutex<AppState>>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    profile: BandplanProfile,
+    enforce_bandplan: Option<bool>,
+) {
+    let Some(c) = conn else {
+        return;
+    };
+    let cmd = ControlCmd::SetProfile {
+        profile_id: Some(profile.id.clone()),
+        profile: Some(Box::new(profile)),
+        enforce_bandplan,
+    };
+    match c.send_cmd(&cmd) {
+        Ok(resp) if resp.ok => {
+            if let Ok(mut s) = st_c.lock() {
+                if let Some(ls) = s.link_status.as_mut() {
+                    if let Some(id) = resp.extra.get("profile_id").and_then(|v| v.as_str())
+                    {
+                        ls.profile_id = id.to_owned();
+                    }
+                    if let Some(name) =
+                        resp.extra.get("profile_name").and_then(|v| v.as_str())
+                    {
+                        ls.profile_name = name.to_owned();
+                    }
+                    if let Some(enf) = resp
+                        .extra
+                        .get("enforce_bandplan")
+                        .and_then(|v| v.as_bool())
+                    {
+                        ls.enforce_bandplan = enf;
+                    }
+                }
+            }
+            wake();
+        }
+        Ok(resp) => {
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(
+                    resp.error
+                        .unwrap_or_else(|| "Daemon refused bandplan profile change".into()),
+                );
+            }
+            wake();
+        }
+        Err(e) => {
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(format!("Failed to apply bandplan profile: {e}"));
+            }
+            wake();
+        }
     }
 }
 

@@ -9,10 +9,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ohf_proto::{AudioDeviceInfo, ReadyHandshake, SerialPortInfo};
+use ohf_proto::{AudioDeviceInfo, ProfileRegistry, ReadyHandshake, SerialPortInfo};
 use thiserror::Error;
 
 use crate::config::{ClientConfig, DaemonMode, PttKind};
+use crate::profiles_sync::default_profiles_dir;
 
 pub const MAX_DAEMON_LOG_LINES: usize = 400;
 
@@ -392,6 +393,27 @@ pub fn probe_local_devices(
     (inputs, outputs, ports, probe_err)
 }
 
+/// Return `cfg` with `bandplan_profile_id` replaced by what the app actually shows as active.
+///
+/// The app falls back to `us-fcc` when the saved ID is unknown (deleted or invalid custom TOML),
+/// but `ohf-modemd --profile <unknown>` exits with code 2. Passing the resolved ID keeps the
+/// modem startable and in step with the UI; the returned note explains the fallback.
+fn with_resolvable_profile(
+    cfg: &ClientConfig,
+    registry: &ProfileRegistry,
+) -> (ClientConfig, Option<String>) {
+    let wanted = cfg.bandplan_profile_id.trim();
+    let resolved = registry.resolve_or_default(wanted).profile.id.clone();
+    let mut out = cfg.clone();
+    let note = (!wanted.is_empty() && !wanted.eq_ignore_ascii_case(&resolved)).then(|| {
+        format!(
+            "[supervisor] Bandplan profile {wanted:?} not found or invalid; starting modem with {resolved}."
+        )
+    });
+    out.bandplan_profile_id = resolved;
+    (out, note)
+}
+
 fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
@@ -461,6 +483,13 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
     }
     if cfg.narrow_only {
         args.push("--narrow-only".into());
+    }
+    if !cfg.bandplan_profile_id.trim().is_empty() {
+        args.push("--profile".into());
+        args.push(cfg.bandplan_profile_id.trim().into());
+    }
+    if cfg.enforce_bandplan {
+        args.push("--enforce-bandplan".into());
     }
     if cfg.narrow_slots_enabled {
         args.push("--narrow-slots".into());
@@ -581,7 +610,14 @@ impl SupervisedDaemon {
     ) -> Result<Self, SupervisorError> {
         let launch = discover_daemon(cfg)?;
         let rigctld = find_rigctld_exe();
-        let args = build_daemon_args(cfg, rigctld.as_deref());
+        let registry = ProfileRegistry::load_from_dir(&default_profiles_dir());
+        let (cfg_eff, profile_note) = with_resolvable_profile(cfg, &registry);
+        if let Some(note) = profile_note {
+            if let Ok(mut l) = logs.lock() {
+                l.push_back(note);
+            }
+        }
+        let args = build_daemon_args(&cfg_eff, rigctld.as_deref());
 
         let mut cmd = match &launch {
             DaemonLaunch::Direct(bin) => {
@@ -929,6 +965,34 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--kenwood-baud", "38400"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-mode", "rts"]));
         assert!(args.windows(2).any(|w| w == ["--kenwood-ptt-port", "COM6"]));
+    }
+
+    #[test]
+    fn daemon_gets_resolvable_profile_when_saved_one_is_missing_or_invalid() {
+        let root = std::env::temp_dir().join(format!("ohf_sup_profiles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("custom")).unwrap();
+        std::fs::write(root.join("custom").join("broken.toml"), "id = \"broken\"\n").unwrap();
+        let reg = ProfileRegistry::load_from_dir(&root);
+
+        let profile_arg = |id: &str| {
+            let cfg = ClientConfig {
+                bandplan_profile_id: id.into(),
+                ..Default::default()
+            };
+            let (eff, note) = with_resolvable_profile(&cfg, &reg);
+            let args = build_daemon_args(&eff, None);
+            let pos = args.iter().position(|a| a == "--profile").expect("--profile");
+            (args[pos + 1].clone(), note)
+        };
+        // Deleted custom profile and a custom TOML that fails validation both fall back to us-fcc.
+        let (a, n) = profile_arg("my-uk");
+        assert_eq!(a, "us-fcc");
+        assert!(n.unwrap().contains("my-uk"));
+        assert_eq!(profile_arg("broken").0, "us-fcc");
+        // Known IDs pass through unchanged, without a note.
+        assert_eq!(profile_arg("uk-rsgb"), ("uk-rsgb".to_owned(), None));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -70,6 +70,9 @@ impl FrontendParity for TuiParity {
             UiFeature::SafetyHotkeysAbortHoldId => {
                 FeatureSupport::Supported("Global F10/Ctrl+A Abort, F8/Ctrl+T TX Hold, F9 ID Now, Ctrl+Q Quit")
             }
+            UiFeature::BandplanProfiles => {
+                FeatureSupport::Supported("/profile [id|sync|import|duplicate|enforce], /narrow on|off, Tab 4 profile/enforce fields, header coaching badge")
+            }
         }
     }
 }

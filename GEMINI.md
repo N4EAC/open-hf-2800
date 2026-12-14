@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-13, after Claude's review of the v0.5.1 telemetry and docs PR (PR #55, `efafe70` on `feat/v0.5.1-telemetry-and-docs`) and the fixes in `0248756`.
+Last updated 2026-12-13, after Claude's review of the v0.5.2 bandplan profiles work (`feat/v0.5.2-bandplan-profiles`, uncommitted working tree on top of `8854037`) and the fixes to it.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -296,6 +296,35 @@ Reviewed `efafe70` (Claude, 2026-12-13) against Gemini's focus list: FLRIG `rig.
 **Status:** workspace clippy clean and 258/258 workspace tests on `random`; the seven Python suites from the ground rules plus `test_tx_check.py` pass locally. Fixes 4 and 6 were checked by undoing them and confirming their tests fail.
 
 **Open items:** check the rig names on real hardware (FLRIG with a Yaesu, CI-V IC-7300/IC-705, rigctld) in a beta report; consider a one-time `cat_identified` event if analysis needs the rig before the first `tx_check_report`.
+
+## v0.5.2 bandplan profiles (`feat/v0.5.2-bandplan-profiles`) — review results
+
+Reviewed the uncommitted working tree on `feat/v0.5.2-bandplan-profiles` (base `8854037`; Claude, 2026-12-13). Fixes are in the same working tree. Commit `profiles/`, `ohf-proto/src/bandplan.rs` and `ohf-app/src/profiles_sync.rs` with it: the build reads `profiles/*.toml` at compile time.
+
+**Fixed:**
+1. **Image transfers blocked on US data frequencies (important).** `req_mode` sent `StreamId::Image` to `EmissionMode::Image`, and the us-fcc data segments list only `data` (legal), so every image burst at e.g. 14.115 MHz was refused. The old Rust and the Python code never mode-checked image. `segment_allows_mode` now lets a data segment carry image. Test: `us_image_stream_allowed_in_data_segments_like_python`.
+2. **API file read (important, security).** `SET_PROFILE {"profile_id": "/any/path"}` went through `resolve_profile_arg`, which loads paths, and the TOML parse error echoed the file's contents back to the client. The API now uses the new `resolve_profile_id`, which accepts only valid slugs through the registry. Paths stay limited to the `--profile` CLI flag. Tests: `api_set_profile_narrow_only_and_enforce_bandplan` (path cases), `three_tier_precedence_and_validation`.
+3. **Unattended limits could be lifted at runtime (important, safety).** `set_profile` swapped the profile on an `--unattended` daemon, and `unrestricted` marks every segment `unattended = "wide"` (an inline profile could also set `unattended_vhf_above_hz = 1`). `set_profile` now refuses any profile different from the active one while unattended. Re-pushing the identical startup profile, as the GUI does on connect, still works. Test: `unattended_engine_refuses_live_profile_change`.
+4. **Modem failed to start with an unknown saved profile (important).** modemd exits 2 on an unresolvable `--profile`, while the app silently showed us-fcc. `SupervisedDaemon::spawn` now passes the ID the app actually resolves (`with_resolvable_profile`) and logs a note. Test: `daemon_gets_resolvable_profile_when_saved_one_is_missing_or_invalid`.
+5. **Offline `/narrow on` became a hard lock (important).** With no modem, `set_narrow_only_live` wrote `config.narrow_only` (Setup's permanent option), which the next start passes as `--narrow-only`, i.e. `narrow_locked`. It also claimed "saved" without saving. Offline, it now changes nothing and says so. Test: `offline_narrow_toggle_does_not_become_setup_narrow_lock`.
+6. **Stale verified profile shadowed a newer built-in (important).** `load_tier_dir` now skips a Verified profile whose `revision` is older than the built-in one (with a load warning). Custom still always wins. Test: `three_tier_precedence_and_validation` (stale-copy part).
+7. **Profile sync.** It replaced the live registry with one loaded before the sync, so a custom profile saved meanwhile was lost, and it never re-pushed an updated active profile to the daemon. The new `AppState::apply_profile_sync_outcome` reloads the live registry and returns the active profile to push (`push_profile_blocking`). Test: `profile_sync_reloads_live_registry_and_pushes_updated_active_profile`.
+8. **Explicit `--id-interval-sec` overwritten by profile switches.** The engine now remembers whether the interval came from the profile (`id_interval_from_profile`, the 540 s default) and only then follows the new profile. Added `OpenHFLinkEngine::id_interval_sec()`. Test: `explicit_id_interval_survives_live_profile_switch`.
+9. **Python parity.** The supervisor passes `--profile` to whichever daemon it launches, so the Python daemon would have died on an unknown argument. Python now:
+   - accepts `--profile` and `--enforce-bandplan`, and warns that it enforces only us-fcc;
+   - reports `profile_id`/`profile_name`/`enforce_bandplan`/`bandplan_advisory` in `get_status`;
+   - logs `profile_id`/`profile_revision`/`enforce_bandplan` in `startup`, and `profile_id`/`enforce_bandplan` in `shutdown`.
+
+   Tests: `test_profile_flags_and_fields_match_modemd`, `test_link_status_reports_profile_keys` (in `test_tx_check.py`).
+
+**Deliberate Rust/Python difference (documented):** regional profiles, the profile control commands (`SET_PROFILE`, `SET_ENFORCE_BANDPLAN`, `SET_NARROW_ONLY`), bandplan advisories and `--enforce-bandplan` are Rust-only. The Python reference keeps the hard-coded US Part 97 rules, which match `profiles/us-fcc.toml`, and always reports `us-fcc`.
+
+**Status:** workspace clippy clean; 274/274 workspace tests on `random`. The seven Python suites from the ground rules and `test_tx_check.py` pass locally. Every Rust fix was checked by undoing it and confirming its test fails. `test_rust_python_interop.py` needs a locally built `ohf-modemd`, so it runs in CI only.
+
+**Open items (closed by Gemini):**
+- **`suggest_for_callsign` comment:** replaced the misleading "digit after 1-letter prefix" comment with the actual rule (ITU allocates `K`/`N`/`W`, `G`/`M`, `F`, `I` blocks wholesale; longest-prefix match lets 2-letter prefixes outscore them) and added `WA7XYZ`/`GB2RS`/`GM4ABC` checks in `callsign_prefix_suggestions_pick_expected_profiles`.
+- **Verified sync SHA-256 scope:** documented in `profiles/README.md`, `profiles_sync.rs`, and the GUI tooltip that SHA-256 against `profiles/manifest.json` from the same `main` branch guards against download corruption/truncation while authenticity relies on GitHub HTTPS + repository write controls rather than an offline detached signature.
+- **Custom profile overwrite protection on import:** `ProfileRegistry::import_local_file` and `AppController::import_profile_file` now take `overwrite: bool` and return `BandplanError::AlreadyExists(id)` when `custom/<id>.toml` already exists and `overwrite == false`. `/profile import [--force] <path.toml>` refuses overwrite without `--force` (documented in `docs/16` §5a alongside `/profile` and `/narrow`), and `ohf-gui` pops an explicit Overwrite/Cancel confirmation dialog. Tests in `three_tier_precedence_and_validation` and `profile_and_narrow_slash_commands_drive_regional_qsy`.
 
 ## Ground rules that apply to all of the above
 

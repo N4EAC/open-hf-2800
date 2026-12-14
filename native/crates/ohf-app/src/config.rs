@@ -164,6 +164,15 @@ pub struct ClientConfig {
     /// Send raised-cosine audio CW ID (<=20 WPM) after QSO disconnect and on 10-min periodic ID expiry.
     #[serde(default = "default_true")]
     pub cw_id_enabled: bool,
+    /// Active regional bandplan & regulatory profile ID (e.g. `us-fcc`, `uk-rsgb`, `iaru-r1`).
+    #[serde(default = "default_bandplan_profile_id")]
+    pub bandplan_profile_id: String,
+    /// Hard-enforce voluntary `bandplan` segment bandwidth limits in addition to statutory `legal` rules.
+    #[serde(default)]
+    pub enforce_bandplan: bool,
+    /// Automatically switch session narrow/wide mode when picking a calling preset marked Narrow/Wide.
+    #[serde(default = "default_true")]
+    pub auto_narrow_on_preset: bool,
 
     // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
@@ -257,6 +266,9 @@ impl Default for ClientConfig {
             narrow_slots_enabled: false,
             monitor_dgrams: true,
             cw_id_enabled: true,
+            bandplan_profile_id: default_bandplan_profile_id(),
+            enforce_bandplan: false,
+            auto_narrow_on_preset: true,
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
@@ -307,6 +319,10 @@ fn default_busy_sensitivity() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_bandplan_profile_id() -> String {
+    ohf_proto::DEFAULT_PROFILE_ID.to_owned()
 }
 
 /// Longest auto-expire accepted in Setup (24 hours).

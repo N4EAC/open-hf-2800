@@ -123,7 +123,7 @@ Choose your PTT driver:
   - **Callsign pill** (plus a purple `[profile]` pill if launched with `--profile`).
   - **Daemon pill:** Green `LOCAL :<api>/:<ohft>` or `REMOTE :<api>`, yellow `STARTING...`, red `ERROR` (hover for details), or `OFFLINE`, paired with **Start / Stop**.
   - **Dial Frequency:** Live yellow CAT readout (`14.1150 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
-  - **Compact Band QSY Dropdown (`160m`–`6m`):** One-click calling presets for `160m`, `80m`, `60m Ch 1–5` (US 2.8 kHz USB channels), `40m`, `30m N`, `20m`, `17m`, `15m`, `12m`, `10m`, and `6m` — tunes your rig via CAT when live CAT is connected, or updates the logged/manual dial frequency otherwise, while keeping the Top HUD uncrowded on narrow windows.
+  - **Compact Band QSY Dropdown (Profile-Aware):** One-click Wide (`2.7`/`2.8 kHz`) and Narrow (`500 Hz`) calling presets driven by your active **Bandplan Profile** (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`, or custom/imported `.toml` profiles configured in **Setup → Bandplan Profile**). Selecting a 500 Hz preset automatically switches the session to 500 Hz Narrow mode (when enabled); tuning into a voluntary 500 Hz bandplan segment while in Wide mode surfaces a non-blocking **`BANDPLAN: ≤500 Hz`** pill with a one-click **`Switch to 500 Hz Narrow`** button (or enable strict enforcement in Setup / `--enforce-bandplan`).
   - **`Report` button & `Logs` toggle (far right):** **Report** opens the 1-click Diagnostics & Feedback dialog (exports a privacy-safe `ohf-report-*.zip` bundle containing `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional failed-burst WAVs, with buttons to open a pre-filled GitHub Issue, open your email client, or copy a plain-text summary). **Logs** toggles the live bottom daemon diagnostics drawer.
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
@@ -314,7 +314,8 @@ Press **`2`** in `[NORMAL]` mode to switch to **Rapid QSO**, designed for fast o
   - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
   - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
   - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
-  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 40m`, `/qsy +5`), `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 80m`, `/qsy 80m n`, `/qsy +5`), `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`
   - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
   - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)
   - Updates: `/update` (check GitHub Releases), `/update-install` (install a release found by `/update`)

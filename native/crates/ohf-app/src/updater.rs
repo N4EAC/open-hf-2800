@@ -742,6 +742,18 @@ fn configure_hidden_command(cmd: &mut Command) {
 fn configure_hidden_command(_cmd: &mut Command) {}
 
 fn curl_get_bytes(url: &str, timeout_sec: u32) -> Result<Vec<u8>, String> {
+    curl_get_bytes_with_accept(url, timeout_sec, Some("application/vnd.github+json"))
+}
+
+pub(crate) fn curl_get_bytes_plain(url: &str, timeout_sec: u32) -> Result<Vec<u8>, String> {
+    curl_get_bytes_with_accept(url, timeout_sec, None)
+}
+
+fn curl_get_bytes_with_accept(
+    url: &str,
+    timeout_sec: u32,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let curl = find_curl_binary();
     let mut cmd = Command::new(&curl);
     cmd.args([
@@ -752,8 +764,11 @@ fn curl_get_bytes(url: &str, timeout_sec: u32) -> Result<Vec<u8>, String> {
         "10",
         "--max-time",
         &timeout_sec.to_string(),
-        "-H",
-        "Accept: application/vnd.github+json",
+    ]);
+    if let Some(a) = accept {
+        cmd.args(["-H", &format!("Accept: {a}")]);
+    }
+    cmd.args([
         "-H",
         &format!("User-Agent: open-hf-2800/{CURRENT_VERSION}"),
         url,

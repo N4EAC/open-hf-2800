@@ -27,6 +27,7 @@ pub enum UiFeature {
     DiagnosticsBundleExport,
     AutoUpdater,
     SafetyHotkeysAbortHoldId,
+    BandplanProfiles,
 }
 
 impl UiFeature {
@@ -50,6 +51,7 @@ impl UiFeature {
         Self::DiagnosticsBundleExport,
         Self::AutoUpdater,
         Self::SafetyHotkeysAbortHoldId,
+        Self::BandplanProfiles,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -73,6 +75,7 @@ impl UiFeature {
             Self::DiagnosticsBundleExport => "Diagnostics Bundle Export (.zip)",
             Self::AutoUpdater => "Release Update Check & One-Click Apply",
             Self::SafetyHotkeysAbortHoldId => "Global Safety Controls (Abort / TX Hold / ID Now)",
+            Self::BandplanProfiles => "Regional Bandplan Profiles & Verified Sync",
         }
     }
 }
@@ -163,7 +166,8 @@ mod tests {
                 | UiFeature::QslCardVisualPreview
                 | UiFeature::DiagnosticsBundleExport
                 | UiFeature::AutoUpdater
-                | UiFeature::SafetyHotkeysAbortHoldId => seen.contains(&f),
+                | UiFeature::SafetyHotkeysAbortHoldId
+                | UiFeature::BandplanProfiles => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

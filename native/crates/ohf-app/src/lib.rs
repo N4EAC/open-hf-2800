@@ -7,14 +7,23 @@ pub mod coaching;
 pub mod config;
 pub mod diagnostics;
 pub mod parity;
+pub mod profiles_sync;
 pub mod qsl;
 pub mod state;
 pub mod supervisor;
 pub mod updater;
 pub mod waterfall;
 
-pub use adif::{freq_to_band, parse_qsy_input_hz, QsoLogEntry, CALLING_BAND_PRESETS};
+pub use adif::{
+    freq_to_band, parse_qsy_input_for_profile, parse_qsy_input_hz, QsoLogEntry,
+    CALLING_BAND_PRESETS,
+};
 pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
+pub use profiles_sync::{
+    default_profiles_dir, parse_and_verify_manifest, sha256_hex, sync_verified_profiles_online,
+    sync_verified_profiles_with_fetcher, verify_sha256_hex, ProfileSyncState,
+    PROFILES_MANIFEST_URL, PROFILES_RAW_BASE_URL,
+};
 pub use coaching::{
     compute_passband_edges, if_rolloff_shape, summarize_channel_health, ChannelHealthSummary,
     CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
@@ -349,6 +358,10 @@ winlink_enabled = true
             peer_rx_snr_db: None,
             peer_rx_evm_db: None,
             peer_tx_gear: None,
+            profile_id: "us-fcc".into(),
+            profile_name: "United States (FCC Part 97)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -474,6 +487,10 @@ winlink_enabled = true
                 peer_rx_snr_db: None,
                 peer_rx_evm_db: None,
                 peer_tx_gear: None,
+                profile_id: "us-fcc".into(),
+                profile_name: "United States (FCC Part 97)".into(),
+                enforce_bandplan: false,
+                bandplan_advisory: None,
             }
         }
 
@@ -813,6 +830,10 @@ winlink_enabled = true
             peer_rx_snr_db: None,
             peer_rx_evm_db: None,
             peer_tx_gear: None,
+            profile_id: "us-fcc".into(),
+            profile_name: "United States (FCC Part 97)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
         };
         st.link_status = Some(ls);
 
@@ -855,5 +876,67 @@ winlink_enabled = true
         assert!(format_plain_summary(&st, &input, None).contains("Rig: (specify)"));
         assert!(!build_github_issue_url(&st, &input).contains("IC-7300"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_narrow_toggle_does_not_become_setup_narrow_lock() {
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        assert!(!ctrl.state.lock().unwrap().config.narrow_only);
+        ctrl.set_narrow_only_live(true);
+        let start = std::time::Instant::now();
+        while ctrl.state.lock().unwrap().last_notice.is_none()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Copy out and release the lock before asserting: a failed assert while holding it would
+        // poison the mutex and abort in AppController's Drop.
+        let (narrow_only, notice) = {
+            let st = ctrl.state.lock().unwrap();
+            (st.config.narrow_only, st.last_notice.clone().unwrap_or_default())
+        };
+        assert!(
+            !narrow_only,
+            "offline /narrow on must not set Setup's permanent narrow_only (=> --narrow-only hard lock)"
+        );
+        assert!(notice.contains("No modem connected"), "unexpected notice: {notice}");
+    }
+
+    #[test]
+    fn profile_sync_reloads_live_registry_and_pushes_updated_active_profile() {
+        use ohf_proto::{builtin_profile, ProfileRegistry, ProfileSource};
+
+        let root = std::env::temp_dir().join(format!("ohf_sync_apply_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = crate::state::AppState::new(ClientConfig::default(), None);
+        st.bandplan_registry = ProfileRegistry::load_from_dir(&root);
+        st.config.bandplan_profile_id = "uk-rsgb".into();
+
+        // While the sync ran: a custom profile was saved through the live registry...
+        let mut custom = builtin_profile("iaru-r1").unwrap();
+        custom.id = "my-club".into();
+        st.bandplan_registry.save_custom(&custom).unwrap();
+        // ...and the sync installed a newer uk-rsgb into verified/ on disk.
+        let mut uk = builtin_profile("uk-rsgb").unwrap();
+        uk.revision = "2099-01-01".into();
+        let mut other = ProfileRegistry::load_from_dir(&root);
+        other
+            .save_verified_toml("uk-rsgb", &uk.to_toml_pretty().unwrap())
+            .unwrap();
+
+        let push = st.apply_profile_sync_outcome(Ok((vec!["uk-rsgb".into()], 0)));
+        let (p, _enf) = push.expect("active profile updated by sync must be pushed to the daemon");
+        assert_eq!(p.revision, "2099-01-01");
+        assert_eq!(st.active_bandplan().source, ProfileSource::Verified);
+        assert!(st.bandplan_registry.get("my-club").is_some(), "custom saved during sync lost");
+
+        // Installing some other profile doesn't push.
+        assert!(st
+            .apply_profile_sync_outcome(Ok((vec!["iaru-r3".into()], 1)))
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

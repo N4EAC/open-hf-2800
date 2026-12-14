@@ -1,8 +1,13 @@
-//! US FCC Part 97 Regulatory Policy & Unattended-Station Enforcement (`v0.4.0-beta.9` parity).
+//! Regional Bandplan & Regulatory Policy Enforcement (`schema_version = 1`).
 //!
-//! Direct port of `modem/open_hf_l2/regulatory.py`.
+//! Generalizes the original US FCC Part 97 rules (`v0.4.0-beta.9`) to be driven by
+//! any validated [`BandplanProfile`], while keeping the legacy US Part 97 constants
+//! and [`evaluate_tx_policy`] entry point intact for backwards compatibility.
 
-use ohf_proto::{GearId, StreamId};
+use ohf_proto::{
+    default_profile, AdvisoryKind, BandplanAdvisory, BandplanProfile, EmissionMode,
+    EnforcementTier, GearId, SegmentDef, StreamId, UnattendedRule,
+};
 
 /// 47 CFR § 97.221(b) — US HF ACDS wide (>500 Hz, <=2.8 kHz) subbands (Hz).
 pub const ACDS_WIDE_HF_SEGMENTS_HZ: &[(f64, f64)] = &[
@@ -76,9 +81,28 @@ pub fn emission_bw_hz(gear: GearId) -> f64 {
     }
 }
 
+pub fn emission_bw_hz_for_profile(profile: &BandplanProfile, gear: GearId) -> f64 {
+    if gear.is_narrow() {
+        profile.rules.narrow_max_bw_hz as f64
+    } else {
+        profile.rules.wide_max_bw_hz as f64
+    }
+}
+
 pub fn rf_edges_hz(dial_hz: f64, carrier_hz: f64, gear: GearId) -> (f64, f64) {
     let center = dial_hz + carrier_hz;
     let half_bw = 0.5 * emission_bw_hz(gear);
+    (center - half_bw, center + half_bw)
+}
+
+pub fn rf_edges_hz_for_profile(
+    profile: &BandplanProfile,
+    dial_hz: f64,
+    carrier_hz: f64,
+    gear: GearId,
+) -> (f64, f64) {
+    let center = dial_hz + carrier_hz;
+    let half_bw = 0.5 * emission_bw_hz_for_profile(profile, gear);
     (center - half_bw, center + half_bw)
 }
 
@@ -92,6 +116,53 @@ fn overlaps_any(lo_hz: f64, hi_hz: f64, segments: &[(f64, f64)]) -> bool {
     segments
         .iter()
         .any(|&(seg_lo, seg_hi)| hi_hz > seg_lo && lo_hz < seg_hi)
+}
+
+/// Check whether `[lo_hz, hi_hz]` is wholly covered by the union of profile segments
+/// matching `pred` (merging adjacent/overlapping qualifying segments).
+fn covered_by_segments<F>(
+    profile: &BandplanProfile,
+    lo_hz: f64,
+    hi_hz: f64,
+    pred: F,
+) -> bool
+where
+    F: Fn(&SegmentDef) -> bool,
+{
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for band in &profile.bands {
+        if hi_hz < band.edges_hz[0] as f64 - 1.0 || lo_hz > band.edges_hz[1] as f64 + 1.0 {
+            continue;
+        }
+        for seg in &band.segments {
+            if !pred(seg) {
+                continue;
+            }
+            let s_lo = seg.lo_hz as f64;
+            let s_hi = seg.hi_hz as f64;
+            if s_hi >= lo_hz - 1.0 && s_lo <= hi_hz + 1.0 {
+                intervals.push((s_lo, s_hi));
+            }
+        }
+    }
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cur_lo = intervals[0].0;
+    let mut cur_hi = intervals[0].1;
+    for &(s_lo, s_hi) in &intervals[1..] {
+        if s_lo <= cur_hi + 1.0 {
+            cur_hi = cur_hi.max(s_hi);
+        } else {
+            if cur_lo <= lo_hz + 1.0 && cur_hi >= hi_hz - 1.0 {
+                return true;
+            }
+            cur_lo = s_lo;
+            cur_hi = s_hi;
+        }
+    }
+    cur_lo <= lo_hz + 1.0 && cur_hi >= hi_hz - 1.0
 }
 
 pub fn in_acds_wide_subband(dial_hz: f64, carrier_hz: f64, gear: GearId) -> bool {
@@ -143,11 +214,68 @@ pub fn in_hf_phone_no_data_segment(dial_hz: f64, carrier_hz: f64, gear: GearId) 
     overlaps_any(lo, hi, HF_PHONE_NO_DATA_SEGMENTS_HZ)
 }
 
+/// Profile-driven unattended wide-subband check.
+pub fn in_profile_acds_wide(
+    profile: &BandplanProfile,
+    dial_hz: f64,
+    carrier_hz: f64,
+    gear: GearId,
+) -> bool {
+    let (lo, hi) = rf_edges_hz_for_profile(profile, dial_hz, carrier_hz, gear);
+    if let Some(vhf) = profile.rules.unattended_vhf_above_hz {
+        if lo >= vhf as f64 {
+            return true;
+        }
+    }
+    covered_by_segments(profile, lo, hi, |s| s.unattended == UnattendedRule::Wide)
+}
+
+/// Profile-driven unattended narrow interrogation-subband check.
+pub fn in_profile_acds_narrow(
+    profile: &BandplanProfile,
+    dial_hz: f64,
+    carrier_hz: f64,
+    gear: GearId,
+) -> bool {
+    if !gear.is_narrow() {
+        return false;
+    }
+    let (lo, hi) = rf_edges_hz_for_profile(profile, dial_hz, carrier_hz, gear);
+    if let Some(vhf) = profile.rules.unattended_vhf_above_hz {
+        if lo >= vhf as f64 {
+            return true;
+        }
+    }
+    covered_by_segments(profile, lo, hi, |s| {
+        matches!(
+            s.unattended,
+            UnattendedRule::NarrowInterrogation | UnattendedRule::Wide
+        )
+    })
+}
+
+/// Profile-driven automatically controlled beacon subband check.
+pub fn in_profile_auto_beacon(
+    profile: &BandplanProfile,
+    dial_hz: f64,
+    carrier_hz: f64,
+    gear: GearId,
+) -> bool {
+    let (lo, hi) = rf_edges_hz_for_profile(profile, dial_hz, carrier_hz, gear);
+    if let Some(vhf) = profile.rules.unattended_vhf_above_hz {
+        if lo >= vhf as f64 {
+            return true;
+        }
+    }
+    covered_by_segments(profile, lo, hi, |s| s.auto_beacon)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxPolicyDecision {
     pub allowed: bool,
     pub reason: String,
     pub force_narrow: bool,
+    pub advisory: Option<BandplanAdvisory>,
 }
 
 impl TxPolicyDecision {
@@ -156,6 +284,16 @@ impl TxPolicyDecision {
             allowed: true,
             reason: String::new(),
             force_narrow,
+            advisory: None,
+        }
+    }
+
+    pub fn allow_with_advisory(force_narrow: bool, advisory: Option<BandplanAdvisory>) -> Self {
+        Self {
+            allowed: true,
+            reason: String::new(),
+            force_narrow,
+            advisory,
         }
     }
 
@@ -164,6 +302,7 @@ impl TxPolicyDecision {
             allowed: false,
             reason: reason.into(),
             force_narrow,
+            advisory: None,
         }
     }
 }
@@ -181,95 +320,309 @@ pub struct TxPolicyInput<'a> {
     pub is_interrogation_reply: bool,
 }
 
-/// Check whether a proposed transmission complies with `--narrow-only`, `--unattended`, and § 97.305(c).
-pub fn evaluate_tx_policy(inp: TxPolicyInput<'_>) -> TxPolicyDecision {
+/// Whether `seg` authorizes `mode`. Image streams are sent as ordinary modem data frames,
+/// so a data segment authorizes them too (matching the pre-profile US rules and Python's
+/// `regulatory.py`, which never mode-checked StreamID.IMAGE); phone/image segments list
+/// `image` explicitly.
+fn segment_allows_mode(seg: &SegmentDef, mode: EmissionMode) -> bool {
+    seg.modes.contains(&mode)
+        || (mode == EmissionMode::Image && seg.modes.contains(&EmissionMode::Data))
+}
+
+fn should_hard_block(tier: EnforcementTier, enforce_bandplan: bool) -> bool {
+    tier == EnforcementTier::Legal || enforce_bandplan
+}
+
+fn profile_has_legal_voice_restrictions(profile: &BandplanProfile) -> bool {
+    profile.bands.iter().any(|b| {
+        b.segments.iter().any(|s| {
+            s.effective_mode_enforcement() == EnforcementTier::Legal
+                && !s.modes.contains(&EmissionMode::Voice)
+        })
+    })
+}
+
+/// Evaluate the non-blocking bandplan coaching advisory for the operator's current dial frequency and mode.
+pub fn evaluate_bandplan_advisory(
+    profile: &BandplanProfile,
+    dial_hz: Option<f64>,
+    carrier_hz: f64,
+    narrow_only: bool,
+) -> Option<BandplanAdvisory> {
+    let dial = dial_hz.filter(|&f| f.is_finite() && f > 0.0)?;
+    let probe_gear = if narrow_only { GearId::N1 } else { GearId::G2 };
+    let dec = evaluate_tx_policy_with_profile(
+        profile,
+        false,
+        TxPolicyInput {
+            unattended: false,
+            narrow_locked: false,
+            dial_hz: Some(dial),
+            has_live_cat: true,
+            gear: probe_gear,
+            carrier_hz,
+            tx_kind: "data",
+            stream_id: Some(StreamId::Chat as u8),
+            is_interrogation_reply: false,
+        },
+    );
+    if dec.allowed {
+        dec.advisory
+    } else {
+        // Also surface legal blocks as an advisory banner so operators see immediately why TX won't fire here.
+        let band = profile
+            .band_for_freq(dial)
+            .map(|b| b.band.clone())
+            .unwrap_or_default();
+        Some(BandplanAdvisory {
+            kind: AdvisoryKind::ModeOrChannel,
+            band,
+            max_bw_hz: if dec.force_narrow {
+                profile.rules.narrow_max_bw_hz
+            } else {
+                0
+            },
+            message: dec.reason,
+        })
+    }
+}
+
+/// Check whether a proposed transmission complies with `--narrow-only`, `--unattended`,
+/// and the active [`BandplanProfile`].
+pub fn evaluate_tx_policy_with_profile(
+    profile: &BandplanProfile,
+    enforce_bandplan: bool,
+    inp: TxPolicyInput<'_>,
+) -> TxPolicyDecision {
     let narrow = inp.gear.is_narrow();
+    let mut advisory: Option<BandplanAdvisory> = None;
 
     // 1. Hard --narrow-only lock
     if inp.narrow_locked && !narrow {
         return TxPolicyDecision::block(
             format!(
-                "Wide gear {} blocked: --narrow-only ceiling is locked (<=500 Hz).",
-                inp.gear.as_str()
+                "Wide gear {} blocked: --narrow-only ceiling is locked (<={} Hz).",
+                inp.gear.as_str(),
+                profile.rules.narrow_max_bw_hz
             ),
             true,
         );
     }
 
-    // 2. Emission-type subband separation (§ 97.305(c)): VOICE vs RTTY/Data
     let is_voice = inp.stream_id == Some(StreamId::Voice as u8);
     let is_image = inp.stream_id == Some(StreamId::Image as u8);
+    let req_mode = if is_voice {
+        EmissionMode::Voice
+    } else if is_image {
+        EmissionMode::Image
+    } else {
+        EmissionMode::Data
+    };
+
+    // 2. Voice restrictions when unattended or dial frequency is unknown
     if is_voice {
         if inp.unattended {
             return TxPolicyDecision::block(
-                "StreamID.VOICE (phone emission) is blocked in --unattended ACDS mode (§ 97.221 / § 97.305(c)).",
+                "StreamID.VOICE (phone emission) is blocked in --unattended mode.",
                 false,
             );
         }
-        let Some(dial) = inp.dial_hz.filter(|&f| f > 0.0) else {
-            return TxPolicyDecision::block(
-                "StreamID.VOICE (phone emission) blocked: dial frequency is unknown (configure CAT or --freq-hz in an authorized phone segment per § 97.305(c)).",
-                false,
-            );
-        };
-        if in_hf_data_no_phone_segment(dial, inp.carrier_hz, inp.gear) {
+        if inp.dial_hz.filter(|&f| f > 0.0).is_none()
+            && profile_has_legal_voice_restrictions(profile)
+        {
             return TxPolicyDecision::block(
                 format!(
-                    "StreamID.VOICE (phone emission) blocked at {:.4} MHz: HF RTTY/data segment does not authorize phone (§ 97.305(c)).",
-                    dial / 1e6
+                    "StreamID.VOICE (phone emission) blocked under {}: dial frequency is unknown (configure CAT or --freq-hz in an authorized phone segment).",
+                    profile.name
                 ),
                 false,
             );
         }
-    } else if !is_image {
-        if let Some(dial) = inp.dial_hz.filter(|&f| f > 0.0) {
-            if in_hf_phone_no_data_segment(dial, inp.carrier_hz, inp.gear) {
-                return TxPolicyDecision::block(
-                    format!(
-                        "Data emission ({}) blocked at {:.4} MHz: US HF phone/image subband does not authorize RTTY/data emissions (§ 97.305(c)).",
+    }
+
+    // 3. Band, channelized allocation, and segment evaluation (when dial frequency is known)
+    if let Some(dial) = inp.dial_hz.filter(|&f| f.is_finite() && f > 0.0) {
+        let bw_hz = emission_bw_hz_for_profile(profile, inp.gear);
+        let (lo, hi) = rf_edges_hz_for_profile(profile, dial, inp.carrier_hz, inp.gear);
+
+        for band in &profile.bands {
+            let b_lo = band.edges_hz[0] as f64;
+            let b_hi = band.edges_hz[1] as f64;
+            let in_band = (dial >= b_lo && dial <= b_hi) || (hi > b_lo && lo < b_hi);
+            if !in_band {
+                continue;
+            }
+
+            // 3a. Channelized band containment (e.g. US 60m § 97.303(h), UK 60m Ofcom bandlets)
+            if !band.channels.is_empty() {
+                let in_channel = band
+                    .channels
+                    .iter()
+                    .any(|ch| lo >= (ch.lo_hz as f64 - 10.0) && hi <= (ch.hi_hz as f64 + 10.0));
+                if !in_channel {
+                    let msg = if band.channel_note.is_empty() {
+                        format!(
+                            "{} emission ({}) at {:.4} MHz falls outside authorized {} channels ({}).",
+                            band.band,
+                            inp.tx_kind,
+                            dial / 1e6,
+                            band.band,
+                            profile.name
+                        )
+                    } else {
+                        format!(
+                            "{} emission ({}) blocked at {:.4} MHz: {}",
+                            band.band,
+                            inp.tx_kind,
+                            dial / 1e6,
+                            band.channel_note
+                        )
+                    };
+                    if should_hard_block(band.channel_enforcement, enforce_bandplan) {
+                        return TxPolicyDecision::block(msg, false);
+                    } else if advisory.is_none() {
+                        advisory = Some(BandplanAdvisory {
+                            kind: AdvisoryKind::ModeOrChannel,
+                            band: band.band.clone(),
+                            max_bw_hz: 0,
+                            message: msg,
+                        });
+                    }
+                }
+            }
+
+            // 3b. Overlapping segments inside this band
+            for seg in &band.segments {
+                let s_lo = seg.lo_hz as f64;
+                let s_hi = seg.hi_hz as f64;
+                if !(hi > s_lo && lo < s_hi) {
+                    continue;
+                }
+
+                // Keep-out / CW-only segment (`max_bw_hz == 0`)
+                if seg.max_bw_hz == 0 {
+                    let note = if seg.note.is_empty() {
+                        format!(
+                            "{} {:.3}–{:.3} MHz is a CW/beacon keep-out segment ({})",
+                            band.band,
+                            s_lo / 1e6,
+                            s_hi / 1e6,
+                            profile.name
+                        )
+                    } else {
+                        seg.note.clone()
+                    };
+                    let msg = format!(
+                        "Emission ({}) at {:.4} MHz: {}",
                         inp.tx_kind,
-                        dial / 1e6
-                    ),
-                    false,
-                );
+                        dial / 1e6,
+                        note
+                    );
+                    if should_hard_block(seg.enforcement, enforce_bandplan) {
+                        return TxPolicyDecision::block(msg, false);
+                    }
+                    advisory = Some(BandplanAdvisory {
+                        kind: AdvisoryKind::Keepout,
+                        band: band.band.clone(),
+                        max_bw_hz: 0,
+                        message: note,
+                    });
+                    continue;
+                }
+
+                // Emission mode mismatch (e.g. Data in US phone-only segment, or Voice in data-only segment)
+                if !seg.modes.is_empty() && !segment_allows_mode(seg, req_mode) {
+                    let mode_tier = seg.effective_mode_enforcement();
+                    let note = if seg.note.is_empty() {
+                        format!(
+                            "{:?} emission is not authorized in {} {:.3}–{:.3} MHz ({})",
+                            req_mode,
+                            band.band,
+                            s_lo / 1e6,
+                            s_hi / 1e6,
+                            profile.name
+                        )
+                    } else {
+                        seg.note.clone()
+                    };
+                    let msg = format!(
+                        "{} ({}) blocked at {:.4} MHz: {}",
+                        if is_voice {
+                            "StreamID.VOICE (phone emission)"
+                        } else {
+                            "Data emission"
+                        },
+                        inp.tx_kind,
+                        dial / 1e6,
+                        note
+                    );
+                    if should_hard_block(mode_tier, enforce_bandplan) {
+                        return TxPolicyDecision::block(msg, false);
+                    }
+                    if advisory.is_none() {
+                        advisory = Some(BandplanAdvisory {
+                            kind: AdvisoryKind::ModeOrChannel,
+                            band: band.band.clone(),
+                            max_bw_hz: seg.max_bw_hz,
+                            message: note,
+                        });
+                    }
+                    continue;
+                }
+
+                // Bandwidth cap check (e.g. Wide 2.7/2.8 kHz in a 500 Hz narrowband segment)
+                if bw_hz > seg.max_bw_hz as f64 + 10.0 {
+                    let can_fit_narrow =
+                        (profile.rules.narrow_max_bw_hz as f64) <= (seg.max_bw_hz as f64 + 10.0);
+                    let note = if seg.note.is_empty() {
+                        format!(
+                            "{} bandplan limits {:.3}–{:.3} MHz to ≤{} Hz (switch to 500 Hz Narrow Only)",
+                            profile.name,
+                            s_lo / 1e6,
+                            s_hi / 1e6,
+                            seg.max_bw_hz
+                        )
+                    } else {
+                        seg.note.clone()
+                    };
+                    if should_hard_block(seg.enforcement, enforce_bandplan) {
+                        return TxPolicyDecision::block(
+                            format!(
+                                "Wide gear {} ({:.0} Hz) blocked at {:.4} MHz: {}",
+                                inp.gear.as_str(),
+                                bw_hz,
+                                dial / 1e6,
+                                note
+                            ),
+                            can_fit_narrow,
+                        );
+                    }
+                    // Advisory: SuggestNarrow takes precedence over softer ModeOrChannel, yields to Keepout
+                    let replace = match &advisory {
+                        None => true,
+                        Some(existing) => existing.kind != AdvisoryKind::Keepout,
+                    };
+                    if replace {
+                        advisory = Some(BandplanAdvisory {
+                            kind: AdvisoryKind::SuggestNarrow,
+                            band: band.band.clone(),
+                            max_bw_hz: seg.max_bw_hz,
+                            message: note,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // 2b. US 6m CW-only segment (50.000-50.100 MHz) & 60m channelized 2.8 kHz enforcement (§ 97.303(h))
-    if let Some(dial) = inp.dial_hz.filter(|&f| f > 0.0) {
-        if in_6m_cw_only_segment(dial, inp.carrier_hz, inp.gear) {
-            return TxPolicyDecision::block(
-                format!(
-                    "Emission ({}) blocked at {:.4} MHz: 50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.320 MHz).",
-                    inp.tx_kind,
-                    dial / 1e6
-                ),
-                false,
-            );
-        }
-        if (5_300_000.0..=5_410_000.0).contains(&dial)
-            && !in_us_60m_channel(dial, inp.carrier_hz, inp.gear)
-        {
-            return TxPolicyDecision::block(
-                format!(
-                    "60m emission ({}) blocked at {:.4} MHz: must stay inside one of the five 2.8 kHz US 60m channels (§ 97.303(h); USB dial 5.3305, 5.3465, 5.3570, 5.3715, or 5.4035 MHz).",
-                    inp.tx_kind,
-                    dial / 1e6
-                ),
-                false,
-            );
-        }
-    }
-
-    // 3. Attended / local-control mode
+    // 4. Attended / local-control mode
     if !inp.unattended {
-        return TxPolicyDecision::allow(false);
+        return TxPolicyDecision::allow_with_advisory(false, advisory);
     }
 
-    // 4. Unattended mode (--unattended): live CAT dial frequency is mandatory
+    // 5. Unattended mode (--unattended): live CAT dial frequency
     let dial = match inp.dial_hz {
-        Some(f) if inp.has_live_cat && f > 0.0 => f,
+        Some(f) if (!profile.rules.unattended_requires_cat || inp.has_live_cat) && f > 0.0 => f,
         _ => {
             return TxPolicyDecision::block(
                 "TX blocked in --unattended mode: live CAT dial frequency is unknown or stale.",
@@ -278,41 +631,45 @@ pub fn evaluate_tx_policy(inp: TxPolicyInput<'_>) -> TxPolicyDecision {
         }
     };
 
-    // 5. Unattended beacons -> § 97.203(d) (28.200-28.300 MHz only on HF)
+    // 6. Unattended beacons
     if inp.tx_kind == "beacon" {
-        if !in_auto_beacon_subband(dial, inp.carrier_hz, inp.gear) {
+        if !in_profile_auto_beacon(profile, dial, inp.carrier_hz, inp.gear) {
             return TxPolicyDecision::block(
                 format!(
-                    "Unattended beacon blocked at {:.4} MHz: 47 CFR § 97.203(d) restricts automatically controlled HF beacons to 28.200–28.300 MHz.",
-                    dial / 1e6
+                    "Unattended beacon blocked at {:.4} MHz under {}: outside authorized automatically controlled beacon subbands.",
+                    dial / 1e6,
+                    profile.name
                 ),
                 false,
             );
         }
-        return TxPolicyDecision::allow(false);
+        return TxPolicyDecision::allow_with_advisory(false, advisory);
     }
 
-    // 6. Inside § 97.221(b) ACDS wide subbands
-    if in_acds_wide_subband(dial, inp.carrier_hz, inp.gear) {
-        return TxPolicyDecision::allow(false);
+    // 7. Inside unattended wide subbands
+    if in_profile_acds_wide(profile, dial, inp.carrier_hz, inp.gear) {
+        return TxPolicyDecision::allow_with_advisory(false, advisory);
     }
 
-    // 7. Outside § 97.221(b) -> § 97.221(c)(2): <= 500 Hz ONLY, and ONLY on interrogation
+    // 8. Outside unattended wide subbands -> narrow interrogation-only check
     if !narrow {
         return TxPolicyDecision::block(
             format!(
-                "Wide gear {} blocked at {:.4} MHz in --unattended mode: outside § 97.221(b) ACDS wide subbands, bandwidth is capped at 500 Hz (§ 97.221(c)(2)).",
+                "Wide gear {} blocked at {:.4} MHz in --unattended mode under {}: outside wide unattended subbands, bandwidth is capped at {} Hz.",
                 inp.gear.as_str(),
-                dial / 1e6
+                dial / 1e6,
+                profile.name,
+                profile.rules.narrow_max_bw_hz
             ),
             true,
         );
     }
-    if !in_acds_narrow_subband(dial, inp.carrier_hz, inp.gear) {
+    if !in_profile_acds_narrow(profile, dial, inp.carrier_hz, inp.gear) {
         return TxPolicyDecision::block(
             format!(
-                "Unattended TX blocked at {:.4} MHz: outside US HF RTTY/data subbands authorized under § 97.221.",
-                dial / 1e6
+                "Unattended TX blocked at {:.4} MHz under {}: outside authorized unattended data subbands.",
+                dial / 1e6,
+                profile.name
             ),
             true,
         );
@@ -320,13 +677,20 @@ pub fn evaluate_tx_policy(inp: TxPolicyInput<'_>) -> TxPolicyDecision {
     if !inp.is_interrogation_reply {
         return TxPolicyDecision::block(
             format!(
-                "Unsolicited unattended TX ({}) blocked at {:.4} MHz: outside § 97.221(b), § 97.221(c)(2) permits transmitting only when responding to interrogation.",
+                "Unsolicited unattended TX ({}) blocked at {:.4} MHz under {}: outside wide unattended subbands, transmitting is permitted only when responding to interrogation.",
                 inp.tx_kind,
-                dial / 1e6
+                dial / 1e6,
+                profile.name
             ),
             true,
         );
     }
 
-    TxPolicyDecision::allow(true)
+    TxPolicyDecision::allow_with_advisory(true, advisory)
+}
+
+/// Legacy US FCC Part 97 policy evaluator (delegates to the built-in `us-fcc` profile).
+pub fn evaluate_tx_policy(inp: TxPolicyInput<'_>) -> TxPolicyDecision {
+    let us = default_profile();
+    evaluate_tx_policy_with_profile(&us, false, inp)
 }

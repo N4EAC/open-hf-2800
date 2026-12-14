@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ohf_app::{
-    AppController, ClientConfig, DaemonMode, DiagnosticReportInput,
-    PttKind, QsoLogEntry, ReportKind, UpdateState, CALLING_BAND_PRESETS,
+    AppController, ClientConfig, DaemonMode, DiagnosticReportInput, PttKind, QsoLogEntry,
+    ReportKind, UpdateState,
 };
 
 use crate::commands::{execute_input_line, export_diagnostics_unlocked, CommandOutcome};
@@ -98,6 +98,8 @@ pub enum SetupField {
     InitialGear,
     MaxGear,
     NarrowOnly,
+    BandplanProfile,
+    EnforceBandplan,
     NarrowSlotsEnabled,
     CwIdEnabled,
     WinlinkEnabled,
@@ -125,6 +127,8 @@ impl SetupField {
         Self::InitialGear,
         Self::MaxGear,
         Self::NarrowOnly,
+        Self::BandplanProfile,
+        Self::EnforceBandplan,
         Self::NarrowSlotsEnabled,
         Self::CwIdEnabled,
         Self::WinlinkEnabled,
@@ -152,6 +156,8 @@ impl SetupField {
             Self::InitialGear => "Initial Gear (Enter=cycle)",
             Self::MaxGear => "Max Gear (Enter=cycle)",
             Self::NarrowOnly => "Narrow 500 Hz Only (Enter=toggle)",
+            Self::BandplanProfile => "Bandplan Profile (Enter=cycle)",
+            Self::EnforceBandplan => "Enforce Bandplan Strict (Enter=toggle)",
             Self::NarrowSlotsEnabled => "Decode 4 Narrow Slots (Enter=toggle)",
             Self::CwIdEnabled => "CW ID Enabled (Enter=toggle)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
@@ -211,6 +217,8 @@ impl SetupField {
             Self::InitialGear => cfg.initial_gear.clone(),
             Self::MaxGear => cfg.max_gear.clone(),
             Self::NarrowOnly => yes_no(cfg.narrow_only).into(),
+            Self::BandplanProfile => cfg.bandplan_profile_id.clone(),
+            Self::EnforceBandplan => yes_no(cfg.enforce_bandplan).into(),
             Self::NarrowSlotsEnabled => yes_no(cfg.narrow_slots_enabled).into(),
             Self::CwIdEnabled => yes_no(cfg.cw_id_enabled).into(),
             Self::WinlinkEnabled => format!(
@@ -845,25 +853,37 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('f') => {
-                // Quick-cycle calling band presets via CAT QSY
-                let cur_hz = {
+                // Quick-cycle active profile's calling band presets via CAT QSY
+                let (cur_hz, presets) = {
                     let st = self.ctrl.state.lock().unwrap();
-                    st.link_status
+                    let cur = st
+                        .link_status
                         .as_ref()
                         .and_then(|ls| ls.dial_freq_hz)
-                        .unwrap_or(0.0)
+                        .unwrap_or(0.0);
+                    let list: Vec<(String, f64, ohf_proto::CallingMode)> = st
+                        .active_bandplan()
+                        .profile
+                        .all_calling_presets()
+                        .into_iter()
+                        .map(|(_, c)| (c.label.clone(), c.dial_hz as f64, c.mode))
+                        .collect();
+                    (cur, list)
                 };
-                let next_idx = CALLING_BAND_PRESETS
-                    .iter()
-                    .position(|(_, hz)| (hz - cur_hz).abs() < 25_000.0)
-                    .map(|i| (i + 1) % CALLING_BAND_PRESETS.len())
-                    .unwrap_or(2); // 20m default
-                let (label, hz) = CALLING_BAND_PRESETS[next_idx];
-                self.ctrl.set_freq_hz(hz);
-                self.set_notice(
-                    format!("QSY preset {label}: {:.4} MHz", hz / 1e6),
-                    false,
-                );
+                if !presets.is_empty() {
+                    let next_idx = presets
+                        .iter()
+                        .position(|(_, hz, _)| (hz - cur_hz).abs() < 2_000.0)
+                        .map(|i| (i + 1) % presets.len())
+                        .unwrap_or(0);
+                    let (label, hz, mode) = &presets[next_idx];
+                    self.ctrl.select_calling_preset(*hz, *mode);
+                    let tag = if mode.is_narrow() { "500 Hz" } else { "Wide" };
+                    self.set_notice(
+                        format!("QSY preset {label}: {:.4} MHz [{tag}]", hz / 1e6),
+                        false,
+                    );
+                }
                 true
             }
             KeyCode::PageUp => {
@@ -1012,6 +1032,29 @@ impl TuiApp {
             SetupField::NarrowOnly => {
                 st.config.narrow_only = !st.config.narrow_only;
                 self.setup_dirty = true;
+            }
+            SetupField::BandplanProfile => {
+                let ids: Vec<String> = st
+                    .bandplan_registry
+                    .list()
+                    .into_iter()
+                    .map(|e| e.profile.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    let idx = ids
+                        .iter()
+                        .position(|id| id == &st.config.bandplan_profile_id)
+                        .map(|i| (i + 1) % ids.len())
+                        .unwrap_or(0);
+                    let next_id = ids[idx].clone();
+                    drop(st);
+                    let _ = self.ctrl.set_bandplan_profile(&next_id);
+                }
+            }
+            SetupField::EnforceBandplan => {
+                let next = !st.config.enforce_bandplan;
+                drop(st);
+                self.ctrl.set_enforce_bandplan(next);
             }
             SetupField::NarrowSlotsEnabled => {
                 st.config.narrow_slots_enabled = !st.config.narrow_slots_enabled;

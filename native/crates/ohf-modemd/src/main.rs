@@ -19,13 +19,14 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser};
+use directories::ProjectDirs;
 use ohf_l2::{
-    busy_sensitivity_settings, evaluate_tx_policy, EngineConfig, FieldTrialLogger, L2RigBackend,
-    OpenHFLinkEngine, TxPolicyInput,
+    busy_sensitivity_settings, evaluate_tx_policy_with_profile, EngineConfig, FieldTrialLogger,
+    L2RigBackend, OpenHFLinkEngine, TxPolicyInput,
 };
 use ohf_phy::HarqPhyModem;
 use ohf_proto::telemetry::{state_flags, tag_flags};
-use ohf_proto::{GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+use ohf_proto::{resolve_profile_arg, GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 use ohf_rig::{
     find_rigctld, list_serial_ports, probe_audio_devices, read_wav_mono, replay_busy, CivPtt,
     FlrigPtt, KenwoodCatPtt, KenwoodPttMode, ManagedRigctld, PttDriver, RigctldPtt, SerialPin,
@@ -148,6 +149,10 @@ struct Cli {
     max_gear: String,
     #[arg(long)]
     narrow_only: bool,
+    #[arg(long, default_value = "us-fcc")]
+    profile: String,
+    #[arg(long)]
+    enforce_bandplan: bool,
     #[arg(long)]
     unattended: bool,
     #[arg(long)]
@@ -639,6 +644,23 @@ fn main() -> ExitCode {
         }
     };
 
+    let profiles_root = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800")
+        .map(|p| p.data_local_dir().join("profiles"));
+    let bandplan_profile = match resolve_profile_arg(&cli.profile, profiles_root.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[ohf-modemd] Invalid --profile {:?}: {e}", cli.profile);
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::from(2);
+        }
+    };
+    println!(
+        "[ohf-modemd] Bandplan profile: {} ({}, rev {}, enforce_bandplan={})",
+        bandplan_profile.id, bandplan_profile.name, bandplan_profile.revision, cli.enforce_bandplan
+    );
+
     // One-shot CLI `--calibrate-tx` mode
     if cli.calibrate_tx {
         if cli.unattended {
@@ -652,17 +674,21 @@ fn main() -> ExitCode {
         } else {
             GearId::G4
         };
-        let dec = evaluate_tx_policy(TxPolicyInput {
-            unattended: false,
-            narrow_locked: cli.narrow_only,
-            dial_hz: backend.get_dial_freq_hz(),
-            has_live_cat: backend.has_live_cat_freq(),
-            gear: cal_gear,
-            carrier_hz: USB_CARRIER_HZ as f64,
-            tx_kind: "dgram",
-            stream_id: None,
-            is_interrogation_reply: false,
-        });
+        let dec = evaluate_tx_policy_with_profile(
+            &bandplan_profile,
+            cli.enforce_bandplan,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked: cli.narrow_only,
+                dial_hz: backend.get_dial_freq_hz(),
+                has_live_cat: backend.has_live_cat_freq(),
+                gear: cal_gear,
+                carrier_hz: USB_CARRIER_HZ as f64,
+                tx_kind: "dgram",
+                stream_id: None,
+                is_interrogation_reply: false,
+            },
+        );
         if !dec.allowed {
             println!("[ohf-modemd] REFUSED --calibrate-tx: {}", dec.reason);
             return ExitCode::from(2);
@@ -757,6 +783,9 @@ fn main() -> ExitCode {
                     },
                 );
                 fields.insert("narrow_only".into(), json!(cli.narrow_only));
+                fields.insert("profile_id".into(), json!(bandplan_profile.id));
+                fields.insert("profile_revision".into(), json!(bandplan_profile.revision));
+                fields.insert("enforce_bandplan".into(), json!(cli.enforce_bandplan));
                 fields.insert("busy_sensitivity".into(), json!(busy_preset));
                 fields.insert("busy_threshold_offset_db".into(), json!(busy_extra));
                 // No CAT rig identity here: the first CAT poll hasn't run yet, so it would always be
@@ -823,6 +852,8 @@ fn main() -> ExitCode {
     ecfg.cw_id_enabled = cw_id_enabled;
     ecfg.cw_id_wpm = cli.cw_id_wpm;
     ecfg.cw_id_tone_hz = cli.cw_id_tone_hz;
+    ecfg.bandplan_profile = bandplan_profile;
+    ecfg.enforce_bandplan = cli.enforce_bandplan;
 
     let engine = match OpenHFLinkEngine::new(ecfg, Arc::clone(&backend), None, logger.clone()) {
         Ok(e) => Arc::new(e),
@@ -1173,6 +1204,8 @@ fn main() -> ExitCode {
         fields.insert("bytes_rx_app".into(), json!(st.bytes_rx_app));
         fields.insert("bytes_tx_wire".into(), json!(st.bytes_tx_wire));
         fields.insert("narrow_only".into(), json!(st.narrow_only));
+        fields.insert("profile_id".into(), json!(st.profile_id));
+        fields.insert("enforce_bandplan".into(), json!(st.enforce_bandplan));
         fields.insert("status".into(), json!(st));
         l.log_event("shutdown", fields);
     }
