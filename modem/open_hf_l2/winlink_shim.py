@@ -32,6 +32,11 @@ from .link_engine import OpenHFLinkEngine
 #: Longest accepted VARA control-port command line (shared with Rust `MAX_TNC_CTRL_LINE_BYTES` in winlink.rs).
 MAX_TNC_CTRL_LINE_BYTES = 4096
 
+#: Inbound scan-hold PENDING/CANCELPENDING timing constants (shared with Rust winlink.rs).
+RX_PENDING_ORPHAN_GRACE_SEC = 1.5
+RX_PENDING_MAX_HOLD_SEC = 15.0
+WATCH_POLL_INTERVAL_SEC = 0.025
+
 
 class WinlinkTncShim:
     """Dual-port TCP TNC bridge (Control + Raw B2F Data) riding on OpenHFLinkEngine Stream #5 (WINLINK)."""
@@ -58,6 +63,10 @@ class WinlinkTncShim:
         self._last_buffer_sent: int | None = None
         self._last_busy: bool = False
         self._last_state: str = engine.state
+        self._rx_pending: bool = False
+        self._rx_pending_since: float | None = None
+        self._rx_burst_cleared_at: float | None = None
+        self._rx_pending_suppressed_until_clear: bool = False
         self._last_snr_sent: float | None = None
         self._last_bps_sent: int | None = None
         self._pending_ping_seqs: set[int] = set()
@@ -74,12 +83,14 @@ class WinlinkTncShim:
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_ptt_change = engine.on_ptt_change
         self._prev_on_dgram_ack = engine.on_dgram_ack
+        self._prev_on_rx_burst_done = engine.on_rx_burst_done
 
         engine.on_stream_data = self._on_stream_data
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_ptt_change = self._on_ptt_change
         engine.on_dgram_ack = self._on_dgram_ack
+        engine.on_rx_burst_done = self._on_rx_burst_done
 
     @property
     def bound_ctrl_port(self) -> int:
@@ -146,13 +157,69 @@ class WinlinkTncShim:
             self._last_buffer_sent = unacked
             self._send_ctrl_line(f"BUFFER {unacked}")
 
+    def _poll_rx_pending_locked(self, burst_active: bool, tx_active: bool, now: float) -> str | None:
+        """Advance inbound scan-hold PENDING/CANCELPENDING state (mirrors Rust winlink.rs)."""
+        if not burst_active:
+            self._rx_pending_suppressed_until_clear = False
+        if not self._rx_pending:
+            if (
+                burst_active
+                and not tx_active
+                and not self._rx_pending_suppressed_until_clear
+                and self.listen_enabled
+                and self._last_state == "IDLE"
+            ):
+                self._rx_pending = True
+                self._rx_pending_since = now
+                self._rx_burst_cleared_at = None
+                return "PENDING"
+            return None
+        if self._last_state != "IDLE":
+            self._rx_pending = False
+            self._rx_pending_since = None
+            self._rx_burst_cleared_at = None
+            return None
+        if not self.listen_enabled:
+            self._rx_pending = False
+            self._rx_pending_since = None
+            self._rx_burst_cleared_at = None
+            return "CANCELPENDING"
+        if burst_active:
+            self._rx_burst_cleared_at = None
+            if self._rx_pending_since is not None and (now - self._rx_pending_since) >= RX_PENDING_MAX_HOLD_SEC:
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_pending_suppressed_until_clear = True
+                return "CANCELPENDING"
+            return None
+        if self._rx_burst_cleared_at is None:
+            self._rx_burst_cleared_at = now
+        if (now - self._rx_burst_cleared_at) >= RX_PENDING_ORPHAN_GRACE_SEC:
+            self._rx_pending = False
+            self._rx_pending_since = None
+            self._rx_burst_cleared_at = None
+            return "CANCELPENDING"
+        return None
+
     def _busy_watch_loop(self) -> None:
         while self._running:
-            time.sleep(0.10)
+            time.sleep(WATCH_POLL_INTERVAL_SEC)
+            if not self._running:
+                break
+            now = time.monotonic()
             busy = bool(self.engine.is_tx_held())
-            if busy != self._last_busy:
-                self._last_busy = busy
-                self._send_ctrl_line("BUSY ON" if busy else "BUSY OFF")
+            burst = bool(self.engine.is_burst_active())
+            tx_on = bool(self.engine.is_tx_active())
+            lines: list[str] = []
+            with self._lock:
+                if busy != self._last_busy:
+                    self._last_busy = busy
+                    lines.append("BUSY ON" if busy else "BUSY OFF")
+                pending_line = self._poll_rx_pending_locked(burst, tx_on, now)
+                if pending_line is not None:
+                    lines.append(pending_line)
+            for line in lines:
+                self._send_ctrl_line(line)
 
     def _keepalive_loop(self) -> None:
         """Emit VARA-style IAMALIVE keepalive every 60 s for Winlink Express / BPQ32 / VarAC."""
@@ -183,30 +250,63 @@ class WinlinkTncShim:
         if self._prev_on_ptt_change is not None:
             self._prev_on_ptt_change(on)
 
+    def _on_rx_burst_done(self) -> None:
+        burst_now = bool(self.engine.is_burst_active())
+        cancel = False
+        with self._lock:
+            if self._rx_pending and self._last_state == "IDLE" and not burst_now:
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_burst_cleared_at = None
+                cancel = True
+        if cancel:
+            self._send_ctrl_line("CANCELPENDING")
+        if self._prev_on_rx_burst_done is not None:
+            self._prev_on_rx_burst_done()
+
     def _on_state_change(self, state: str, peer: str | None) -> None:
-        prev = self._last_state
-        self._last_state = state
-        if state == "CONNECTING":
-            self._send_ctrl_line("PENDING")
-        elif state == "CONNECTED" and peer:
-            local = (
-                self.engine.active_called_addr.format()
-                if self.engine.active_called_addr is not None
-                else self.engine.local_addr.format()
-            )
-            # VARA/Pat convention: CONNECTED <caller> <callee> <bw>
-            if self.engine.connect_originator == "remote":
-                caller, callee = peer, local
-            else:
-                caller, callee = local, peer
-            self._last_buffer_sent = None
-            self._send_ctrl_line(f"CONNECTED {caller} {callee} {self.bw_mode}")
+        lines: list[str] = []
+        emit_buf = False
+        with self._lock:
+            prev = self._last_state
+            self._last_state = state
+            if state == "CONNECTING":
+                was_rx_pending = self._rx_pending
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_burst_cleared_at = None
+                if not was_rx_pending:
+                    lines.append("PENDING")
+            elif state == "CONNECTED" and peer:
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_burst_cleared_at = None
+                local = (
+                    self.engine.active_called_addr.format()
+                    if self.engine.active_called_addr is not None
+                    else self.engine.local_addr.format()
+                )
+                # VARA/Pat convention: CONNECTED <caller> <callee> <bw>
+                if self.engine.connect_originator == "remote":
+                    caller, callee = peer, local
+                else:
+                    caller, callee = local, peer
+                self._last_buffer_sent = None
+                lines.append(f"CONNECTED {caller} {callee} {self.bw_mode}")
+                emit_buf = True
+            elif state == "IDLE":
+                self._last_buffer_sent = None
+                was_rx_pending = self._rx_pending
+                self._rx_pending = False
+                self._rx_pending_since = None
+                self._rx_burst_cleared_at = None
+                if prev == "CONNECTING" or was_rx_pending:
+                    lines.append("CANCELPENDING")
+                lines.append("DISCONNECTED")
+        for line in lines:
+            self._send_ctrl_line(line)
+        if emit_buf:
             self._emit_buffer(force=True)
-        elif state == "IDLE":
-            self._last_buffer_sent = None
-            if prev == "CONNECTING":
-                self._send_ctrl_line("CANCELPENDING")
-            self._send_ctrl_line("DISCONNECTED")
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 
@@ -327,11 +427,20 @@ class WinlinkTncShim:
             return (f"REGISTERED {self.engine.local_addr.format()}", None)
         if cmd == "LISTEN":
             arg = parts[1].upper() if len(parts) >= 2 else "ON"
-            self.listen_enabled = (arg != "OFF")
-            self.engine.accept_inbound_connects = self.listen_enabled
+            en = (arg != "OFF")
+            cancel_pending = False
+            with self._lock:
+                self.listen_enabled = en
+                if not en and self._rx_pending:
+                    self._rx_pending = False
+                    self._rx_pending_since = None
+                    self._rx_burst_cleared_at = None
+                    cancel_pending = True
+            self.engine.accept_inbound_connects = en
             if arg == "CQ":
                 self.engine.set_monitor_dgrams(True)
-            return ("OK", None)
+            post = (lambda: self._send_ctrl_line("CANCELPENDING")) if cancel_pending else None
+            return ("OK", post)
         if cmd == "COMPRESSION":
             arg = parts[1].upper() if len(parts) >= 2 else "FILES"
             self.compression_enabled = (arg != "OFF")

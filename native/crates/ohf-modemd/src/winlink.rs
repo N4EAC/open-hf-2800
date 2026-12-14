@@ -20,12 +20,28 @@ struct WinlinkState {
     last_buffer_sent: Option<u64>,
     last_busy: bool,
     last_state: String,
+    rx_pending: bool,
+    rx_pending_since: Option<Instant>,
+    rx_burst_cleared_at: Option<Instant>,
+    rx_pending_suppressed_until_clear: bool,
     last_snr_sent: Option<f64>,
     last_bps_sent: Option<u32>,
     pending_ping_seqs: HashSet<u16>,
     ctrl_clients: Vec<TcpStream>,
     data_clients: Vec<TcpStream>,
 }
+
+/// Grace period after `is_burst_active()` clears before the watcher emits a fallback
+/// `CANCELPENDING` in case the detector aborted/dropped a capture without delivering a packet
+/// to `on_rx_burst_done`. Must exceed worst-case burst decode latency.
+const RX_PENDING_ORPHAN_GRACE: Duration = Duration::from_millis(1500);
+
+/// Hard upper bound for an inbound `PENDING` scan hold so a stuck detector can never freeze
+/// an external scanner (e.g. BPQ `RIGCONTROL`) indefinitely.
+const RX_PENDING_MAX_HOLD: Duration = Duration::from_secs(15);
+
+/// Watcher poll period for `BUSY ON/OFF` and inbound burst `PENDING` detection.
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Longest accepted VARA control-port command line (shared with Python `MAX_TNC_CTRL_LINE_BYTES`).
 pub const MAX_TNC_CTRL_LINE_BYTES: usize = 4096;
@@ -65,6 +81,10 @@ impl WinlinkTncShim {
             last_buffer_sent: None,
             last_busy: false,
             last_state: engine.link_state().as_str().to_owned(),
+            rx_pending: false,
+            rx_pending_since: None,
+            rx_burst_cleared_at: None,
+            rx_pending_suppressed_until_clear: false,
             last_snr_sent: None,
             last_bps_sent: None,
             pending_ping_seqs: HashSet::new(),
@@ -81,6 +101,8 @@ impl WinlinkTncShim {
             let eng_status = Arc::clone(&engine);
             let st_ptt = Arc::clone(&state);
             let st_ack = Arc::clone(&state);
+            let st_rx_done = Arc::clone(&state);
+            let eng_rx_done = Arc::clone(&engine);
 
             engine.update_callbacks(|cbs| {
                 let prev_stream = cbs.on_stream_data.take();
@@ -101,8 +123,16 @@ impl WinlinkTncShim {
                         let mut st = st_state.lock().unwrap();
                         let prev = std::mem::replace(&mut st.last_state, new_state.to_owned());
                         if new_state == "CONNECTING" {
-                            lines.push("PENDING".to_owned());
+                            let was_rx_pending = std::mem::take(&mut st.rx_pending);
+                            st.rx_pending_since = None;
+                            st.rx_burst_cleared_at = None;
+                            if !was_rx_pending {
+                                lines.push("PENDING".to_owned());
+                            }
                         } else if new_state == "CONNECTED" {
+                            st.rx_pending = false;
+                            st.rx_pending_since = None;
+                            st.rx_burst_cleared_at = None;
                             if let Some(peer_s) = peer {
                                 let local = eng_state.active_called_callsign();
                                 let (caller, callee) = if eng_state.connect_originator() == "remote"
@@ -119,7 +149,10 @@ impl WinlinkTncShim {
                             }
                         } else if new_state == "IDLE" {
                             st.last_buffer_sent = None;
-                            if prev == "CONNECTING" {
+                            let was_rx_pending = std::mem::take(&mut st.rx_pending);
+                            st.rx_pending_since = None;
+                            st.rx_burst_cleared_at = None;
+                            if prev == "CONNECTING" || was_rx_pending {
                                 lines.push("CANCELPENDING".to_owned());
                             }
                             lines.push("DISCONNECTED".to_owned());
@@ -186,6 +219,28 @@ impl WinlinkTncShim {
                     }
                     if let Some(ref p) = prev_ack {
                         p(ack);
+                    }
+                }));
+
+                let prev_rx_done = cbs.on_rx_burst_done.take();
+                cbs.on_rx_burst_done = Some(Arc::new(move || {
+                    let burst_now = eng_rx_done.is_burst_active();
+                    let cancel = {
+                        let mut st = st_rx_done.lock().unwrap();
+                        if st.rx_pending && st.last_state == "IDLE" && !burst_now {
+                            st.rx_pending = false;
+                            st.rx_pending_since = None;
+                            st.rx_burst_cleared_at = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cancel {
+                        Self::send_ctrl_line(&st_rx_done, "CANCELPENDING");
+                    }
+                    if let Some(ref p) = prev_rx_done {
+                        p();
                     }
                 }));
             });
@@ -267,7 +322,7 @@ impl WinlinkTncShim {
             );
         }
 
-        // BUSY & IAMALIVE keepalive watcher thread
+        // BUSY, inbound PENDING/CANCELPENDING scan-hold, & IAMALIVE keepalive watcher thread
         {
             let eng = Arc::clone(&engine);
             let run = Arc::clone(&running);
@@ -278,22 +333,29 @@ impl WinlinkTncShim {
                     .spawn(move || {
                         let mut last_keepalive = Instant::now();
                         while run.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(100));
+                            thread::sleep(WATCH_POLL_INTERVAL);
                             if !run.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let now = Instant::now();
                             let busy = eng.is_tx_held();
-                            let changed = {
+                            let burst = eng.is_burst_active();
+                            let tx_on = eng.is_tx_active();
+                            let mut lines = Vec::new();
+                            {
                                 let mut g = st.lock().unwrap();
                                 if g.last_busy != busy {
                                     g.last_busy = busy;
-                                    true
-                                } else {
-                                    false
+                                    lines.push(if busy { "BUSY ON" } else { "BUSY OFF" });
                                 }
-                            };
-                            if changed {
-                                Self::send_ctrl_line(&st, if busy { "BUSY ON" } else { "BUSY OFF" });
+                                if let Some(pending_line) =
+                                    Self::poll_rx_pending_locked(&mut g, burst, tx_on, now)
+                                {
+                                    lines.push(pending_line);
+                                }
+                            }
+                            for line in lines {
+                                Self::send_ctrl_line(&st, line);
                             }
                             if last_keepalive.elapsed() >= Duration::from_secs(60) {
                                 last_keepalive = Instant::now();
@@ -326,6 +388,71 @@ impl WinlinkTncShim {
         let bytes = wire.as_bytes();
         let mut st = state.lock().unwrap();
         st.ctrl_clients.retain_mut(|c| c.write_all(bytes).is_ok());
+    }
+
+    /// Advance inbound scan-hold `PENDING` / `CANCELPENDING` state on each watcher tick.
+    ///
+    /// Emits `"PENDING"` as soon as an Open-HF preamble/burst capture becomes active while
+    /// `IDLE` and listening so scanning controllers (e.g. BPQ `RIGCONTROL`) pause on frequency
+    /// before the payload and callsign finish arriving. Normal release happens via
+    /// `on_state_change("CONNECTED", ...)` or `on_rx_burst_done()`; this method also enforces
+    /// an orphan grace window and hard max-hold cap so an external scanner can never wedge.
+    fn poll_rx_pending_locked(
+        st: &mut WinlinkState,
+        burst_active: bool,
+        tx_active: bool,
+        now: Instant,
+    ) -> Option<&'static str> {
+        if !burst_active {
+            st.rx_pending_suppressed_until_clear = false;
+        }
+        if !st.rx_pending {
+            if burst_active
+                && !tx_active
+                && !st.rx_pending_suppressed_until_clear
+                && st.listen_enabled
+                && st.last_state == "IDLE"
+            {
+                st.rx_pending = true;
+                st.rx_pending_since = Some(now);
+                st.rx_burst_cleared_at = None;
+                return Some("PENDING");
+            }
+            return None;
+        }
+        if st.last_state != "IDLE" {
+            st.rx_pending = false;
+            st.rx_pending_since = None;
+            st.rx_burst_cleared_at = None;
+            return None;
+        }
+        if !st.listen_enabled {
+            st.rx_pending = false;
+            st.rx_pending_since = None;
+            st.rx_burst_cleared_at = None;
+            return Some("CANCELPENDING");
+        }
+        if burst_active {
+            st.rx_burst_cleared_at = None;
+            if st
+                .rx_pending_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= RX_PENDING_MAX_HOLD)
+            {
+                st.rx_pending = false;
+                st.rx_pending_since = None;
+                st.rx_pending_suppressed_until_clear = true;
+                return Some("CANCELPENDING");
+            }
+            return None;
+        }
+        let cleared = *st.rx_burst_cleared_at.get_or_insert(now);
+        if now.saturating_duration_since(cleared) >= RX_PENDING_ORPHAN_GRACE {
+            st.rx_pending = false;
+            st.rx_pending_since = None;
+            st.rx_burst_cleared_at = None;
+            return Some("CANCELPENDING");
+        }
+        None
     }
 
     /// Drop this connection's writer clone from the broadcast list and close the socket (Python's `finally`):
@@ -417,12 +544,31 @@ impl WinlinkTncShim {
             "LISTEN" => {
                 let arg = parts.get(1).copied().unwrap_or("ON").to_ascii_uppercase();
                 let en = arg != "OFF";
-                state.lock().unwrap().listen_enabled = en;
+                let cancel_pending = {
+                    let mut g = state.lock().unwrap();
+                    g.listen_enabled = en;
+                    if !en && g.rx_pending {
+                        g.rx_pending = false;
+                        g.rx_pending_since = None;
+                        g.rx_burst_cleared_at = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 engine.set_accept_inbound_connects(en);
                 if arg == "CQ" {
                     engine.set_monitor_dgrams(true);
                 }
-                ("OK".into(), None)
+                let post: Option<Box<dyn FnOnce() + Send>> = if cancel_pending {
+                    let st_c = Arc::clone(state);
+                    Some(Box::new(move || {
+                        Self::send_ctrl_line(&st_c, "CANCELPENDING");
+                    }))
+                } else {
+                    None
+                };
+                ("OK".into(), post)
             }
             "COMPRESSION" => {
                 let arg = parts.get(1).copied().unwrap_or("FILES").to_ascii_uppercase();
@@ -611,6 +757,10 @@ mod tests {
             last_buffer_sent: None,
             last_busy: false,
             last_state: engine.link_state().as_str().to_owned(),
+            rx_pending: false,
+            rx_pending_since: None,
+            rx_burst_cleared_at: None,
+            rx_pending_suppressed_until_clear: false,
             last_snr_sent: None,
             last_bps_sent: None,
             pending_ping_seqs: HashSet::new(),
@@ -715,5 +865,224 @@ mod tests {
         assert_eq!(st.lock().unwrap().bw_mode, 500);
         assert!(eng.is_narrow_only());
         assert_eq!(WinlinkTncShim::exec_cmd("BW500", &eng, &st).0, "OK");
+    }
+
+    #[test]
+    fn rx_pending_state_machine_guards_and_timeouts() {
+        let (_eng, st) = make_winlink_fixture(false);
+        let t0 = Instant::now();
+        let mut g = st.lock().unwrap();
+
+        // Ignored while TX is active or LISTEN is OFF or not IDLE.
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, true, t0), None);
+        g.listen_enabled = false;
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t0), None);
+        g.listen_enabled = true;
+        g.last_state = "CONNECTED".to_owned();
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t0), None);
+        g.last_state = "IDLE".to_owned();
+
+        // Preamble lock while IDLE + LISTEN ON emits PENDING once.
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t0),
+            Some("PENDING")
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t0 + Duration::from_millis(50)),
+            None
+        );
+
+        // Hard max-hold cancels once and suppresses re-trigger until burst clears.
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t0 + RX_PENDING_MAX_HOLD),
+            Some("CANCELPENDING")
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(
+                &mut g,
+                true,
+                false,
+                t0 + RX_PENDING_MAX_HOLD + Duration::from_millis(50)
+            ),
+            None
+        );
+        // Clearing burst re-arms for the next burst.
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(
+                &mut g,
+                false,
+                false,
+                t0 + RX_PENDING_MAX_HOLD + Duration::from_millis(100)
+            ),
+            None
+        );
+        let t1 = t0 + RX_PENDING_MAX_HOLD + Duration::from_millis(200);
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(&mut g, true, false, t1),
+            Some("PENDING")
+        );
+
+        // Orphan grace window holds PENDING briefly after burst clears (waiting for decode),
+        // then emits fallback CANCELPENDING once RX_PENDING_ORPHAN_GRACE elapses.
+        let t_clear = t1 + Duration::from_millis(200);
+        assert_eq!(WinlinkTncShim::poll_rx_pending_locked(&mut g, false, false, t_clear), None);
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(
+                &mut g,
+                false,
+                false,
+                t_clear + Duration::from_millis(500)
+            ),
+            None
+        );
+        assert_eq!(
+            WinlinkTncShim::poll_rx_pending_locked(
+                &mut g,
+                false,
+                false,
+                t_clear + RX_PENDING_ORPHAN_GRACE
+            ),
+            Some("CANCELPENDING")
+        );
+    }
+
+    fn read_ctrl_lines_until(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        timeout: Duration,
+        mut pred: impl FnMut(&[String]) -> bool,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let deadline = Instant::now() + timeout;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut tmp = [0u8; 512];
+        while Instant::now() < deadline {
+            if pred(&lines) {
+                break;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    while let Some(idx) = buf.iter().position(|&b| b == b'\r' || b == b'\n') {
+                        let s = String::from_utf8_lossy(&buf[..idx]).trim().to_owned();
+                        buf.drain(..=idx);
+                        if !s.is_empty() {
+                            lines.push(s);
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn inbound_burst_emits_pending_and_cancelpending_or_connected_for_bpq_scanners() {
+        let hub = SimChannelHub::new();
+        let rig_a = hub.attach("NT7S");
+        let rig_b = hub.attach("W7AW-10");
+        let eng_a = Arc::new(OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a.clone(), None, None).unwrap());
+        let eng_b = Arc::new(OpenHFLinkEngine::new(EngineConfig::new("W7AW-10"), rig_b.clone(), None, None).unwrap());
+        eng_a.start();
+        eng_b.start();
+
+        let tnc_b = WinlinkTncShim::start(Arc::clone(&eng_b), "127.0.0.1", 0, 0).unwrap();
+        let mut ctrl = TcpStream::connect(("127.0.0.1", tnc_b.bound_ctrl_port())).unwrap();
+        let mut buf = Vec::new();
+        // Synchronize with the control-port accept loop so `ctrl_clients` is registered before
+        // toggling BUSY/burst flags (avoids racing `ohf-tnc-watch`'s 25 ms poll against the 50 ms accept sleep).
+        ctrl.write_all(b"VERSION\r").unwrap();
+        let ver = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x.starts_with("VERSION "))
+        });
+        assert!(ver.iter().any(|x| x.starts_with("VERSION ")), "expected VERSION reply, got {ver:?}");
+
+        // 1. Plain channel BUSY (non-protocol SSB/CW/QRM) emits BUSY ON, never PENDING.
+        rig_b.set_busy(true);
+        let ev1 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
+            l.iter().any(|x| x == "BUSY ON")
+        });
+        assert!(ev1.iter().any(|x| x == "BUSY ON"), "expected BUSY ON, got {ev1:?}");
+        assert!(!ev1.iter().any(|x| x == "PENDING"), "BUSY alone must not emit PENDING: {ev1:?}");
+        rig_b.set_busy(false);
+        let _ = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
+            l.iter().any(|x| x == "BUSY OFF")
+        });
+
+        // 2. Inbound burst that fails decode (corrupt/unaddressed) -> PENDING then CANCELPENDING (no DISCONNECTED).
+        rig_b.set_burst_active(true);
+        let ev2 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(1), |l| {
+            l.iter().any(|x| x == "PENDING")
+        });
+        assert!(ev2.iter().any(|x| x == "PENDING"), "expected inbound PENDING, got {ev2:?}");
+
+        rig_b.set_burst_active(false);
+        let noise_pkt = ohf_l2::RxBurstPacket::from_baseband(
+            vec![num_complex::Complex64::new(0.0, 0.0); 1920],
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        );
+        rig_b.inject_rx(noise_pkt);
+        let ev3 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x == "CANCELPENDING")
+        });
+        assert!(
+            ev3.iter().any(|x| x == "CANCELPENDING"),
+            "expected CANCELPENDING after undecodable inbound burst, got {ev3:?}"
+        );
+        assert!(
+            !ev3.iter().any(|x| x == "DISCONNECTED"),
+            "failed inbound burst must not emit DISCONNECTED: {ev3:?}"
+        );
+
+        // 3. LISTEN OFF while PENDING immediately emits OK + CANCELPENDING.
+        rig_b.set_burst_active(true);
+        let ev4 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
+            l.iter().any(|x| x == "PENDING")
+        });
+        assert!(ev4.iter().any(|x| x == "PENDING"), "expected PENDING before LISTEN OFF: {ev4:?}");
+        ctrl.write_all(b"LISTEN OFF\r").unwrap();
+        let ev5 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
+            l.iter().any(|x| x == "CANCELPENDING")
+        });
+        assert!(ev5.iter().any(|x| x == "OK"), "expected OK for LISTEN OFF: {ev5:?}");
+        assert!(ev5.iter().any(|x| x == "CANCELPENDING"), "expected CANCELPENDING on LISTEN OFF: {ev5:?}");
+        rig_b.set_burst_active(false);
+        ctrl.write_all(b"LISTEN ON\r").unwrap();
+        let _ = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(400), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+
+        // 4. Inbound preamble lock followed by a real CONNECT for us -> PENDING then CONNECTED (NO CANCELPENDING!).
+        rig_b.set_burst_active(true);
+        let ev6 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
+            l.iter().any(|x| x == "PENDING")
+        });
+        assert!(ev6.iter().any(|x| x == "PENDING"), "expected inbound PENDING before CONNECT: {ev6:?}");
+        rig_b.set_burst_active(false);
+        eng_a.connect("W7AW-10", None, None).unwrap();
+        let ev7 = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_secs(5), |l| {
+            l.iter().any(|x| x.starts_with("CONNECTED "))
+        });
+        assert!(
+            ev7.iter().any(|x| x == "CONNECTED NT7S W7AW-10 2750"),
+            "expected CONNECTED NT7S W7AW-10 2750, got {ev7:?}"
+        );
+        assert!(
+            !ev7.iter().any(|x| x == "CANCELPENDING"),
+            "successful inbound CONNECT must not emit CANCELPENDING: {ev7:?}"
+        );
+
+        drop(ctrl);
+        tnc_b.stop();
+        eng_a.stop();
+        eng_b.stop();
     }
 }

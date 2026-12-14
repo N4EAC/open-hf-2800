@@ -614,6 +614,106 @@ def test_kiss_control_frames_and_oversize_guard() -> None:
         kiss.stop()
 
 
+def test_tnc_inbound_burst_pending_and_cancelpending_for_bpq_scanners() -> None:
+    """Verify inbound Open-HF bursts emit PENDING to hold BPQ scanners, then CANCELPENDING or CONNECTED (#57)."""
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    hub = SimHFChannelHub()
+    rig_a = hub.register("NT7S")
+    rig_b = hub.register("W7AW-10")
+    eng_a = OpenHFLinkEngine("NT7S", rig_a)
+    eng_b = OpenHFLinkEngine("W7AW-10", rig_b)
+    eng_a.start()
+    eng_b.start()
+    tnc_b = WinlinkTncShim(eng_b, host="127.0.0.1", ctrl_port=0, data_port=0)
+    tnc_b.start()
+    ctrl = socket.create_connection(("127.0.0.1", tnc_b.bound_ctrl_port), timeout=2.0)
+    ctrl.settimeout(0.05)
+
+    def _read_lines(timeout_sec: float, pred) -> list[str]:
+        out: list[str] = []
+        buf = bytearray()
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if pred(out):
+                break
+            try:
+                chunk = ctrl.recv(1024)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while b"\r" in buf or b"\n" in buf:
+                cr = buf.find(b"\r")
+                lf = buf.find(b"\n")
+                idx = min(x for x in (cr, lf) if x >= 0)
+                line = bytes(buf[:idx]).decode("ascii", errors="ignore").strip()
+                del buf[: idx + 1]
+                if line:
+                    out.append(line)
+        return out
+
+    try:
+        # Synchronize with the control accept loop so `_ctrl_clients` has our socket before toggling flags.
+        ctrl.sendall(b"VERSION\r")
+        ver = _read_lines(2.0, lambda l: any(x.startswith("VERSION ") for x in l))
+        assert any(x.startswith("VERSION ") for x in ver), f"Expected VERSION reply, got {ver!r}"
+
+        # 1. Plain channel BUSY (without Open-HF burst) must emit BUSY ON only, never PENDING.
+        rig_b.forced_rx_active = True
+        ev1 = _read_lines(0.5, lambda l: "BUSY ON" in l)
+        assert "BUSY ON" in ev1, f"Expected BUSY ON, got {ev1!r}"
+        assert "PENDING" not in ev1, f"Plain BUSY must not emit PENDING: {ev1!r}"
+        rig_b.forced_rx_active = False
+        _read_lines(0.5, lambda l: "BUSY OFF" in l)
+
+        # 2. Inbound Open-HF burst that fails decode -> PENDING then CANCELPENDING (no DISCONNECTED).
+        rig_b.forced_burst_active = True
+        ev2 = _read_lines(0.5, lambda l: "PENDING" in l)
+        assert "PENDING" in ev2, f"Expected inbound PENDING on burst_active, got {ev2!r}"
+        rig_b.forced_burst_active = False
+        rig_b._rx_q.put(
+            RxBurstPacket(
+                samples=np.zeros(1920, dtype=np.complex128),
+                is_baseband=True,
+                fs_hz=19200.0,
+                timestamp=time.monotonic(),
+                carrier_hz=1500.0,
+                mode_hint="wide",
+            )
+        )
+        ev3 = _read_lines(2.0, lambda l: "CANCELPENDING" in l)
+        assert "CANCELPENDING" in ev3, f"Expected CANCELPENDING after corrupt burst, got {ev3!r}"
+        assert "DISCONNECTED" not in ev3, f"Failed inbound burst must not emit DISCONNECTED: {ev3!r}"
+
+        # 3. LISTEN OFF while pending emits OK + CANCELPENDING.
+        rig_b.forced_burst_active = True
+        ev4 = _read_lines(0.5, lambda l: "PENDING" in l)
+        assert "PENDING" in ev4, f"Expected PENDING before LISTEN OFF: {ev4!r}"
+        ctrl.sendall(b"LISTEN OFF\r")
+        ev5 = _read_lines(0.5, lambda l: "CANCELPENDING" in l)
+        assert "OK" in ev5 and "CANCELPENDING" in ev5, f"Expected OK + CANCELPENDING on LISTEN OFF: {ev5!r}"
+        rig_b.forced_burst_active = False
+        ctrl.sendall(b"LISTEN ON\r")
+        _read_lines(0.5, lambda l: "OK" in l)
+
+        # 4. Inbound burst followed by real CONNECT for us -> PENDING then CONNECTED (no CANCELPENDING).
+        rig_b.forced_burst_active = True
+        ev6 = _read_lines(0.5, lambda l: "PENDING" in l)
+        assert "PENDING" in ev6, f"Expected PENDING before CONNECT: {ev6!r}"
+        rig_b.forced_burst_active = False
+        eng_a.connect("W7AW-10")
+        ev7 = _read_lines(5.0, lambda l: any(x.startswith("CONNECTED ") for x in l))
+        assert "CONNECTED NT7S W7AW-10 2750" in ev7, f"Expected CONNECTED, got {ev7!r}"
+        assert "CANCELPENDING" not in ev7, f"Successful inbound CONNECT must not emit CANCELPENDING: {ev7!r}"
+    finally:
+        ctrl.close()
+        tnc_b.stop()
+        eng_a.stop()
+        eng_b.stop()
+
+
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
     print("[PASS] Override BUSY broadcasts LINK_STATUS")
@@ -633,6 +733,8 @@ if __name__ == "__main__":
     print("[PASS] TCP 8300 TNC MYCALL alias, PENDING, CONNECTED, and PING/PONG (#22)")
     test_tnc_alias_data_transfer_and_abort_cancelpending()
     print("[PASS] TCP 8300/8301 alias B2F data transfer & ABORT -> CANCELPENDING (#22)")
+    test_tnc_inbound_burst_pending_and_cancelpending_for_bpq_scanners()
+    print("[PASS] TCP 8300 inbound burst PENDING -> CANCELPENDING/CONNECTED for BPQ scanners (#57)")
     test_kiss_framing_and_over_the_air_roundtrip()
     print("[PASS] KISS-over-TCP framing & 2-station over-the-air roundtrip (#23)")
     test_kiss_control_frames_and_oversize_guard()

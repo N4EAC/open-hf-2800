@@ -365,6 +365,7 @@ pub struct EngineCallbacks {
     pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
     pub on_stream_resume_req: Option<Arc<dyn Fn(u8, u64) + Send + Sync>>,
     pub on_ptt_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub on_rx_burst_done: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_trace: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
@@ -3027,6 +3028,14 @@ impl OpenHFLinkEngine {
         self.core.is_tx_held()
     }
 
+    pub fn is_burst_active(&self) -> bool {
+        self.core.backend.is_burst_active()
+    }
+
+    pub fn is_tx_active(&self) -> bool {
+        self.core.backend.is_tx_active()
+    }
+
     pub fn is_tx_idle(&self) -> bool {
         let st = self.core.state.lock().unwrap();
         st.in_flight.is_none()
@@ -5460,6 +5469,14 @@ impl EngineCore {
     }
 
     fn handle_rx_packet(&self, pkt: RxBurstPacket) {
+        self.handle_rx_packet_inner(pkt);
+        let cb = self.callbacks.lock().unwrap().on_rx_burst_done.clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    fn handle_rx_packet_inner(&self, pkt: RxBurstPacket) {
         self.state.lock().unwrap().last_rx_burst_mono = Some(self.clock.now());
         let (rx_peak, rx_rms) = pkt.peak_and_rms();
         let now_sec_phy = self.clock.now().as_secs_f64();

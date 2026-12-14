@@ -2252,6 +2252,7 @@ class SimRigBackend(BaseRigBackend):
         self.callsign = callsign
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
         self.forced_rx_active: bool = False
+        self.forced_burst_active: bool = False
         self.simulated_cat_freq_hz: float | None = None
         self.cw_id_count: int = 0
         self.last_cw_audio: np.ndarray | None = None
@@ -2259,8 +2260,11 @@ class SimRigBackend(BaseRigBackend):
     def is_channel_busy(self) -> bool:
         return bool(self.forced_rx_active)
 
+    def is_burst_active(self) -> bool:
+        return bool(self.forced_burst_active)
+
     def is_rx_active(self) -> bool:
-        return bool(self.forced_rx_active)
+        return bool(self.forced_rx_active or self.forced_burst_active)
 
     def has_live_cat_freq(self) -> bool:
         return self.simulated_cat_freq_hz is not None and self.simulated_cat_freq_hz > 0

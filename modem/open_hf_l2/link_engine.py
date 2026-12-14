@@ -516,6 +516,7 @@ class OpenHFLinkEngine:
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
         self.on_ptt_change: Callable[[bool], None] | None = None
+        self.on_rx_burst_done: Callable[[], None] | None = None
         self.on_trace: Callable[[str], None] | None = None
 
         self._running = False
@@ -1848,6 +1849,14 @@ class OpenHFLinkEngine:
         if self.ignore_busy:
             return self.backend.is_burst_active()
         return self.backend.is_rx_active()
+
+    def is_burst_active(self) -> bool:
+        """True while an active Open-HF preamble/burst capture is in progress."""
+        return bool(self.backend.is_burst_active())
+
+    def is_tx_active(self) -> bool:
+        """True while PTT/TX audio playback is actively keyed."""
+        return bool(self.backend.is_tx_active())
 
     def configure_beacon(
         self,
@@ -3638,6 +3647,14 @@ class OpenHFLinkEngine:
         return spot
 
     def _handle_rx_packet(self, pkt: RxBurstPacket) -> None:
+        try:
+            self._handle_rx_packet_inner(pkt)
+        finally:
+            cb = self.on_rx_burst_done
+            if cb is not None:
+                cb()
+
+    def _handle_rx_packet_inner(self, pkt: RxBurstPacket) -> None:
         with self._lock:
             self._last_rx_burst_mono = float(pkt.timestamp) if (pkt.timestamp and pkt.timestamp > 0.0) else time.monotonic()
         if pkt.is_baseband:
