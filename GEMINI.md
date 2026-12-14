@@ -345,11 +345,11 @@ Reviewed the uncommitted working tree on `feat/v0.5.2-roundtable-mac` (base `f90
 
 **Status:** workspace clippy clean (including `ohf-gui`); 294/294 workspace tests on `random`. The seven Python suites from the ground rules and `test_tx_check.py` pass locally. Every fix was checked by undoing it and confirming its test fails. `test_rust_python_interop.py` needs a locally built `ohf-modemd`, so it runs in CI only.
 
-**Open items (not fixed):**
+**Open items (notes & follow-ups closed by Gemini):**
 - **`orig` on `hdr`/`blk` is a wire change.** Receivers without it still work (they fall back to `src`), but older builds of this branch ignore it. Fine before release; do not drop it later.
 - **Anyone can claim any `orig`.** Relay envelopes and bulletin frames are not authenticated, as is normal on amateur radio. The SHA-256 check covers the content, not who sent it.
-- **`default_talkgroups` has no Setup control.** It can only be set by editing the config file; add it to Setup in both GUI and TUI (parity contract) or drop it.
-- **Unattended stations may still send bulletins and fill requests.** Only fill *rebroadcasts* and relays are refused. Decide whether bulletin origination belongs under § 97.221 automatic control.
+- **Closed — `default_talkgroups` Setup control (GUI + TUI parity):** added shared `ohf_app::config::parse_default_talkgroups_input` / `format_default_talkgroups` (up to 8 normalized `#GROUP` names, rejecting reserved broadcast calls and invalid chars) and wired **Auto-Join Talkgroups** into both `ohf-gui` Setup and `ohf-tui` Tab 4 (`SetupField::DefaultTalkgroups`). Tests: `default_talkgroups_parse_normalizes_dedups_and_rejects_invalid`, `setup_tab_edits_and_validates_fields`.
+- **Closed — Unattended multicast bulletin TX:** `send_bulletin` and `request_bulletin_fills` are now hard-refused in `--unattended` mode (incrementing `regulatory_blocks`), matching `send_bulletin_fills` and 1-hop relay so all multicast bulletin TX is attended-only while passive bulletin RX remains enabled; GUI disables the corresponding buttons when unattended. Tests: `flamp_bulletin_multicast_dropped_block_fill_and_sha256_verify`, `roundtable_and_bulletin_api_commands_enforce_strict_types_and_unattended_guards`.
 
 ## Ground rules that apply to all of the above
 

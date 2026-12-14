@@ -106,6 +106,9 @@ pub struct OhfGuiApp {
     // Setup: "Auto-expire pending TX (seconds)" text and its validation message (None = valid).
     tx_expire_input: String,
     tx_expire_err: Option<String>,
+    // Setup: "Auto-Join Talkgroups" comma-separated list and validation message (None = valid).
+    default_talkgroups_input: String,
+    default_talkgroups_err: Option<String>,
     // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
     cal_mode: CalibrateMode,
     cal_hold_active: bool,
@@ -145,6 +148,7 @@ impl OhfGuiApp {
             qsl_dir,
             auto_check_updates,
             tx_expire_text,
+            default_tg_text,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -158,6 +162,7 @@ impl OhfGuiApp {
                 PathBuf::from(&st.config.qsl_templates_dir),
                 st.config.auto_check_updates,
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
+                ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -235,6 +240,8 @@ impl OhfGuiApp {
             deck_height: 270.0,
             tx_expire_input: tx_expire_text,
             tx_expire_err: None,
+            default_talkgroups_input: default_tg_text,
+            default_talkgroups_err: None,
             cal_mode: CalibrateMode::BurstG4,
             cal_hold_active: false,
             cal_started_at: None,
@@ -2153,7 +2160,10 @@ impl OhfGuiApp {
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Send Text Bulletin").clicked()
+                    if ui
+                        .add_enabled(!unattended, egui::Button::new("Send Text Bulletin"))
+                        .on_disabled_hover_text("Multicast bulletin TX is attended-only (--unattended mode).")
+                        .clicked()
                         && !self.bul_body_input.trim().is_empty()
                     {
                         let dst = if self.bul_dst_input.trim().is_empty() {
@@ -2182,7 +2192,10 @@ impl OhfGuiApp {
                             self.bul_file_input = p.to_string_lossy().into_owned();
                         }
                     }
-                    if ui.small_button("Send File").clicked()
+                    if ui
+                        .add_enabled(!unattended, egui::Button::new("Send File").small())
+                        .on_disabled_hover_text("Multicast bulletin TX is attended-only (--unattended mode).")
+                        .clicked()
                         && !self.bul_file_input.trim().is_empty()
                     {
                         let dst = if self.bul_dst_input.trim().is_empty() {
@@ -2280,7 +2293,10 @@ impl OhfGuiApp {
                                         );
                                         if !b.outgoing
                                             && b.phase != "complete"
-                                            && ui.small_button("Request Fills").clicked()
+                                            && ui
+                                                .add_enabled(!unattended, egui::Button::new("Request Fills").small())
+                                                .on_disabled_hover_text("Bulletin fill requests are attended-only (--unattended mode).")
+                                                .clicked()
                                         {
                                             let dst = if b.dst.is_empty() {
                                                 "#PNWNET".to_owned()
@@ -2673,6 +2689,38 @@ impl OhfGuiApp {
                                 "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
                                  after QSO disconnect and when the periodic station ID timer expires.",
                             );
+                    });
+                    ui.end_row();
+
+                    ui.label("Auto-Join Talkgroups:");
+                    ui.vertical(|ui| {
+                        let resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.default_talkgroups_input)
+                                    .desired_width(260.0)
+                                    .hint_text("#PNWNET, #ARES (comma-separated, optional)"),
+                            )
+                            .on_hover_text(
+                                "Talkgroups passed as --talkgroup when starting the managed ohf-modemd daemon (up to 8).",
+                            );
+                        if resp.changed() || self.default_talkgroups_err.is_some() {
+                            match ohf_app::config::parse_default_talkgroups_input(
+                                &self.default_talkgroups_input,
+                            ) {
+                                Ok(groups) => {
+                                    cfg.default_talkgroups = groups;
+                                    self.default_talkgroups_err = None;
+                                }
+                                Err(e) => self.default_talkgroups_err = Some(e),
+                            }
+                        }
+                        if let Some(err) = &self.default_talkgroups_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(255, 130, 120)),
+                            );
+                        }
                     });
                     ui.end_row();
 
@@ -3263,10 +3311,10 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
-                let setup_valid = self.tx_expire_err.is_none();
+                let setup_valid = self.tx_expire_err.is_none() && self.default_talkgroups_err.is_none();
                 if ui
                     .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
-                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
                     {

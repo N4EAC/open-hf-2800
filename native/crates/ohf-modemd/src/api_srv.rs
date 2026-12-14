@@ -1865,7 +1865,27 @@ mod tests {
         );
         assert_eq!(r_bad_bid["ok"], json!(false));
 
-        // Unattended refuses BULLETIN_SEND_FILLS
+        // Unattended refuses BULLETIN_SEND, BULLETIN_REQ_FILLS, and BULLETIN_SEND_FILLS
+        let r_u_send = inner_unatt.handle_cmd(
+            &json!({
+                "cmd": "BULLETIN_SEND",
+                "dst": "#PNWNET",
+                "title": "net.txt",
+                "data_b64": b64,
+                "gear": "G2",
+            })
+            .to_string(),
+            1,
+        );
+        assert_eq!(r_u_send["ok"], json!(false));
+        assert!(r_u_send["error"].as_str().unwrap_or("").contains("--unattended"));
+        let r_u_req = inner_unatt.handle_cmd(
+            &json!({"cmd": "BULLETIN_REQ_FILLS", "bid": bid, "orig": "NT7S", "dst": "#PNWNET"})
+                .to_string(),
+            1,
+        );
+        assert_eq!(r_u_req["ok"], json!(false));
+        assert!(r_u_req["error"].as_str().unwrap_or("").contains("--unattended"));
         let r_u_fill = inner_unatt.handle_cmd(
             &json!({"cmd": "BULLETIN_SEND_FILLS", "bid": bid, "blocks": [0]}).to_string(),
             1,

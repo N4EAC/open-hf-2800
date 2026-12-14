@@ -106,6 +106,7 @@ pub enum SetupField {
     EnforceBandplan,
     NarrowSlotsEnabled,
     CwIdEnabled,
+    DefaultTalkgroups,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -135,6 +136,7 @@ impl SetupField {
         Self::EnforceBandplan,
         Self::NarrowSlotsEnabled,
         Self::CwIdEnabled,
+        Self::DefaultTalkgroups,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -164,6 +166,7 @@ impl SetupField {
             Self::EnforceBandplan => "Enforce Bandplan Strict (Enter=toggle)",
             Self::NarrowSlotsEnabled => "Decode 4 Narrow Slots (Enter=toggle)",
             Self::CwIdEnabled => "CW ID Enabled (Enter=toggle)",
+            Self::DefaultTalkgroups => "Auto-Join Talkgroups (#GRP, ...)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -225,6 +228,13 @@ impl SetupField {
             Self::EnforceBandplan => yes_no(cfg.enforce_bandplan).into(),
             Self::NarrowSlotsEnabled => yes_no(cfg.narrow_slots_enabled).into(),
             Self::CwIdEnabled => yes_no(cfg.cw_id_enabled).into(),
+            Self::DefaultTalkgroups => {
+                if cfg.default_talkgroups.is_empty() {
+                    "(none)".into()
+                } else {
+                    ohf_app::config::format_default_talkgroups(&cfg.default_talkgroups)
+                }
+            }
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1109,6 +1119,9 @@ impl TuiApp {
                         .effective_tx_expire_sec()
                         .map(|s| format!("{s:.0}"))
                         .unwrap_or_default(),
+                    SetupField::DefaultTalkgroups => {
+                        ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups)
+                    }
                     _ => other.value_from(&st.config),
                 };
                 drop(st);
@@ -1212,6 +1225,12 @@ impl TuiApp {
                         }
                     } else {
                         err = Some("TX expire must be a number of seconds or blank".into());
+                    }
+                }
+                SetupField::DefaultTalkgroups => {
+                    match ohf_app::config::parse_default_talkgroups_input(trimmed) {
+                        Ok(groups) => st.config.default_talkgroups = groups,
+                        Err(e) => err = Some(e),
                     }
                 }
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
@@ -1695,5 +1714,18 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(ctrl.state.lock().unwrap().config.callsign, "NT7S");
         assert!(app.setup_dirty);
+
+        // Auto-Join Talkgroups normalizes valid entries and rejects invalid ones.
+        app.apply_setup_text_edit(SetupField::DefaultTalkgroups, "pnwnet, #ares/7");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.default_talkgroups,
+            vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()]
+        );
+        app.apply_setup_text_edit(SetupField::DefaultTalkgroups, "#QST");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.default_talkgroups,
+            vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()],
+            "invalid talkgroup edit must preserve prior config"
+        );
     }
 }

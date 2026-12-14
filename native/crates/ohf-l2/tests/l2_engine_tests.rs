@@ -1269,8 +1269,20 @@ fn flamp_bulletin_multicast_dropped_block_fill_and_sha256_verify() {
     cfg_u.unattended = true;
     let eng_u = OpenHFLinkEngine::new(cfg_u, rig_u.clone(), None, None).unwrap();
 
-    // Unattended station refuses bulletin fill rebroadcast.
-    assert!(eng_u.send_bulletin_fills(1, None, None, &[0], false, None, None).is_err());
+    // Unattended station refuses all multicast bulletin TX (origination, fill requests, and fill rebroadcasts).
+    let err_orig = eng_u
+        .send_bulletin("#PNWNET", "auto.txt", b"unattended test", Some(GearId::G2), None, false)
+        .unwrap_err();
+    assert!(err_orig.contains("--unattended"), "unexpected error: {err_orig}");
+    let err_req = eng_u
+        .request_bulletin_fills("NT7S", 1, "#PNWNET", Some(GearId::G2), None)
+        .unwrap_err();
+    assert!(err_req.contains("--unattended"), "unexpected error: {err_req}");
+    let err_fill = eng_u
+        .send_bulletin_fills(1, None, None, &[0], false, None, None)
+        .unwrap_err();
+    assert!(err_fill.contains("--unattended"), "unexpected error: {err_fill}");
+    assert_eq!(eng_u.get_status().regulatory_blocks, 3);
 
     // Build a deterministic incompressible-ish 900-byte payload so at G2 (240B blocks) it needs >= 4 blocks.
     let mut payload = Vec::with_capacity(900);

@@ -2937,6 +2937,7 @@ impl OpenHFLinkEngine {
 
     /// Segment and queue a FLAMP-style multicast bulletin (`StreamId::Bulletin = 13`) to `dst`
     /// (`#TALKGROUP`, `QST`, `ALL`, or `CQ`). Returns `(bid, total_blocks)`.
+    /// Hard-refused in `--unattended` mode (attended-only; passive bulletin RX remains enabled).
     pub fn send_bulletin(
         &self,
         dst: &str,
@@ -2950,7 +2951,14 @@ impl OpenHFLinkEngine {
         let dst_fmt = dst_addr.format_call();
         let now = self.core.clock.now();
         let (orig_call, eff_gear, block_size) = {
-            let st = self.core.state.lock().unwrap();
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Multicast bulletin origination is attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
             let g = gear.unwrap_or(st.control_gear);
             let bsz = if g.is_narrow() || st.narrow_only || st.narrow_locked {
                 DEFAULT_BULLETIN_BLOCK_NARROW
@@ -3032,6 +3040,7 @@ impl OpenHFLinkEngine {
     }
 
     /// Transmit a compact FLAMP-style missing-block fill request (`op="req"`) for an incomplete inbound bulletin.
+    /// Hard-refused in `--unattended` mode.
     pub fn request_bulletin_fills(
         &self,
         orig: &str,
@@ -3040,13 +3049,17 @@ impl OpenHFLinkEngine {
         gear: Option<GearId>,
         carrier_hz: Option<f64>,
     ) -> Result<u16, String> {
-        let req_bytes = self
-            .core
-            .state
-            .lock()
-            .unwrap()
-            .bulletins
-            .build_fill_request(orig, bid)?;
+        let req_bytes = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Bulletin fill requests are attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            st.bulletins.build_fill_request(orig, bid)?
+        };
         let seq = self
             .send_datagram(
                 dst,
