@@ -179,6 +179,10 @@ struct Cli {
     monitor: bool,
     #[arg(long)]
     auto_ack_anycast: bool,
+    #[arg(long = "talkgroup", value_delimiter = ',')]
+    talkgroups: Vec<String>,
+    #[arg(long)]
+    relay: bool,
     #[arg(long, default_value_t = 0.0)]
     freq_hz: f64,
     #[arg(long, default_value = "")]
@@ -429,6 +433,12 @@ fn main() -> ExitCode {
     if cli.ignore_busy && cli.unattended {
         println!(
             "[ohf-modemd] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended."
+        );
+        return ExitCode::from(2);
+    }
+    if cli.relay && cli.unattended {
+        println!(
+            "[ohf-modemd] REFUSED: --relay (1-hop skip-zone relay) is attended-only and cannot run with --unattended."
         );
         return ExitCode::from(2);
     }
@@ -866,6 +876,23 @@ fn main() -> ExitCode {
         }
     };
     let _ = engine.set_busy_settings(Some(busy_preset), Some(busy_extra), "startup");
+
+    for tg in &cli.talkgroups {
+        let trimmed = tg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match engine.join_talkgroup(trimmed) {
+            Ok(norm) => println!("[ohf-modemd] Joined talkgroup {norm}"),
+            Err(e) => eprintln!("[ohf-modemd] Ignoring invalid --talkgroup {trimmed:?}: {e}"),
+        }
+    }
+    if cli.relay {
+        match engine.set_relay_enabled(true) {
+            Ok(_) => println!("[ohf-modemd] Attended 1-hop skip-zone relay ENABLED"),
+            Err(e) => eprintln!("[ohf-modemd] Could not enable --relay: {e}"),
+        }
+    }
 
     if cli.ignore_busy {
         println!(

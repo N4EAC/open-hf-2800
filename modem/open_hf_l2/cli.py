@@ -119,6 +119,25 @@ def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     return VoxPtt()
 
 
+def roundtable_arg_warnings(talkgroups: list[str], relay: bool) -> list[str]:
+    """Warnings for `--talkgroup` / `--relay`, which the Python reference accepts but ignores.
+
+    Deliberate Rust-only difference (recorded in GEMINI.md): `#TALKGROUP` roundtable, 1-hop relay
+    (StreamID.RELAY) and multicast bulletins (StreamID.BULLETIN) exist only in ohf-modemd. The GUI
+    supervisor passes `--talkgroup` for `default_talkgroups`, so the flag must not crash this daemon.
+    """
+    out: list[str] = []
+    groups = [g.strip() for g in talkgroups or [] if g and g.strip()]
+    if groups:
+        out.append(
+            f"--talkgroup {', '.join(groups)} ignored: #TALKGROUP roundtable is not supported by the "
+            "Python reference modem (use ohf-modemd)."
+        )
+    if relay:
+        out.append("--relay ignored: 1-hop skip-zone relay is not supported by the Python reference modem.")
+    return out
+
+
 def build_daemon_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="open-hf-2800 Phase 3 Live Layer 2 Modem Daemon")
     p.add_argument("--list-audio", action="store_true", help="List available cross-platform PortAudio devices and exit")
@@ -221,6 +240,18 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "--enforce-bandplan",
         action="store_true",
         help="Accepted for ohf-modemd CLI parity; voluntary bandplan enforcement is Rust-only",
+    )
+    p.add_argument(
+        "--talkgroup",
+        dest="talkgroups",
+        action="append",
+        default=[],
+        help="#TALKGROUP to join (accepted for ohf-modemd CLI parity; roundtable/relay/bulletins are Rust-only)",
+    )
+    p.add_argument(
+        "--relay",
+        action="store_true",
+        help="Attended 1-hop skip-zone relay (accepted for ohf-modemd CLI parity; Rust-only, refused with --unattended)",
     )
     p.add_argument(
         "--unattended",
@@ -338,6 +369,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     args = build_daemon_parser().parse_args(argv)
     for warning in profile_arg_warnings(args.profile, args.enforce_bandplan):
+        print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
+    if args.relay and args.unattended:
+        # Same refusal (and exit code) as ohf-modemd.
+        print("[ohf-daemon] REFUSED: --relay (1-hop skip-zone relay) is attended-only and cannot run with --unattended.", flush=True)
+        return 2
+    for warning in roundtable_arg_warnings(args.talkgroups, args.relay):
         print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
     if args.ignore_busy and args.unattended:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)

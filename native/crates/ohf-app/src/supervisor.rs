@@ -498,6 +498,13 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
     if cfg.monitor_dgrams {
         args.push("--monitor".into());
     }
+    for tg in &cfg.default_talkgroups {
+        let t = tg.trim();
+        if !t.is_empty() {
+            args.push("--talkgroup".into());
+            args.push(t.into());
+        }
+    }
     if cfg.cw_id_enabled {
         args.push("--cw-id".into());
     } else {

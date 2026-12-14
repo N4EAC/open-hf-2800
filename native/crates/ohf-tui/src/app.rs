@@ -26,34 +26,38 @@ pub enum TuiTab {
     QueueLogs = 2,
     Setup = 3,
     Help = 4,
+    Roundtable = 5,
 }
 
 impl TuiTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ChatFiles,
         Self::RapidQso,
         Self::QueueLogs,
         Self::Setup,
         Self::Help,
+        Self::Roundtable,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::ChatFiles => "1:Chat & Files",
+            Self::ChatFiles => "1:Chat",
             Self::RapidQso => "2:Rapid QSO",
-            Self::QueueLogs => "3:Queue & Logs",
-            Self::Setup => "4:Setup & Rig",
-            Self::Help => "5:Help & Parity",
+            Self::QueueLogs => "3:Queue",
+            Self::Setup => "4:Setup",
+            Self::Help => "5:Help",
+            Self::Roundtable => "6:Roundtable",
         }
     }
 
     pub const fn from_index(idx: usize) -> Self {
-        match idx % 5 {
+        match idx % 6 {
             0 => Self::ChatFiles,
             1 => Self::RapidQso,
             2 => Self::QueueLogs,
             3 => Self::Setup,
-            _ => Self::Help,
+            4 => Self::Help,
+            _ => Self::Roundtable,
         }
     }
 
@@ -62,7 +66,7 @@ impl TuiTab {
     }
 
     pub const fn prev(self) -> Self {
-        Self::from_index((self as usize + 4) % 5)
+        Self::from_index((self as usize + 5) % 6)
     }
 }
 
@@ -102,6 +106,7 @@ pub enum SetupField {
     EnforceBandplan,
     NarrowSlotsEnabled,
     CwIdEnabled,
+    DefaultTalkgroups,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -131,6 +136,7 @@ impl SetupField {
         Self::EnforceBandplan,
         Self::NarrowSlotsEnabled,
         Self::CwIdEnabled,
+        Self::DefaultTalkgroups,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -160,6 +166,7 @@ impl SetupField {
             Self::EnforceBandplan => "Enforce Bandplan Strict (Enter=toggle)",
             Self::NarrowSlotsEnabled => "Decode 4 Narrow Slots (Enter=toggle)",
             Self::CwIdEnabled => "CW ID Enabled (Enter=toggle)",
+            Self::DefaultTalkgroups => "Auto-Join Talkgroups (#GRP, ...)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -221,6 +228,13 @@ impl SetupField {
             Self::EnforceBandplan => yes_no(cfg.enforce_bandplan).into(),
             Self::NarrowSlotsEnabled => yes_no(cfg.narrow_slots_enabled).into(),
             Self::CwIdEnabled => yes_no(cfg.cw_id_enabled).into(),
+            Self::DefaultTalkgroups => {
+                if cfg.default_talkgroups.is_empty() {
+                    "(none)".into()
+                } else {
+                    ohf_app::config::format_default_talkgroups(&cfg.default_talkgroups)
+                }
+            }
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -428,7 +442,7 @@ impl TuiApp {
         }
 
         if alt_mod {
-            if let KeyCode::Char(c @ '1'..='5') = key.code {
+            if let KeyCode::Char(c @ '1'..='6') = key.code {
                 let idx = (c as usize) - ('1' as usize);
                 self.active_tab = TuiTab::from_index(idx);
                 if self.input_mode == InputMode::SetupEdit {
@@ -644,6 +658,10 @@ impl TuiApp {
                 self.active_tab = TuiTab::Help;
                 return true;
             }
+            KeyCode::Char('6') => {
+                self.active_tab = TuiTab::Roundtable;
+                return true;
+            }
             KeyCode::Tab => {
                 self.active_tab = self.active_tab.next();
                 return true;
@@ -707,7 +725,7 @@ impl TuiApp {
             TuiTab::RapidQso => self.handle_rapid_qso_key(key),
             TuiTab::QueueLogs => self.handle_queue_logs_key(key),
             TuiTab::Setup => self.handle_setup_key(key),
-            TuiTab::Help => false,
+            TuiTab::Help | TuiTab::Roundtable => false,
         }
     }
 
@@ -1101,6 +1119,9 @@ impl TuiApp {
                         .effective_tx_expire_sec()
                         .map(|s| format!("{s:.0}"))
                         .unwrap_or_default(),
+                    SetupField::DefaultTalkgroups => {
+                        ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups)
+                    }
                     _ => other.value_from(&st.config),
                 };
                 drop(st);
@@ -1204,6 +1225,12 @@ impl TuiApp {
                         }
                     } else {
                         err = Some("TX expire must be a number of seconds or blank".into());
+                    }
+                }
+                SetupField::DefaultTalkgroups => {
+                    match ohf_app::config::parse_default_talkgroups_input(trimmed) {
+                        Ok(groups) => st.config.default_talkgroups = groups,
+                        Err(e) => err = Some(e),
                     }
                 }
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
@@ -1687,5 +1714,18 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(ctrl.state.lock().unwrap().config.callsign, "NT7S");
         assert!(app.setup_dirty);
+
+        // Auto-Join Talkgroups normalizes valid entries and rejects invalid ones.
+        app.apply_setup_text_edit(SetupField::DefaultTalkgroups, "pnwnet, #ares/7");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.default_talkgroups,
+            vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()]
+        );
+        app.apply_setup_text_edit(SetupField::DefaultTalkgroups, "#QST");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.default_talkgroups,
+            vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()],
+            "invalid talkgroup edit must preserve prior config"
+        );
     }
 }

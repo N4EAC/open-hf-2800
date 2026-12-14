@@ -64,6 +64,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
         TuiTab::QueueLogs => render_queue_and_logs(frame, main_rect, app, &st, &logs),
         TuiTab::Setup => render_setup(frame, main_rect, app, &st),
         TuiTab::Help => render_help_and_parity(frame, main_rect),
+        TuiTab::Roundtable => render_roundtable(frame, main_rect, &st),
     }
 
     render_footer(frame, footer_rect, app, &st);
@@ -160,6 +161,22 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         if l.channel_busy {
             top_spans.push(Span::raw(" "));
             top_spans.push(badge("BUSY", Color::White, Color::Red));
+        }
+        if l.nav_remaining_sec > 0.05 {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(badge(
+                &format!("NAV {:.1}s", l.nav_remaining_sec),
+                Color::Black,
+                Color::Yellow,
+            ));
+        }
+        if l.csma_backoff_sec > 0.05 {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(badge(
+                &format!("CSMA {:.1}s", l.csma_backoff_sec),
+                Color::Black,
+                Color::LightBlue,
+            ));
         }
         if l.rx_scans_shed_recent > 0 {
             top_spans.push(Span::raw(" "));
@@ -930,6 +947,190 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
     frame.render_widget(info, split[1]);
 }
 
+fn render_roundtable(frame: &mut Frame<'_>, area: Rect, st: &AppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    let ls = st.link_status.as_ref();
+    let groups_str = ls
+        .map(|l| {
+            if l.joined_talkgroups.is_empty() {
+                "(none — use /join #PNWNET)".to_owned()
+            } else {
+                l.joined_talkgroups.join(", ")
+            }
+        })
+        .unwrap_or_else(|| "(offline)".to_owned());
+    let relay_str = ls
+        .map(|l| {
+            if l.unattended {
+                "DISABLED (--unattended)".to_owned()
+            } else if l.relay_enabled {
+                format!("ON ({} relayed)", l.relay_tx_count)
+            } else {
+                format!("off ({} relayed)", l.relay_tx_count)
+            }
+        })
+        .unwrap_or_else(|| "off".to_owned());
+    let mac_str = ls
+        .map(|l| {
+            if l.nav_remaining_sec > 0.05 {
+                format!(
+                    "NAV {:.1}s ({})",
+                    l.nav_remaining_sec,
+                    l.nav_source.as_deref().unwrap_or("3rd-party")
+                )
+            } else if l.csma_backoff_sec > 0.05 {
+                format!("CSMA {:.1}s", l.csma_backoff_sec)
+            } else {
+                "Clear".to_owned()
+            }
+        })
+        .unwrap_or_else(|| "Clear".to_owned());
+
+    let hdr = Paragraph::new(Line::from(vec![
+        Span::styled("Groups: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(groups_str),
+        Span::raw("  |  "),
+        Span::styled("1-Hop Relay: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::raw(relay_str),
+        Span::raw("  |  "),
+        Span::styled("MAC: ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::raw(mac_str),
+    ]))
+    .block(
+        Block::default()
+            .title(" #TALKGROUP Roundtable & Shared-Channel MAC ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(hdr, rows[0]);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(rows[1]);
+
+    // Left: #TALKGROUP feed
+    let mut feed_lines: Vec<Line> = Vec::new();
+    if st.talkgroup_feed.is_empty() {
+        feed_lines.push(Line::from(Span::styled(
+            "No roundtable messages yet. Use /join #PNWNET and /say #PNWNET <msg>.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for m in &st.talkgroup_feed {
+            let mut spans = vec![
+                Span::styled(
+                    format!("{} ", m.ts.format("%H:%M:%S")),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{} ", m.group),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    m.orig.clone(),
+                    Style::default()
+                        .fg(if m.outgoing { Color::Green } else { Color::Yellow })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(ref via) = m.via {
+                spans.push(Span::styled(
+                    format!(" (via {via})"),
+                    Style::default().fg(Color::LightYellow),
+                ));
+            }
+            spans.push(Span::raw(format!(": {}", m.text)));
+            feed_lines.push(Line::from(spans));
+        }
+    }
+    let feed = Paragraph::new(feed_lines)
+        .block(
+            Block::default()
+                .title(" Roundtable Feed (/say <#GROUP> <text>, /relay last) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .wrap(Wrap { trim: false });
+    let scroll_y = scroll_top_for_bottom_offset(&feed, cols[0], 0);
+    frame.render_widget(feed.scroll((scroll_y, 0)), cols[0]);
+
+    // Right: FLAMP Multicast Bulletins
+    let mut bul_lines: Vec<Line> = Vec::new();
+    if st.bulletins.is_empty() {
+        bul_lines.push(Line::from(Span::styled(
+            "No active bulletins. Use /bulletin send <#GROUP> <title> | <text>",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for b in st.bulletins.iter().rev() {
+            let title = if b.title.is_empty() {
+                "(awaiting hdr)"
+            } else {
+                b.title.as_str()
+            };
+            let sha_tag = match b.sha_ok {
+                Some(true) => " [SHA OK]",
+                Some(false) => " [SHA FAIL]",
+                None => "",
+            };
+            bul_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("#{} ", b.bid),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(title.to_owned(), Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(format!(
+                    " {}->{} {}/{}{}",
+                    b.orig, b.dst, b.received_blocks, b.total_blocks, sha_tag
+                )),
+            ]));
+            if !b.missing_blocks.is_empty() || b.want_header {
+                bul_lines.push(Line::from(Span::styled(
+                    format!(
+                        "   missing {:?}{} (/bulletin req {} {})",
+                        b.missing_blocks,
+                        if b.want_header { " +hdr" } else { "" },
+                        b.orig,
+                        b.bid
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            if !b.pending_fill_requesters.is_empty() {
+                bul_lines.push(Line::from(Span::styled(
+                    format!(
+                        "   fill req from {}: {:?} (/bulletin fill {})",
+                        b.pending_fill_requesters.join(","),
+                        b.pending_fill_blocks,
+                        b.bid
+                    ),
+                    Style::default().fg(Color::LightRed),
+                )));
+            }
+            if let Some(ref p) = b.saved_path {
+                bul_lines.push(Line::from(Span::styled(
+                    format!("   saved: {p}"),
+                    Style::default().fg(Color::Green),
+                )));
+            }
+        }
+    }
+    let bul = Paragraph::new(bul_lines)
+        .block(
+            Block::default()
+                .title(" FLAMP Bulletins (/bulletin list|send|file|req|fill) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(bul, cols[1]);
+}
+
 fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -947,7 +1148,7 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  F8  / Ctrl+T  : Toggle TX HOLD"),
         Line::from("  F9            : Send CW ID Now"),
         Line::from("  F2            : Toggle RF Spectrum Deck"),
-        Line::from("  1-5 / Alt+1-5 : Switch Tabs (Tab/Shift+Tab)"),
+        Line::from("  1-6 / Alt+1-6 : Switch Tabs (Tab/Shift+Tab)"),
         Line::from("  / or i or :   : Focus Chat / Slash Command"),
         Line::from("  Ctrl+Q / q    : Clean Quit"),
         Line::from(""),
@@ -960,6 +1161,8 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /connect <CALL> [GEAR] [HZ]   /disconnect"),
         Line::from("  /file <PATH>                  /abort"),
         Line::from("  /cq [MSG]                     /autocq start|stop"),
+        Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
+        Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
         Line::from("  /qsy <14.115|40m|+5|-3>       /beacon   /id"),
         Line::from("  /hold [on|off]                /ignore-busy [on|off]"),
         Line::from("  /busy <normal|low> [dB]       /tx-expire <sec|off>"),

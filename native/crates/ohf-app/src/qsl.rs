@@ -1030,6 +1030,12 @@ mod tests {
             profile_name: "United States (FCC Part 97)".into(),
             enforce_bandplan: false,
             bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
         });
         st
     }

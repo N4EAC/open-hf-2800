@@ -43,9 +43,11 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, pack_file_stream_payload, telemetry_wake_interval, AppController,
-    AppState, AutoCqStatus, ChatMessage, ChatTxStatus, ConnectionState, FileTransferItem,
-    HeardEntry, QsoFeedItem, TelemetryWakePacer, TransferDir, SOFTWARE_RENDERER_MAX_WAKE_FPS,
+    dgram_state_from_link_status, pack_file_stream_payload, read_bulletin_file,
+    telemetry_wake_interval, AppController,
+    AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus, ConnectionState,
+    FileTransferItem, HeardEntry, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir,
+    SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
@@ -174,6 +176,49 @@ mod tests {
         assert!(archive.by_name("logs/ohf_session_NT7S_20261207.jsonl").is_ok());
         assert!(archive.by_name("failed_bursts/fail_001.wav").is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bulletin_and_relay_frames_stay_out_of_qso_feed_and_group_chat_is_not_duplicated() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use ohf_proto::{ServerEvent, StreamId};
+
+        let dgram = |dst: &str, stream_id: u8, data: &[u8]| ServerEvent::DgramRx {
+            src: "W7AW".into(),
+            dst: dst.into(),
+            addressed_to_us: false,
+            stream_id,
+            seq: 1,
+            gear: "G2".into(),
+            snr_db: Some(10.0),
+            evm_db: None,
+            cfo_hz: None,
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: None,
+            delay_spread_ms: None,
+            coherence: None,
+            data_b64: B64.encode(data),
+        };
+        let mut st = AppState::new(ClientConfig::default(), None);
+        let chat0 = st.chat.len();
+
+        // 50 bulletin blocks + a relay envelope: binary CBOR, never shown as QSO/chat text.
+        for _ in 0..50 {
+            st.apply_event(dgram("#PNWNET", StreamId::Bulletin as u8, &[0xa5, 0x62, 0x6f, 0x70, 0xff]));
+        }
+        st.apply_event(dgram("#PNWNET", StreamId::Relay as u8, &[0xa6, 0x61, 0x76, 0x01]));
+        assert!(st.qso_feed.is_empty(), "bulletin/relay frames leaked into the QSO feed");
+        assert_eq!(st.chat.len(), chat0);
+
+        // #TALKGROUP chat goes to the Roundtable feed only (via TALKGROUP_RX), not main chat too.
+        st.apply_event(dgram("#PNWNET", StreamId::Chat as u8, b"Hello net"));
+        assert_eq!(st.chat.len(), chat0, "group chat duplicated into the main chat");
+
+        // Ordinary directed / CQ chat is unchanged.
+        st.apply_event(dgram("NT7S", StreamId::Chat as u8, b"hi there"));
+        assert_eq!(st.chat.len(), chat0 + 1);
+        assert_eq!(st.qso_feed.len(), 2);
     }
 
     #[test]
@@ -362,6 +407,12 @@ winlink_enabled = true
             profile_name: "United States (FCC Part 97)".into(),
             enforce_bandplan: false,
             bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -491,6 +542,12 @@ winlink_enabled = true
                 profile_name: "United States (FCC Part 97)".into(),
                 enforce_bandplan: false,
                 bandplan_advisory: None,
+                nav_remaining_sec: 0.0,
+                nav_source: None,
+                csma_backoff_sec: 0.0,
+                joined_talkgroups: vec![],
+                relay_enabled: false,
+                relay_tx_count: 0,
             }
         }
 
@@ -834,6 +891,12 @@ winlink_enabled = true
             profile_name: "United States (FCC Part 97)".into(),
             enforce_bandplan: false,
             bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
         };
         st.link_status = Some(ls);
 
@@ -903,6 +966,32 @@ winlink_enabled = true
             "offline /narrow on must not set Setup's permanent narrow_only (=> --narrow-only hard lock)"
         );
         assert!(notice.contains("No modem connected"), "unexpected notice: {notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bulletin_file_size_is_checked_before_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ohf-bul-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Oversized (sparse) and unreadable: only a metadata check can report "too large";
+        // reading it first fails with "permission denied" instead.
+        let big = dir.join("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(ohf_proto::MAX_BULLETIN_BYTES as u64 + 1).unwrap();
+        drop(f);
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = read_bulletin_file(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+
+        // Normal file is read as-is.
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, b"net bulletin").unwrap();
+        assert_eq!(read_bulletin_file(&ok).unwrap(), b"net bulletin");
+
+        let _ = std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

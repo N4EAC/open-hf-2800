@@ -73,6 +73,9 @@ impl FrontendParity for TuiParity {
             UiFeature::BandplanProfiles => {
                 FeatureSupport::Supported("/profile [id|sync|import|duplicate|enforce], /narrow on|off, Tab 4 profile/enforce fields, header coaching badge")
             }
+            UiFeature::RoundtableAndBulletins => {
+                FeatureSupport::Supported("Tab 6 Roundtable/Bulletins, header NAV/CSMA badges, /join, /leave, /groups, /say, /relay, /bulletin")
+            }
         }
     }
 }

@@ -252,6 +252,40 @@ def test_profile_flags_and_fields_match_modemd() -> None:
     print("[PASS] --profile/--enforce-bandplan accepted; profile fields match ohf-modemd")
 
 
+def test_roundtable_flags_accepted_like_modemd() -> None:
+    """The GUI supervisor passes `--talkgroup <#GROUP>` for `default_talkgroups`; the Python
+    reference must accept it (and `--relay`) instead of exiting on an unknown argument, and refuse
+    `--relay --unattended` exactly like ohf-modemd (exit code 2)."""
+    from open_hf_l2.cli import build_daemon_parser, cli_daemon, roundtable_arg_warnings
+
+    args = build_daemon_parser().parse_args(["--talkgroup", "#PNWNET", "--talkgroup", "#EMCOMM", "--relay"])
+    assert args.talkgroups == ["#PNWNET", "#EMCOMM"] and args.relay is True
+    assert build_daemon_parser().parse_args([]).talkgroups == []
+    assert roundtable_arg_warnings([], False) == []
+    warns = roundtable_arg_warnings(["#PNWNET"], True)
+    assert len(warns) == 2 and "#PNWNET" in warns[0]
+    assert cli_daemon(["--relay", "--unattended"]) == 2
+    print("[PASS] --talkgroup/--relay accepted; --relay --unattended refused like ohf-modemd")
+
+
+def test_stream_ids_match_rust_registry() -> None:
+    """Every StreamId in ohf-proto must exist in the Python StreamID enum with the same value
+    (13 BULLETIN / 14 RELAY are registered for wire compatibility even though they are Rust-only)."""
+    import re
+    from pathlib import Path
+    from open_hf_l2.frames import StreamID
+
+    src = (Path(__file__).resolve().parents[2] / "native" / "crates" / "ohf-proto" / "src" / "constants.rs").read_text()
+    body = src[src.index("pub enum StreamId {"):]
+    body = body[: body.index("}")]
+    rust = {re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper(): int(val) for name, val in re.findall(r"^\s*(\w+)\s*=\s*(\d+),", body, re.M)}
+    assert rust["BULLETIN"] == 13 and rust["RELAY"] == 14, rust
+    py = {m.name: int(m.value) for m in StreamID}
+    missing = {k: v for k, v in rust.items() if py.get(k) != v}
+    assert not missing, f"Python StreamID out of sync with Rust: {missing}"
+    print("[PASS] Python StreamID matches the Rust StreamId registry")
+
+
 def test_link_status_reports_profile_keys() -> None:
     from open_hf_l2.link_engine import OpenHFLinkEngine
     from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub
@@ -274,4 +308,6 @@ if __name__ == "__main__":
     test_flrig_rig_name_probe_civ_names_and_cat_gating()
     test_shutdown_summary_matches_modemd_fields()
     test_profile_flags_and_fields_match_modemd()
+    test_roundtable_flags_accepted_like_modemd()
+    test_stream_ids_match_rust_registry()
     test_link_status_reports_profile_keys()

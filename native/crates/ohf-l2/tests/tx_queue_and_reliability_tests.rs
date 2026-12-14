@@ -205,7 +205,11 @@ fn per_item_tx_history_states_logged_in_order() {
         .unwrap();
     eng.run_tick(Duration::from_millis(5));
     rig.set_busy(false);
-    eng.run_tick(Duration::from_millis(5));
+    // Allow post-BUSY CSMA/CA contention backoff (DIFS + random slot) to complete.
+    assert!(wait_until(Duration::from_secs(2), || {
+        eng.run_tick(Duration::from_millis(10));
+        rig.tx_burst_count() == 1
+    }));
 
     let states: Vec<String> = eng
         .get_status()

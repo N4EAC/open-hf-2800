@@ -9,7 +9,7 @@
 //! - Operator TX Hold, held-TX auto-expiry, stale-context QSY drop, `ABORT`, and `CALIBRATE_TX`
 //! - Mandatory 47 CFR § 97.119 Station ID (audio CW ID + `ID_FRAME`) and Part 97 policy enforcement
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,10 @@ use thiserror::Error;
 
 use crate::acm::{recommend_narrow_gear_for_channel, AcmController};
 use crate::backend::{L2RigBackend, RxBurstPacket};
+use crate::bulletin::{
+    unpack_bulletin_op, BulletinEvent, BulletinManager, BulletinOp, TxBulletin,
+    DEFAULT_BULLETIN_BLOCK_NARROW, DEFAULT_BULLETIN_BLOCK_WIDE,
+};
 use crate::callsign::{CallsignAddress, CallsignError, StationIdTracker};
 use crate::cbor::{
     cbor_as_bool, cbor_as_f64, cbor_as_i64, cbor_as_str, cbor_kv, cbor_loads, compress_payload,
@@ -40,6 +44,11 @@ use crate::clock::{Clock, MonoTime, WallClock};
 use crate::frames::{
     pack_l2_frame, unpack_l2_frame, unpack_partial_data_burst, FrameFlags, FrameType, L2Frame,
     SubFrame, MAX_BURST_SUBFRAMES,
+};
+use crate::mac::{
+    nav_reservation_for_overheard, normalize_talkgroup, pack_relay_envelope, unpack_relay_envelope,
+    RelayEnvelope, SharedChannelMac, RELAY_BACKOFF_MIN_SEC, RELAY_BACKOFF_SPAN_SEC,
+    RELAY_DEDUP_TTL_SEC, RELAY_MIN_INTERVAL_SEC,
 };
 use crate::regulatory::{
     evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
@@ -359,6 +368,21 @@ pub struct BeaconRxInfo {
     pub caps_names: Vec<String>,
 }
 
+/// Delivered `#TALKGROUP` roundtable broadcast message (direct or 1-hop relayed).
+#[derive(Debug, Clone)]
+pub struct TalkgroupRxEvent {
+    pub group: String,
+    pub orig: String,
+    pub via: Option<String>,
+    pub hop: u8,
+    pub seq: u16,
+    pub gear: GearId,
+    pub snr_db: f64,
+    pub carrier_hz: f64,
+    pub rf_freq_hz: Option<f64>,
+    pub text: String,
+}
+
 pub type StreamDataCb = Arc<dyn Fn(u8, u64, Vec<u8>, bool) + Send + Sync>;
 pub type DgramRxCb = Arc<dyn Fn(CallsignAddress, u8, Vec<u8>, f64) + Send + Sync>;
 pub type StateChangeCb = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
@@ -372,6 +396,8 @@ pub struct EngineCallbacks {
     pub on_dgram_ack: Option<Arc<dyn Fn(DgramAckInfo) + Send + Sync>>,
     pub on_beacon_rx: Option<Arc<dyn Fn(BeaconRxInfo) + Send + Sync>>,
     pub on_spot_rx: Option<Arc<dyn Fn(JsonValue) + Send + Sync>>,
+    pub on_talkgroup_rx: Option<Arc<dyn Fn(TalkgroupRxEvent) + Send + Sync>>,
+    pub on_bulletin_rx: Option<Arc<dyn Fn(BulletinEvent) + Send + Sync>>,
     pub on_burst_telemetry: Option<Arc<dyn Fn(HarqRxResult, JsonValue) + Send + Sync>>,
     pub on_state_change: Option<StateChangeCb>,
     pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
@@ -598,6 +624,26 @@ enum DroppedItem {
     Control(PendingControl),
 }
 
+#[derive(Debug, Clone)]
+struct LastRelayableMsg {
+    group: String,
+    orig: String,
+    seq: u16,
+    stream_id: u8,
+    payload: Vec<u8>,
+    gear_id: GearId,
+    carrier_hz: f64,
+}
+
+/// Upper bound on queued (backed-off or rate-limited) automatic 1-hop relays.
+const MAX_PENDING_AUTO_RELAYS: usize = 32;
+
+#[derive(Debug, Clone)]
+struct PendingAutoRelay {
+    msg: LastRelayableMsg,
+    ready_at: MonoTime,
+}
+
 /// Simple deterministic/seeded xorshift64 PRNG (zero extra crate dependencies).
 struct FastRng {
     state: u64,
@@ -743,6 +789,15 @@ struct EngineState {
     tx_event_seq: u64,
     active_tx_item: Option<TxQueueItem>,
     calibrating_tx: bool,
+    mac: SharedChannelMac,
+    joined_talkgroups: BTreeSet<String>,
+    relay_enabled: bool,
+    relay_tx_count: u64,
+    last_auto_relay_mono: Option<MonoTime>,
+    rx_relay_dedup: HashMap<(String, u16, String), MonoTime>,
+    last_relayable_msg: Option<LastRelayableMsg>,
+    pending_auto_relays: Vec<PendingAutoRelay>,
+    bulletins: BulletinManager,
     cal_mode: Option<String>,
 
     recent_ack_req_dgrams: HashMap<u16, (MonoTime, GearId)>,
@@ -1898,6 +1953,15 @@ impl OpenHFLinkEngine {
             tx_event_seq: 0,
             active_tx_item: None,
             calibrating_tx: false,
+            mac: SharedChannelMac::new(),
+            joined_talkgroups: BTreeSet::new(),
+            relay_enabled: false,
+            relay_tx_count: 0,
+            last_auto_relay_mono: None,
+            rx_relay_dedup: HashMap::new(),
+            last_relayable_msg: None,
+            pending_auto_relays: Vec::new(),
+            bulletins: BulletinManager::new(),
             cal_mode: None,
 
             recent_ack_req_dgrams: HashMap::new(),
@@ -1974,6 +2038,19 @@ impl OpenHFLinkEngine {
         }
         for d in &st.pending_dgrams_tx {
             consider(d.ready_at);
+        }
+        if let Some(nt) = st.mac.nav_until() {
+            if nt > self.core.clock.now() {
+                consider(nt);
+            }
+        }
+        if let Some(bt) = st.mac.csma_backoff_until() {
+            if bt > self.core.clock.now() {
+                consider(bt);
+            }
+        }
+        for rel in &st.pending_auto_relays {
+            consider(rel.ready_at);
         }
         if let Some(cw) = &st.pending_cw_id {
             consider(cw.not_before);
@@ -2323,6 +2400,7 @@ impl OpenHFLinkEngine {
             st.pending_control_tx.clear();
             st.pending_dgrams_tx.clear();
             st.pending_beacons_tx.clear();
+            st.pending_auto_relays.clear();
             st.pending_cw_id = None;
             let old_p = st.reset_session_state_locked(false);
             st.last_disconnect_reason = "aborted".to_owned();
@@ -2718,6 +2796,7 @@ impl OpenHFLinkEngine {
         let now = self.core.clock.now();
         let removed: Vec<DroppedItem> = {
             let mut st = self.core.state.lock().unwrap();
+            st.pending_auto_relays.clear();
             st.pending_dgrams_tx
                 .drain(..)
                 .map(DroppedItem::Datagram)
@@ -2728,6 +2807,329 @@ impl OpenHFLinkEngine {
             self.core.drop_pending_item(item, "canceled", "canceled by operator", now);
         }
         n
+    }
+
+    /// Join a `#TALKGROUP` roundtable broadcast channel (normalized uppercase with leading `#`).
+    pub fn join_talkgroup(&self, group: &str) -> Result<String, EngineError> {
+        let norm = normalize_talkgroup(group)?;
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.joined_talkgroups.insert(norm.clone());
+        }
+        self.core.trace(&format!("[ROUNDTABLE] Joined talkgroup {norm}"));
+        self.core.emit_status();
+        Ok(norm)
+    }
+
+    /// Leave a joined `#TALKGROUP` roundtable channel.
+    pub fn leave_talkgroup(&self, group: &str) -> Result<String, EngineError> {
+        let norm = normalize_talkgroup(group)?;
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.joined_talkgroups.remove(&norm);
+            st.pending_auto_relays
+                .retain(|r| !r.msg.group.eq_ignore_ascii_case(&norm));
+        }
+        self.core.trace(&format!("[ROUNDTABLE] Left talkgroup {norm}"));
+        self.core.emit_status();
+        Ok(norm)
+    }
+
+    pub fn joined_talkgroups(&self) -> Vec<String> {
+        self.core
+            .state
+            .lock()
+            .unwrap()
+            .joined_talkgroups
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Enable or disable attended-only 1-hop skip-zone roundtable auto-relay.
+    /// Hard-refused in `--unattended` mode.
+    pub fn set_relay_enabled(&self, enabled: bool) -> Result<bool, String> {
+        {
+            let mut st = self.core.state.lock().unwrap();
+            if enabled && st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "1-hop skip-zone relay is attended-only and cannot be enabled in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            st.relay_enabled = enabled;
+            if !enabled {
+                st.pending_auto_relays.clear();
+            }
+        }
+        self.core.trace(&format!(
+            "[ROUNDTABLE] Attended 1-hop skip-zone auto-relay {}",
+            if enabled { "ENABLED" } else { "DISABLED" }
+        ));
+        self.core.emit_status();
+        Ok(enabled)
+    }
+
+    /// Manually relay the most recently heard direct `#TALKGROUP` message (1 hop, attended-only).
+    pub fn relay_last_talkgroup(&self, group_filter: Option<&str>) -> Result<u16, String> {
+        let filter_norm = match group_filter {
+            Some(g) if !g.trim().is_empty() => Some(normalize_talkgroup(g).map_err(|e| e.to_string())?),
+            _ => None,
+        };
+        let msg = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Manual 1-hop relay is attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            let Some(m) = st.last_relayable_msg.clone() else {
+                return Err("No recent direct #TALKGROUP message available to relay.".to_owned());
+            };
+            if let Some(ref want) = filter_norm {
+                if !m.group.eq_ignore_ascii_case(want) {
+                    return Err(format!(
+                        "Most recent relayable message was on {}, not {want}.",
+                        m.group
+                    ));
+                }
+            }
+            m
+        };
+        let env = RelayEnvelope {
+            orig: msg.orig.clone(),
+            seq: msg.seq,
+            hop: 1,
+            stream_id: msg.stream_id,
+            payload: msg.payload.clone(),
+        };
+        let wire_body = pack_relay_envelope(&env).map_err(|e| e.to_string())?;
+        let seq = self
+            .send_datagram(
+                &msg.group,
+                &wire_body,
+                Some(msg.gear_id),
+                StreamId::Relay as u8,
+                None,
+                0,
+                false,
+                Some(msg.carrier_hz),
+                0.0,
+            )
+            .map_err(|e| e.to_string())?;
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.relay_tx_count += 1;
+            st.pending_auto_relays.retain(|r| {
+                !(r.msg.orig == msg.orig && r.msg.seq == msg.seq && r.msg.group == msg.group)
+            });
+        }
+        self.core.trace(&format!(
+            "[RELAY] Queued manual 1-hop relay of {} (seq={}) to {}",
+            msg.orig, msg.seq, msg.group
+        ));
+        self.core.emit_status();
+        Ok(seq)
+    }
+
+    /// Segment and queue a FLAMP-style multicast bulletin (`StreamId::Bulletin = 13`) to `dst`
+    /// (`#TALKGROUP`, `QST`, `ALL`, or `CQ`). Returns `(bid, total_blocks)`.
+    /// Hard-refused in `--unattended` mode (attended-only; passive bulletin RX remains enabled).
+    pub fn send_bulletin(
+        &self,
+        dst: &str,
+        title: &str,
+        payload: &[u8],
+        gear: Option<GearId>,
+        carrier_hz: Option<f64>,
+        compress: bool,
+    ) -> Result<(u16, u16), String> {
+        let dst_addr = CallsignAddress::parse(dst).map_err(|e| e.to_string())?;
+        let dst_fmt = dst_addr.format_call();
+        let now = self.core.clock.now();
+        let (orig_call, eff_gear, block_size) = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Multicast bulletin origination is attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            let g = gear.unwrap_or(st.control_gear);
+            let bsz = if g.is_narrow() || st.narrow_only || st.narrow_locked {
+                DEFAULT_BULLETIN_BLOCK_NARROW
+            } else {
+                DEFAULT_BULLETIN_BLOCK_WIDE
+            };
+            (st.local_addr.format_call(), g, bsz)
+        };
+        let tx_b = TxBulletin::prepare(&orig_call, &dst_fmt, title, payload, block_size, compress, now)?;
+        let bid = tx_b.bid;
+        let total_blocks = tx_b.total_blocks;
+        let total_bytes = tx_b.total_bytes;
+        let hdr_bytes = tx_b.pack_header().map_err(|e| e.to_string())?;
+        let mut blk_frames = Vec::with_capacity(total_blocks as usize);
+        for idx in 0..total_blocks {
+            let b = tx_b
+                .pack_block(idx)
+                .ok_or_else(|| "missing prepared block".to_owned())?
+                .map_err(|e| e.to_string())?;
+            blk_frames.push(b);
+        }
+
+        // Queue header first, then all data blocks (all validated by regulatory policy inside send_datagram)
+        self.send_datagram(
+            &dst_fmt,
+            &hdr_bytes,
+            Some(eff_gear),
+            StreamId::Bulletin as u8,
+            None,
+            0,
+            false,
+            carrier_hz,
+            0.0,
+        )
+        .map_err(|e| e.to_string())?;
+        for blk in blk_frames {
+            self.send_datagram(
+                &dst_fmt,
+                &blk,
+                Some(eff_gear),
+                StreamId::Bulletin as u8,
+                None,
+                0,
+                false,
+                carrier_hz,
+                0.0,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let tx_ev = BulletinEvent {
+            phase: "tx_started".into(),
+            bid,
+            orig: orig_call,
+            dst: dst_fmt.clone(),
+            title: tx_b.title.clone(),
+            total_blocks,
+            received_blocks: total_blocks,
+            missing_blocks: Vec::new(),
+            want_header: false,
+            total_bytes,
+            sha256_hex: None,
+            sha_ok: None,
+            data_b64: None,
+            requester: None,
+            snr_db: None,
+            error: None,
+        };
+        self.core.state.lock().unwrap().bulletins.register_tx(tx_b);
+        if let Some(cb) = self.core.callbacks.lock().unwrap().on_bulletin_rx.clone() {
+            cb(tx_ev);
+        }
+        self.core.trace(&format!(
+            "[BULLETIN] Queued bid={bid} to {dst_fmt} ({total_bytes} B in {total_blocks} blocks @ {})",
+            eff_gear.as_str()
+        ));
+        self.core.emit_status();
+        Ok((bid, total_blocks))
+    }
+
+    /// Transmit a compact FLAMP-style missing-block fill request (`op="req"`) for an incomplete inbound bulletin.
+    /// Hard-refused in `--unattended` mode.
+    pub fn request_bulletin_fills(
+        &self,
+        orig: &str,
+        bid: u16,
+        dst: &str,
+        gear: Option<GearId>,
+        carrier_hz: Option<f64>,
+    ) -> Result<u16, String> {
+        let req_bytes = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Bulletin fill requests are attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            st.bulletins.build_fill_request(orig, bid)?
+        };
+        let seq = self
+            .send_datagram(
+                dst,
+                &req_bytes,
+                gear,
+                StreamId::Bulletin as u8,
+                None,
+                0,
+                false,
+                carrier_hz,
+                0.0,
+            )
+            .map_err(|e| e.to_string())?;
+        self.core.trace(&format!(
+            "[BULLETIN] Queued fill request for {orig} bid={bid} -> {dst}"
+        ));
+        self.core.emit_status();
+        Ok(seq)
+    }
+
+    /// Rebroadcast missing blocks (and optionally header) for a local/completed bulletin.
+    /// `orig` names the bulletin's author; `None` works only when one held bulletin has `bid`.
+    /// Hard-refused in `--unattended` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_bulletin_fills(
+        &self,
+        bid: u16,
+        orig: Option<&str>,
+        dst_override: Option<&str>,
+        explicit_blocks: &[u16],
+        include_header: bool,
+        gear: Option<GearId>,
+        carrier_hz: Option<f64>,
+    ) -> Result<usize, String> {
+        let (default_dst, frames) = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.unattended {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Bulletin fill rebroadcast is attended-only and blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            st.bulletins
+                .collect_fills(orig, bid, explicit_blocks, include_header)?
+        };
+        let target_dst = dst_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_dst);
+        let count = frames.len();
+        for f in frames {
+            self.send_datagram(
+                target_dst,
+                &f,
+                gear,
+                StreamId::Bulletin as u8,
+                None,
+                0,
+                false,
+                carrier_hz,
+                0.0,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.core.trace(&format!(
+            "[BULLETIN] Queued {count} fill frame(s) for bid={bid} -> {target_dst}"
+        ));
+        self.core.emit_status();
+        Ok(count)
     }
 
     pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<&str>) -> usize {
@@ -3508,6 +3910,12 @@ impl EngineCore {
                 st.session_carrier_hz,
                 st.narrow_only || st.narrow_locked,
             ),
+            nav_remaining_sec: round1(st.mac.nav_remaining_sec(now)) as f32,
+            nav_source: st.mac.nav_source(now).map(str::to_owned),
+            csma_backoff_sec: round1(st.mac.csma_remaining_sec(now)) as f32,
+            joined_talkgroups: st.joined_talkgroups.iter().cloned().collect(),
+            relay_enabled: st.relay_enabled && !st.unattended,
+            relay_tx_count: st.relay_tx_count,
         }
     }
 
@@ -3549,6 +3957,10 @@ impl EngineCore {
                 _ => false,
             };
             if moved || narrow != p_narrow {
+                if moved {
+                    st.mac.reset_on_qsy();
+                    st.pending_auto_relays.clear();
+                }
                 let new_dial = dial.or(p_dial);
                 st.busy_ctx = Some((new_dial, narrow));
                 let old_band = busy_band_key(p_dial, p_narrow);
@@ -5010,20 +5422,140 @@ impl EngineCore {
             }
         }
 
-        // Listen-Before-Talk (LBT)
+        // Listen-Before-Talk (LBT) + CSMA/CA deferral tracking
         if self.is_tx_held() {
+            let mut st = self.state.lock().unwrap();
+            if !st.pending_dgrams_tx.is_empty() {
+                st.mac.note_deferred();
+            }
             return;
         }
 
-        // 4. Drain connectionless FEC-only datagrams
+        // 3c. Promote any matured attended-only 1-hop auto-relays into pending_dgrams_tx
+        {
+            let now = self.clock.now();
+            let matured: Vec<LastRelayableMsg> = {
+                let mut st = self.state.lock().unwrap();
+                if st.unattended || !st.relay_enabled || st.tx_hold {
+                    st.pending_auto_relays.clear();
+                    Vec::new()
+                } else {
+                    let mut ready = Vec::new();
+                    let mut keep = Vec::new();
+                    for item in st.pending_auto_relays.drain(..) {
+                        if now >= item.ready_at {
+                            ready.push(item.msg);
+                        } else {
+                            keep.push(item);
+                        }
+                    }
+                    st.pending_auto_relays = keep;
+                    ready
+                }
+            };
+            for msg in matured {
+                let env = RelayEnvelope {
+                    orig: msg.orig.clone(),
+                    seq: msg.seq,
+                    hop: 1,
+                    stream_id: msg.stream_id,
+                    payload: msg.payload.clone(),
+                };
+                if let Ok(wire_body) = pack_relay_envelope(&env) {
+                    if let Ok(dst_addr) = CallsignAddress::parse(&msg.group) {
+                        let cached_dial = self.backend.cached_dial_freq_hz();
+                        let mut st = self.state.lock().unwrap();
+                        let rate_ok = st.last_auto_relay_mono.is_none_or(|t| {
+                            now.saturating_duration_since(t).as_secs_f64() >= RELAY_MIN_INTERVAL_SEC
+                        });
+                        if rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold {
+                            let use_seq = st.alloc_seq();
+                            let mut frame =
+                                L2Frame::new(FrameType::Dgram, st.local_addr.clone(), dst_addr);
+                            frame.seq = use_seq;
+                            frame.stream_id = StreamId::Relay as u8;
+                            frame.flags = FrameFlags {
+                                eot_id: true,
+                                ..Default::default()
+                            }
+                            .to_u8();
+                            frame.payload = wire_body;
+                            let id = st.alloc_item_id();
+                            let ctx_ignore = st.ignore_busy;
+                            let ctx_narrow = st.narrow_only;
+                            st.pending_dgrams_tx.push(PendingDatagram {
+                                id,
+                                frame,
+                                gear_id: msg.gear_id,
+                                rv: 0,
+                                carrier_hz: msg.carrier_hz,
+                                ready_at: now,
+                                held_since: None,
+                                ctx_dial_hz: cached_dial,
+                                ctx_ignore_busy: ctx_ignore,
+                                ctx_narrow,
+                            });
+                            st.relay_tx_count += 1;
+                            st.last_auto_relay_mono = Some(now);
+                            st.deferred_traces.push(format!(
+                                "[RELAY] Auto-relaying 1-hop {} (seq={}) to {}",
+                                msg.orig, msg.seq, msg.group
+                            ));
+                        } else if !rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold {
+                            // Rate-limited: defer (never drop) until the minimum relay spacing has
+                            // passed. Another station's relay of the same message still cancels it.
+                            let next_at = st
+                                .last_auto_relay_mono
+                                .map(|t| t + Duration::from_secs_f64(RELAY_MIN_INTERVAL_SEC))
+                                .unwrap_or(now);
+                            if st.pending_auto_relays.len() >= MAX_PENDING_AUTO_RELAYS {
+                                st.pending_auto_relays.remove(0);
+                                st.deferred_traces.push(
+                                    "[RELAY] Auto-relay backlog full; dropped the oldest pending relay"
+                                        .to_owned(),
+                                );
+                            }
+                            st.deferred_traces.push(format!(
+                                "[RELAY] Rate limit: deferring 1-hop relay of {} (seq={}) to {} by {:.1}s",
+                                msg.orig,
+                                msg.seq,
+                                msg.group,
+                                next_at.saturating_duration_since(now).as_secs_f64()
+                            ));
+                            st.pending_auto_relays.push(PendingAutoRelay {
+                                msg,
+                                ready_at: next_at,
+                            });
+                        }
+                    }
+                }
+            }
+            self.flush_deferred_traces();
+        }
+
+        // 4. Drain connectionless FEC-only datagrams (gated by Virtual Carrier Sense NAV + CSMA/CA)
         let dgram_cand = {
             let now = self.clock.now();
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
             if st.in_flight.is_none() {
-                st.pending_dgrams_tx
-                    .first()
-                    .filter(|d| now >= d.ready_at)
-                    .cloned()
+                let has_ready = st.pending_dgrams_tx.first().is_some_and(|d| now >= d.ready_at);
+                if has_ready {
+                    let bypass_mac = st.ignore_busy && !st.unattended;
+                    let mac_ready = if bypass_mac {
+                        true
+                    } else {
+                        let nav_held = st.mac.is_nav_active(now);
+                        let rng_val = st.rng.next_u64() as u32;
+                        st.mac.poll_csma_ready(now, nav_held, rng_val)
+                    };
+                    if mac_ready {
+                        st.pending_dgrams_tx.first().cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -5106,6 +5638,7 @@ impl EngineCore {
                 let aborted = self.backend.was_tx_aborted();
                 let tx_hold_now = self.state.lock().unwrap().tx_hold;
                 let (end_state, end_reason) = if sent && !aborted {
+                    self.state.lock().unwrap().mac.on_shared_tx_completed();
                     ("sent", "")
                 } else {
                     (
@@ -5892,6 +6425,19 @@ impl EngineCore {
             }
 
             self.record_heard_and_spot(&hdr.callsign, &rx, &pkt, "HDR_ONLY", "", "", None, 0, None, false);
+            {
+                let now_nav = self.clock.now();
+                let mut st = self.state.lock().unwrap();
+                let from_our_peer = st
+                    .peer_addr
+                    .as_ref()
+                    .is_some_and(|p| p.format_call().eq_ignore_ascii_case(&hdr.callsign));
+                if let Some((dur, src_lbl)) =
+                    nav_reservation_for_overheard(None, &hdr, false, false, from_our_peer)
+                {
+                    st.mac.set_nav(now_nav, dur, src_lbl);
+                }
+            }
             self.trace(&format!(
                 "[RX] Hdr=OK ({} {} seq={} rv={}) | Pay=CRC_FAIL -> NACK next_rv={} | SNR={:+.1}dB EVM={:.1}dB CFO={:+.1}Hz peak={rx_peak:.3}",
                 hdr.callsign,
@@ -6065,8 +6611,23 @@ impl EngineCore {
         );
 
         let (addressed_to_us, monitor_dgrams) = {
-            let st = self.state.lock().unwrap();
-            (st.is_addressed_to_us(&frame.dst), st.monitor_dgrams)
+            let now_nav = self.clock.now();
+            let mut st = self.state.lock().unwrap();
+            let to_us = st.is_addressed_to_us(&frame.dst);
+            let from_our_peer = st
+                .peer_addr
+                .as_ref()
+                .is_some_and(|p| p.format_call().eq_ignore_ascii_case(&frame.src.format_call()));
+            if let Some((dur, src_lbl)) = nav_reservation_for_overheard(
+                Some(frame.ftype),
+                &hdr,
+                frame.is_ack_req(),
+                to_us,
+                from_our_peer,
+            ) {
+                st.mac.set_nav(now_nav, dur, src_lbl);
+            }
+            (to_us, st.monitor_dgrams)
         };
 
         // Connectionless DGRAM
@@ -6127,6 +6688,153 @@ impl EngineCore {
             }
 
             if !is_dup {
+                let src_fmt = frame.src.format_call();
+                let dst_fmt = frame.dst.format_call();
+                let rf_freq_hz = spot.get("rf_freq_hz").and_then(|v| v.as_f64());
+
+                // 1. FLAMP-style Multicast Bulletin (`StreamId::Bulletin = 13`)
+                if frame.stream_id == StreamId::Bulletin as u8 {
+                    if let Ok(op) = unpack_bulletin_op(&frame.payload) {
+                        let is_fill_req = matches!(op, BulletinOp::FillReq { .. });
+                        let b_ev = {
+                            let mut st = self.state.lock().unwrap();
+                            if is_fill_req
+                                && !src_fmt.eq_ignore_ascii_case(&st.local_addr.format_call())
+                            {
+                                st.mac.set_nav(now_mono, 1.5, format!("{src_fmt} FILL_REQ"));
+                            }
+                            st.bulletins.on_rx_op(
+                                &src_fmt,
+                                &dst_fmt,
+                                op,
+                                Some(round2(rx.est_snr_db) as f32),
+                                now_mono,
+                            )
+                        };
+                        if let Some(ev) = b_ev {
+                            if let Some(cb) = self.callbacks.lock().unwrap().on_bulletin_rx.clone() {
+                                cb(ev);
+                            }
+                        }
+                    }
+                }
+                // 2. Attended-Only 1-Hop Skip-Zone Relay (`StreamId::Relay = 14`)
+                else if frame.stream_id == StreamId::Relay as u8 {
+                    if let Ok(env) = unpack_relay_envelope(&frame.payload) {
+                        let deliver_tg = {
+                            let mut st = self.state.lock().unwrap();
+                            // Relay suppression: another bridge station already relayed this frame!
+                            st.pending_auto_relays.retain(|r| {
+                                !(r.msg.orig.eq_ignore_ascii_case(&env.orig)
+                                    && r.msg.seq == env.seq
+                                    && r.msg.group.eq_ignore_ascii_case(&dst_fmt))
+                            });
+                            if st.rx_relay_dedup.len() > 256 {
+                                st.rx_relay_dedup.retain(|_, ts| {
+                                    now_mono.saturating_duration_since(*ts).as_secs_f64()
+                                        <= RELAY_DEDUP_TTL_SEC
+                                });
+                            }
+                            let key = (env.orig.clone(), env.seq, dst_fmt.clone());
+                            let already_seen = st.rx_relay_dedup.get(&key).is_some_and(|t| {
+                                now_mono.saturating_duration_since(*t).as_secs_f64()
+                                    <= RELAY_DEDUP_TTL_SEC
+                            });
+                            st.rx_relay_dedup.insert(key, now_mono);
+                            let from_us = env.orig.eq_ignore_ascii_case(&st.local_addr.format_call());
+                            let want_group = dst_fmt.starts_with('#')
+                                && (st.joined_talkgroups.contains(&dst_fmt) || st.monitor_dgrams);
+                            if !already_seen && !from_us && want_group {
+                                Some(TalkgroupRxEvent {
+                                    group: dst_fmt.clone(),
+                                    orig: env.orig.clone(),
+                                    via: Some(src_fmt.clone()),
+                                    hop: env.hop,
+                                    seq: env.seq,
+                                    gear: hdr.gear_id,
+                                    snr_db: round2(rx.est_snr_db),
+                                    carrier_hz: round1(pkt.carrier_hz),
+                                    rf_freq_hz,
+                                    text: String::from_utf8_lossy(&env.payload).into_owned(),
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(tg_ev) = deliver_tg {
+                            if let Some(cb) = self.callbacks.lock().unwrap().on_talkgroup_rx.clone() {
+                                cb(tg_ev);
+                            }
+                        }
+                    }
+                }
+                // 3. Direct `#TALKGROUP` Roundtable Chat (`StreamId::Chat` to `#GROUP`)
+                else if frame.stream_id == StreamId::Chat as u8 && dst_fmt.starts_with('#') {
+                    let deliver_tg = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.rx_relay_dedup.len() > 256 {
+                            st.rx_relay_dedup.retain(|_, ts| {
+                                now_mono.saturating_duration_since(*ts).as_secs_f64()
+                                    <= RELAY_DEDUP_TTL_SEC
+                            });
+                        }
+                        let key = (src_fmt.clone(), frame.seq, dst_fmt.clone());
+                        let already_seen = st.rx_relay_dedup.get(&key).is_some_and(|t| {
+                            now_mono.saturating_duration_since(*t).as_secs_f64()
+                                <= RELAY_DEDUP_TTL_SEC
+                        });
+                        st.rx_relay_dedup.insert(key, now_mono);
+                        let from_us = src_fmt.eq_ignore_ascii_case(&st.local_addr.format_call());
+                        let is_joined = st.joined_talkgroups.contains(&dst_fmt);
+
+                        if !from_us && !already_seen {
+                            let rel_msg = LastRelayableMsg {
+                                group: dst_fmt.clone(),
+                                orig: src_fmt.clone(),
+                                seq: frame.seq,
+                                stream_id: frame.stream_id,
+                                payload: frame.payload.clone(),
+                                gear_id: hdr.gear_id,
+                                carrier_hz: pkt.carrier_hz,
+                            };
+                            st.last_relayable_msg = Some(rel_msg.clone());
+                            // Queue attended-only 1-hop auto-relay with randomized backoff for suppression
+                            if !st.unattended && st.relay_enabled && !st.tx_hold && is_joined {
+                                let delay = st.rng.gen_uniform(
+                                    RELAY_BACKOFF_MIN_SEC,
+                                    RELAY_BACKOFF_MIN_SEC + RELAY_BACKOFF_SPAN_SEC,
+                                );
+                                st.pending_auto_relays.push(PendingAutoRelay {
+                                    msg: rel_msg,
+                                    ready_at: now_mono + Duration::from_secs_f64(delay),
+                                });
+                            }
+                        }
+
+                        if !already_seen && (is_joined || st.monitor_dgrams) {
+                            Some(TalkgroupRxEvent {
+                                group: dst_fmt.clone(),
+                                orig: src_fmt.clone(),
+                                via: None,
+                                hop: 0,
+                                seq: frame.seq,
+                                gear: hdr.gear_id,
+                                snr_db: round2(rx.est_snr_db),
+                                carrier_hz: round1(pkt.carrier_hz),
+                                rf_freq_hz,
+                                text: String::from_utf8_lossy(&frame.payload).into_owned(),
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tg_ev) = deliver_tg {
+                        if let Some(cb) = self.callbacks.lock().unwrap().on_talkgroup_rx.clone() {
+                            cb(tg_ev);
+                        }
+                    }
+                }
+
                 let (dgram_cb, meta_cb) = {
                     let cbs = self.callbacks.lock().unwrap();
                     (cbs.on_dgram_rx.clone(), cbs.on_dgram_rx_meta.clone())
@@ -6136,8 +6844,8 @@ impl EngineCore {
                 }
                 if let Some(f) = meta_cb {
                     f(DgramRxMeta {
-                        src: frame.src.format_call(),
-                        dst: frame.dst.format_call(),
+                        src: src_fmt,
+                        dst: dst_fmt,
                         addressed_to_us,
                         broadcast: frame.dst.broadcast,
                         stream_id: frame.stream_id,
@@ -6150,7 +6858,7 @@ impl EngineCore {
                         evm_db: round2(rx.evm_db),
                         cfo_hz: round2(rx.total_cfo_hz),
                         carrier_hz: round1(pkt.carrier_hz),
-                        rf_freq_hz: spot.get("rf_freq_hz").and_then(|v| v.as_f64()),
+                        rf_freq_hz,
                         delay_spread_ms: round3(rx.delay_spread_ms),
                         coherence: round3(rx.doppler_coherence),
                         ts_utc: spot
@@ -7192,6 +7900,8 @@ fn port_name(stream_id: u8) -> String {
         Some(StreamId::Qso) => "QSO".to_owned(),
         Some(StreamId::Aprs) => "APRS".to_owned(),
         Some(StreamId::Kiss) => "KISS".to_owned(),
+        Some(StreamId::Bulletin) => "BULLETIN".to_owned(),
+        Some(StreamId::Relay) => "RELAY".to_owned(),
         Some(StreamId::Extended) => "EXTENDED".to_owned(),
         None => format!("port {stream_id}"),
     }

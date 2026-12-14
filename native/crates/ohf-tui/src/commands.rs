@@ -448,6 +448,206 @@ pub fn execute_input_line(
             CommandOutcome::Notice("Beacon TX requested.".into())
         }
 
+        "/join" => {
+            let Some(group) = rest.first() else {
+                return CommandOutcome::Error("Usage: /join <#GROUP>".into());
+            };
+            ctrl.join_talkgroup(group);
+            CommandOutcome::Notice(format!("Joining talkgroup {group}..."))
+        }
+
+        "/leave" => {
+            let Some(group) = rest.first() else {
+                return CommandOutcome::Error("Usage: /leave <#GROUP>".into());
+            };
+            ctrl.leave_talkgroup(group);
+            CommandOutcome::Notice(format!("Leaving talkgroup {group}..."))
+        }
+
+        "/groups" => {
+            let st = ctrl.state.lock().unwrap();
+            let groups = st
+                .link_status
+                .as_ref()
+                .map(|ls| ls.joined_talkgroups.clone())
+                .unwrap_or_default();
+            let rel = st
+                .link_status
+                .as_ref()
+                .map(|ls| ls.relay_enabled)
+                .unwrap_or(false);
+            if groups.is_empty() {
+                CommandOutcome::Notice(format!(
+                    "No talkgroups joined (relay={}). Use /join #PNWNET",
+                    if rel { "ON" } else { "off" }
+                ))
+            } else {
+                CommandOutcome::Notice(format!(
+                    "Joined talkgroups: {} (relay={})",
+                    groups.join(", "),
+                    if rel { "ON" } else { "off" }
+                ))
+            }
+        }
+
+        "/say" => {
+            let Some(group) = rest.first() else {
+                return CommandOutcome::Error("Usage: /say <#GROUP> <message>".into());
+            };
+            if rest.len() < 2 {
+                return CommandOutcome::Error("Usage: /say <#GROUP> <message>".into());
+            }
+            let text = rest[1..].join(" ");
+            ctrl.send_talkgroup_chat(group, &text, None, None);
+            CommandOutcome::Notice(format!("Queued roundtable message to {group}."))
+        }
+
+        "/relay" => {
+            let sub = rest.first().copied().unwrap_or("").to_ascii_lowercase();
+            match sub.as_str() {
+                "on" | "true" | "1" => {
+                    ctrl.set_relay_enabled(true);
+                    CommandOutcome::Notice("Requesting attended 1-hop relay ON...".into())
+                }
+                "off" | "false" | "0" => {
+                    ctrl.set_relay_enabled(false);
+                    CommandOutcome::Notice("Disabling attended 1-hop relay...".into())
+                }
+                "last" => {
+                    let group = rest.get(1).map(|s| (*s).to_owned());
+                    ctrl.relay_last_talkgroup(group);
+                    CommandOutcome::Notice("Requesting manual 1-hop relay of last message...".into())
+                }
+                "" => {
+                    let (rel, cnt) = {
+                        let st = ctrl.state.lock().unwrap();
+                        st.link_status
+                            .as_ref()
+                            .map(|ls| (ls.relay_enabled, ls.relay_tx_count))
+                            .unwrap_or((false, 0))
+                    };
+                    CommandOutcome::Notice(format!(
+                        "1-hop relay: {} ({cnt} relayed) | Usage: /relay on|off|last [#GROUP]",
+                        if rel { "ON" } else { "off" }
+                    ))
+                }
+                _ => CommandOutcome::Error("Usage: /relay [on|off|last [#GROUP]]".into()),
+            }
+        }
+
+        "/bulletin" => {
+            let sub = rest.first().copied().unwrap_or("list").to_ascii_lowercase();
+            match sub.as_str() {
+                "list" => {
+                    let st = ctrl.state.lock().unwrap();
+                    if st.bulletins.is_empty() {
+                        CommandOutcome::Notice(
+                            "No active bulletins. Usage: /bulletin send|file|list|req|fill".into(),
+                        )
+                    } else {
+                        let items: Vec<String> = st
+                            .bulletins
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .map(|b| {
+                                format!(
+                                    "#{} {} ({} {}/{} {})",
+                                    b.bid,
+                                    if b.title.is_empty() { "unnamed" } else { b.title.as_str() },
+                                    b.orig,
+                                    b.received_blocks,
+                                    b.total_blocks,
+                                    b.phase
+                                )
+                            })
+                            .collect();
+                        CommandOutcome::Notice(format!("Bulletins: {}", items.join(" | ")))
+                    }
+                }
+                "send" => {
+                    // /bulletin send <#GROUP|QST> <title> | <text>
+                    let tail = line
+                        .splitn(3, char::is_whitespace)
+                        .nth(2)
+                        .unwrap_or("")
+                        .trim();
+                    let Some((dst_and_title, body)) = tail.split_once('|') else {
+                        return CommandOutcome::Error(
+                            "Usage: /bulletin send <#GROUP|QST> <title> | <message text>".into(),
+                        );
+                    };
+                    let mut dt_parts = dst_and_title.split_whitespace();
+                    let Some(dst) = dt_parts.next() else {
+                        return CommandOutcome::Error(
+                            "Usage: /bulletin send <#GROUP|QST> <title> | <message text>".into(),
+                        );
+                    };
+                    let title: String = dt_parts.collect::<Vec<_>>().join(" ");
+                    let body_t = body.trim();
+                    if body_t.is_empty() {
+                        return CommandOutcome::Error("Bulletin text after '|' must not be empty.".into());
+                    }
+                    let title_eff = if title.is_empty() { "bulletin.txt" } else { title.as_str() };
+                    ctrl.send_bulletin(dst, title_eff, body_t.as_bytes().to_vec(), None, true, None);
+                    CommandOutcome::Notice(format!("Queuing bulletin '{title_eff}' to {dst}..."))
+                }
+                "file" => {
+                    let Some(dst) = rest.get(1) else {
+                        return CommandOutcome::Error("Usage: /bulletin file <#GROUP|QST> <path>".into());
+                    };
+                    let path_s = rest.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+                    if path_s.trim().is_empty() {
+                        return CommandOutcome::Error("Usage: /bulletin file <#GROUP|QST> <path>".into());
+                    }
+                    ctrl.send_bulletin_file(dst, &PathBuf::from(path_s.trim()), None, true, None);
+                    CommandOutcome::Notice(format!("Queuing file bulletin '{}' to {dst}...", path_s.trim()))
+                }
+                "req" => {
+                    let (Some(orig), Some(bid_s)) = (rest.get(1), rest.get(2)) else {
+                        return CommandOutcome::Error(
+                            "Usage: /bulletin req <ORIG> <BID> [DST]".into(),
+                        );
+                    };
+                    let Ok(bid) = bid_s.parse::<u16>() else {
+                        return CommandOutcome::Error("Bulletin BID must be an integer 1..=65535.".into());
+                    };
+                    // Default to the bulletin's own destination; never guess a group.
+                    let dst = match rest.get(3) {
+                        Some(d) => (*d).to_owned(),
+                        None => match ctrl.state.lock().unwrap().bulletin_dst(orig, bid) {
+                            Some(d) => d,
+                            None => {
+                                return CommandOutcome::Error(format!(
+                                    "Destination of {orig} bid={bid} is unknown. Usage: /bulletin req <ORIG> <BID> <DST>"
+                                ));
+                            }
+                        },
+                    };
+                    let dst = dst.as_str();
+                    ctrl.request_bulletin_fills(orig, bid, dst, None, None);
+                    CommandOutcome::Notice(format!(
+                        "Requesting fills for {orig} bid={bid} -> {dst}..."
+                    ))
+                }
+                "fill" => {
+                    let Some(bid_s) = rest.get(1) else {
+                        return CommandOutcome::Error("Usage: /bulletin fill <BID> [DST]".into());
+                    };
+                    let Ok(bid) = bid_s.parse::<u16>() else {
+                        return CommandOutcome::Error("Bulletin BID must be an integer 1..=65535.".into());
+                    };
+                    let dst = rest.get(2).map(|s| (*s).to_owned());
+                    let orig = ctrl.state.lock().unwrap().bulletin_unique_orig(bid);
+                    ctrl.send_bulletin_fills(bid, orig, dst, vec![], false, None, None);
+                    CommandOutcome::Notice(format!("Queuing attended fill blocks for bid={bid}..."))
+                }
+                _ => CommandOutcome::Error(
+                    "Usage: /bulletin <list|send <#GROUP> <title> | <text>|file <#GROUP> <path>|req <ORIG> <BID> [DST]|fill <BID> [DST]>".into(),
+                ),
+            }
+        }
+
         "/id" => {
             ctrl.id_now();
             CommandOutcome::Notice("CW ID TX requested.".into())
@@ -886,5 +1086,104 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::remove_file(ClientConfig::config_path_for(Some(&test_prof_name)));
+    }
+
+    #[test]
+    fn roundtable_and_bulletin_slash_commands_validate_arguments() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+
+        assert!(matches!(
+            execute_input_line("/join", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/join #PNWNET", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/leave", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/groups", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/say #PNWNET", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/say #PNWNET Hello net!", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/relay bogus", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/relay", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin list", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin send #PNWNET missing-pipe", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin send #PNWNET net.txt | Check-in open", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin req NT7S notanumber", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin fill notanumber", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn bulletin_req_defaults_to_the_bulletins_own_destination() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+
+        // Unknown bulletin and no DST: refuse instead of transmitting to a made-up group.
+        match execute_input_line("/bulletin req NT7S 4242", &ctrl, 1500.0) {
+            CommandOutcome::Error(e) => assert!(e.contains("unknown"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // A bulletin heard on #EMCOMM: the fill request goes to #EMCOMM.
+        ctrl.state
+            .lock()
+            .unwrap()
+            .apply_event(ohf_proto::ServerEvent::BulletinRx {
+                phase: "progress".into(),
+                bid: 4242,
+                orig: "NT7S".into(),
+                dst: "#EMCOMM".into(),
+                title: "NET.TXT".into(),
+                total_blocks: 4,
+                received_blocks: 3,
+                missing_blocks: vec![1],
+                want_header: false,
+                total_bytes: 400,
+                sha256_hex: None,
+                sha_ok: None,
+                data_b64: None,
+                requester: None,
+                snr_db: None,
+                error: None,
+            });
+        match execute_input_line("/bulletin req nt7s 4242", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("#EMCOMM"), "{n}");
+                assert!(!n.contains("#PNWNET"), "{n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
     }
 }

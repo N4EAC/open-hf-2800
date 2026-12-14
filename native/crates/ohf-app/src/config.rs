@@ -173,6 +173,9 @@ pub struct ClientConfig {
     /// Automatically switch session narrow/wide mode when picking a calling preset marked Narrow/Wide.
     #[serde(default = "default_true")]
     pub auto_narrow_on_preset: bool,
+    /// Talkgroups (`#PNWNET`, etc.) to auto-join when starting the managed daemon.
+    #[serde(default)]
+    pub default_talkgroups: Vec<String>,
 
     // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
@@ -269,6 +272,7 @@ impl Default for ClientConfig {
             bandplan_profile_id: default_bandplan_profile_id(),
             enforce_bandplan: false,
             auto_narrow_on_preset: true,
+            default_talkgroups: Vec::new(),
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
@@ -362,6 +366,61 @@ pub fn parse_tx_expire_input(raw: &str) -> Result<Option<f32>, String> {
         return Err("Too long: the limit is 86400 seconds (24 h). Leave blank for no expiry.".into());
     }
     Ok(Some(v))
+}
+
+pub const MAX_DEFAULT_TALKGROUPS: usize = 8;
+
+/// Parse a comma- or whitespace-separated list of `#TALKGROUP` names for Setup.
+///
+/// Blank input -> `Ok(vec![])`. Each token is normalized with a leading `#` and uppercase,
+/// validated against the L2 broadcast talkgroup rules (1..=10 chars in `[0-9A-Z/]`, not a
+/// reserved broadcast call like `CQ`/`QST`/`ALL`), deduplicated, and capped at
+/// [`MAX_DEFAULT_TALKGROUPS`].
+pub fn parse_default_talkgroups_input(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let body = t.strip_prefix('#').unwrap_or(t).trim().to_ascii_uppercase();
+        if body.is_empty() || body.len() > 10 {
+            return Err(format!(
+                "Invalid talkgroup {t:?}: use 1-10 characters (A-Z, 0-9, /), e.g. #PNWNET."
+            ));
+        }
+        if !body
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '/')
+        {
+            return Err(format!(
+                "Invalid talkgroup {t:?}: only A-Z, 0-9, and '/' are allowed."
+            ));
+        }
+        if matches!(
+            body.as_str(),
+            "CQ" | "QST" | "ALL" | "ID" | "BEACON" | "TEST"
+        ) {
+            return Err(format!(
+                "Invalid talkgroup {t:?}: '{body}' is a reserved broadcast address."
+            ));
+        }
+        let norm = format!("#{body}");
+        if !out.contains(&norm) {
+            if out.len() >= MAX_DEFAULT_TALKGROUPS {
+                return Err(format!(
+                    "Too many auto-join talkgroups (max {MAX_DEFAULT_TALKGROUPS})."
+                ));
+            }
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Format saved `default_talkgroups` for the Setup input field.
+pub fn format_default_talkgroups(groups: &[String]) -> String {
+    groups.join(", ")
 }
 
 /// Text for the Setup field: empty for "never expire", else the seconds without a trailing `.0`.
@@ -563,5 +622,29 @@ mod tests {
         assert!(is_hamlib_dummy_model(1));
         assert!(is_hamlib_dummy_model(6));
         assert!(!is_hamlib_dummy_model(2036));
+    }
+
+    #[test]
+    fn default_talkgroups_parse_normalizes_dedups_and_rejects_invalid() {
+        assert_eq!(parse_default_talkgroups_input("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_default_talkgroups_input("pnwnet, #ares/7  #PNWNET").unwrap(),
+            vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()]
+        );
+        assert_eq!(
+            format_default_talkgroups(&["#PNWNET".into(), "#ARES".into()]),
+            "#PNWNET, #ARES"
+        );
+        for bad in ["CQ", "#QST", "#ALL", "bad-dash", "#WAYTOOLONGNAME", "#"] {
+            assert!(
+                parse_default_talkgroups_input(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let too_many = (0..=MAX_DEFAULT_TALKGROUPS)
+            .map(|i| format!("#TG{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_default_talkgroups_input(&too_many).is_err());
     }
 }

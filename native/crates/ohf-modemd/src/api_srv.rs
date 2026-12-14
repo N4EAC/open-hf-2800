@@ -87,7 +87,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -131,6 +131,11 @@ impl ApiInner {
             st.profile_id,
             st.enforce_bandplan,
             st.bandplan_advisory,
+            st.nav_remaining_sec > 0.0,
+            st.csma_backoff_sec > 0.0,
+            st.joined_talkgroups,
+            st.relay_enabled,
+            st.relay_tx_count,
         )
     }
 
@@ -495,6 +500,199 @@ impl ApiInner {
                             "profile_name": p.name,
                             "enforce_bandplan": enf,
                         })
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "JOIN_TALKGROUP" => {
+                let Some(group) = req.get("group").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'group' string"});
+                };
+                match self.engine.join_talkgroup(group) {
+                    Ok(norm) => {
+                        let groups = self.engine.joined_talkgroups();
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "group": norm, "joined_talkgroups": groups})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                }
+            }
+            "LEAVE_TALKGROUP" => {
+                let Some(group) = req.get("group").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'group' string"});
+                };
+                match self.engine.leave_talkgroup(group) {
+                    Ok(norm) => {
+                        let groups = self.engine.joined_talkgroups();
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "group": norm, "removed": true, "joined_talkgroups": groups})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                }
+            }
+            "SET_RELAY" => {
+                let enabled = req_bool!("enabled", false);
+                match self.engine.set_relay_enabled(enabled) {
+                    Ok(cur) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "relay_enabled": cur})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "RELAY_LAST" => {
+                let group = match req.get("group") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'group' must be a string, got {other}")
+                        });
+                    }
+                };
+                match self.engine.relay_last_talkgroup(group) {
+                    Ok(seq) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "seq": seq})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "BULLETIN_SEND" => {
+                let Some(dst) = req.get("dst").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'dst' string"});
+                };
+                let Some(b64) = req.get("data_b64").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'data_b64' string"});
+                };
+                let raw = match B64.decode(b64) {
+                    Ok(v) => v,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e.to_string()}),
+                };
+                let title = match req.get("title") {
+                    None | Some(JsonValue::Null) => "",
+                    Some(JsonValue::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'title' must be a string, got {other}")});
+                    }
+                };
+                let gear = match req.get("gear") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => match GearId::from_str_id(s) {
+                        Some(g) => Some(g),
+                        None => {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("Unknown 'gear': {s}")});
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'gear' must be a string, got {other}")});
+                    }
+                };
+                let compress = req_bool!("compress", true);
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                match self
+                    .engine
+                    .send_bulletin(dst, title, &raw, gear, carrier_hz, compress)
+                {
+                    Ok((bid, total_blocks)) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "bid": bid, "total_blocks": total_blocks})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "BULLETIN_REQ_FILLS" => {
+                let Some(bid) = req_opt_u16!("bid") else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'bid' u16"});
+                };
+                let Some(orig) = req.get("orig").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'orig' string"});
+                };
+                let Some(dst) = req.get("dst").and_then(JsonValue::as_str) else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'dst' string"});
+                };
+                let gear = match req.get("gear") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => match GearId::from_str_id(s) {
+                        Some(g) => Some(g),
+                        None => {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("Unknown 'gear': {s}")});
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'gear' must be a string, got {other}")});
+                    }
+                };
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                match self
+                    .engine
+                    .request_bulletin_fills(orig, bid, dst, gear, carrier_hz)
+                {
+                    Ok(seq) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "seq": seq})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "BULLETIN_SEND_FILLS" => {
+                let Some(bid) = req_opt_u16!("bid") else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing 'bid' u16"});
+                };
+                let dst = match req.get("dst") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'dst' must be a string, got {other}")});
+                    }
+                };
+                let gear = match req.get("gear") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => match GearId::from_str_id(s) {
+                        Some(g) => Some(g),
+                        None => {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("Unknown 'gear': {s}")});
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'gear' must be a string, got {other}")});
+                    }
+                };
+                let carrier_hz = req_opt_f64!("carrier_hz");
+                let orig = match req.get("orig") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'orig' must be a string, got {other}")});
+                    }
+                };
+                let include_header = req_bool!("include_header", false);
+                let mut blocks: Vec<u16> = Vec::new();
+                if let Some(bv) = req.get("blocks").filter(|v| !v.is_null()) {
+                    let Some(arr) = bv.as_array() else {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'blocks' must be an array of integers, got {bv}")});
+                    };
+                    for item in arr {
+                        let Some(u) = item.as_u64().and_then(|n| u16::try_from(n).ok()) else {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("'blocks' element must be u16, got {item}")});
+                        };
+                        blocks.push(u);
+                    }
+                }
+                match self.engine.send_bulletin_fills(
+                    bid,
+                    orig,
+                    dst,
+                    &blocks,
+                    include_header,
+                    gear,
+                    carrier_hz,
+                ) {
+                    Ok(queued) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "queued": queued})
                     }
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
@@ -867,6 +1065,8 @@ impl L2ApiServer {
             let i_state = Arc::clone(&inner);
             let i_status = Arc::clone(&inner);
             let i_resume = Arc::clone(&inner);
+            let i_tg = Arc::clone(&inner);
+            let i_bul = Arc::clone(&inner);
 
             engine.update_callbacks(|cbs| {
                 let prev_stream = cbs.on_stream_data.take();
@@ -1012,6 +1212,52 @@ impl L2ApiServer {
                     }));
                     if let Some(ref p) = prev_resume {
                         p(stream_id, rx_offset);
+                    }
+                }));
+
+                let prev_tg = cbs.on_talkgroup_rx.take();
+                cbs.on_talkgroup_rx = Some(Arc::new(move |ev| {
+                    i_tg.broadcast(&json!({
+                        "event": "TALKGROUP_RX",
+                        "group": ev.group,
+                        "orig": ev.orig,
+                        "via": ev.via,
+                        "hop": ev.hop,
+                        "seq": ev.seq,
+                        "gear": ev.gear.as_str(),
+                        "snr_db": ev.snr_db,
+                        "carrier_hz": ev.carrier_hz,
+                        "rf_freq_hz": ev.rf_freq_hz,
+                        "text": ev.text,
+                    }));
+                    if let Some(ref p) = prev_tg {
+                        p(ev);
+                    }
+                }));
+
+                let prev_bul = cbs.on_bulletin_rx.take();
+                cbs.on_bulletin_rx = Some(Arc::new(move |ev| {
+                    i_bul.broadcast(&json!({
+                        "event": "BULLETIN_RX",
+                        "phase": ev.phase,
+                        "bid": ev.bid,
+                        "orig": ev.orig,
+                        "dst": ev.dst,
+                        "title": ev.title,
+                        "total_blocks": ev.total_blocks,
+                        "received_blocks": ev.received_blocks,
+                        "missing_blocks": ev.missing_blocks,
+                        "want_header": ev.want_header,
+                        "total_bytes": ev.total_bytes,
+                        "sha256_hex": ev.sha256_hex,
+                        "sha_ok": ev.sha_ok,
+                        "data_b64": ev.data_b64,
+                        "requester": ev.requester,
+                        "snr_db": ev.snr_db,
+                        "error": ev.error,
+                    }));
+                    if let Some(ref p) = prev_bul {
+                        p(ev);
                     }
                 }));
             });
@@ -1560,5 +1806,96 @@ mod tests {
         let r_in = inner.handle_cmd(&req_inline, 1);
         assert_eq!(r_in["ok"], json!(true));
         assert_eq!(r_in["profile_id"], json!("custom-inline"));
+    }
+
+    #[test]
+    fn roundtable_and_bulletin_api_commands_enforce_strict_types_and_unattended_guards() {
+        let (inner, _eng) = make_test_api(false);
+        let (inner_unatt, _eng_u) = make_test_api(true);
+
+        // Join / leave talkgroup
+        let r = inner.handle_cmd(r#"{"cmd":"JOIN_TALKGROUP","group":"pnwnet"}"#, 1);
+        assert_eq!(r["ok"], json!(true));
+        assert_eq!(r["group"], json!("#PNWNET"));
+        assert_eq!(r["joined_talkgroups"], json!(["#PNWNET"]));
+
+        let r_bad = inner.handle_cmd(r#"{"cmd":"JOIN_TALKGROUP","group":"bad group!"}"#, 1);
+        assert_eq!(r_bad["ok"], json!(false));
+
+        // Strict boolean for SET_RELAY
+        let r_bad_bool = inner.handle_cmd(r#"{"cmd":"SET_RELAY","enabled":"yes"}"#, 1);
+        assert_eq!(r_bad_bool["ok"], json!(false));
+        let r_rel = inner.handle_cmd(r#"{"cmd":"SET_RELAY","enabled":true}"#, 1);
+        assert_eq!(r_rel["ok"], json!(true));
+        assert_eq!(r_rel["relay_enabled"], json!(true));
+
+        // Unattended refuses SET_RELAY=true and RELAY_LAST
+        let r_u = inner_unatt.handle_cmd(r#"{"cmd":"SET_RELAY","enabled":true}"#, 1);
+        assert_eq!(r_u["ok"], json!(false));
+        let r_u2 = inner_unatt.handle_cmd(r#"{"cmd":"RELAY_LAST"}"#, 1);
+        assert_eq!(r_u2["ok"], json!(false));
+
+        // Bulletin send & strict validation
+        let b64 = B64.encode(b"Hello PNWNET bulletin test payload");
+        let r_bul = inner.handle_cmd(
+            &json!({
+                "cmd": "BULLETIN_SEND",
+                "dst": "#PNWNET",
+                "title": "net.txt",
+                "data_b64": b64,
+                "gear": "G2",
+                "compress": true
+            })
+            .to_string(),
+            1,
+        );
+        assert_eq!(r_bul["ok"], json!(true));
+        let bid = r_bul["bid"].as_u64().unwrap() as u16;
+        assert!(bid >= 1);
+
+        // Strict blocks array validation for BULLETIN_SEND_FILLS
+        let r_bad_blk = inner.handle_cmd(
+            &json!({"cmd": "BULLETIN_SEND_FILLS", "bid": bid, "blocks": ["zero"]}).to_string(),
+            1,
+        );
+        assert_eq!(r_bad_blk["ok"], json!(false));
+        let r_bad_bid = inner.handle_cmd(
+            r##"{"cmd":"BULLETIN_REQ_FILLS","bid":"notnum","orig":"NT7S","dst":"#PNWNET"}"##,
+            1,
+        );
+        assert_eq!(r_bad_bid["ok"], json!(false));
+
+        // Unattended refuses BULLETIN_SEND, BULLETIN_REQ_FILLS, and BULLETIN_SEND_FILLS
+        let r_u_send = inner_unatt.handle_cmd(
+            &json!({
+                "cmd": "BULLETIN_SEND",
+                "dst": "#PNWNET",
+                "title": "net.txt",
+                "data_b64": b64,
+                "gear": "G2",
+            })
+            .to_string(),
+            1,
+        );
+        assert_eq!(r_u_send["ok"], json!(false));
+        assert!(r_u_send["error"].as_str().unwrap_or("").contains("--unattended"));
+        let r_u_req = inner_unatt.handle_cmd(
+            &json!({"cmd": "BULLETIN_REQ_FILLS", "bid": bid, "orig": "NT7S", "dst": "#PNWNET"})
+                .to_string(),
+            1,
+        );
+        assert_eq!(r_u_req["ok"], json!(false));
+        assert!(r_u_req["error"].as_str().unwrap_or("").contains("--unattended"));
+        let r_u_fill = inner_unatt.handle_cmd(
+            &json!({"cmd": "BULLETIN_SEND_FILLS", "bid": bid, "blocks": [0]}).to_string(),
+            1,
+        );
+        assert_eq!(r_u_fill["ok"], json!(false));
+
+        // Leave talkgroup
+        let r_lv = inner.handle_cmd(r##"{"cmd":"LEAVE_TALKGROUP","group":"#PNWNET"}"##, 1);
+        assert_eq!(r_lv["ok"], json!(true));
+        assert_eq!(r_lv["removed"], json!(true));
+        assert_eq!(r_lv["joined_talkgroups"], json!([]));
     }
 }

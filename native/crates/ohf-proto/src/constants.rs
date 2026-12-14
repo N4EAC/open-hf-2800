@@ -24,6 +24,10 @@ pub const DEFAULT_NARROW_SLOTS_HZ: [f32; 4] = [600.0, 1_150.0, 1_700.0, 2_250.0]
 /// Largest file body accepted by Profile 1 file transfer (shared with Python `file_transfer.py`).
 /// Senders refuse larger files; receivers reject a header that declares more.
 pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest uncompressed multicast bulletin accepted by `StreamId::Bulletin` (64 KiB).
+pub const MAX_BULLETIN_BYTES: usize = 64 * 1024;
+/// Maximum number of blocks in a single multicast bulletin (`1..=256`).
+pub const MAX_BULLETIN_BLOCKS: u16 = 256;
 
 /// Canonical 1-byte Well-Known Layer 2 StreamID Registry (`0..=255`).
 #[repr(u8)]
@@ -42,6 +46,8 @@ pub enum StreamId {
     Qso = 10,
     Aprs = 11,
     Kiss = 12,
+    Bulletin = 13,
+    Relay = 14,
     Extended = 255,
 }
 
@@ -61,6 +67,8 @@ impl StreamId {
             10 => Some(Self::Qso),
             11 => Some(Self::Aprs),
             12 => Some(Self::Kiss),
+            13 => Some(Self::Bulletin),
+            14 => Some(Self::Relay),
             255 => Some(Self::Extended),
             _ => None,
         }

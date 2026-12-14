@@ -3,12 +3,14 @@
 
 pub mod acm;
 pub mod backend;
+pub mod bulletin;
 pub mod callsign;
 pub mod cbor;
 pub mod clock;
 pub mod engine;
 pub mod file_transfer;
 pub mod frames;
+pub mod mac;
 pub mod qso;
 pub mod regulatory;
 pub mod telemetry;
@@ -21,6 +23,10 @@ pub use acm::{
 pub use backend::{
     BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend, RxBurstPacket,
     RxHealthSnapshot, SimChannelHub, SimImpairmentFn, SimRigBackend,
+};
+pub use bulletin::{
+    pack_bulletin_op, unpack_bulletin_op, BulletinEvent, BulletinManager, BulletinOp, RxBulletin,
+    TxBulletin, DEFAULT_BULLETIN_BLOCK_NARROW, DEFAULT_BULLETIN_BLOCK_WIDE,
 };
 pub use callsign::{
     is_anycast_dest, pack_callsign_6b, pack_callsign_8b, unpack_callsign_6b, unpack_callsign_8b,
@@ -36,6 +42,12 @@ pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,
     BeaconRxInfo, BusySensitivitySettings, DgramAckInfo, DgramRxMeta, EngineCallbacks,
     EngineConfig, EngineError, HeardStation, LinkState, OpenHFLinkEngine, StreamState,
+    TalkgroupRxEvent,
+};
+pub use mac::{
+    estimate_burst_airtime_sec, nav_reservation_for_overheard, normalize_talkgroup,
+    pack_relay_envelope, unpack_relay_envelope, RelayEnvelope, SharedChannelMac, CSMA_CW_MAX,
+    CSMA_CW_MIN, CSMA_DIFS_SEC, CSMA_SLOT_SEC, MAX_NAV_SEC, RELAY_MIN_INTERVAL_SEC,
 };
 pub use file_transfer::{
     pack_file_bytes_payload, pack_file_stream_payload, peek_file_header,

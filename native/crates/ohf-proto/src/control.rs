@@ -114,6 +114,56 @@ pub enum ControlCmd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enforce_bandplan: Option<bool>,
     },
+    JoinTalkgroup {
+        group: String,
+    },
+    LeaveTalkgroup {
+        group: String,
+    },
+    SetRelay {
+        enabled: bool,
+    },
+    RelayLast {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+    },
+    BulletinSend {
+        dst: String,
+        #[serde(default)]
+        title: String,
+        data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gear: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+        #[serde(default = "default_true")]
+        compress: bool,
+    },
+    BulletinReqFills {
+        bid: u16,
+        orig: String,
+        dst: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gear: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+    },
+    BulletinSendFills {
+        bid: u16,
+        /// Bulletin author; omit only when a single held bulletin has `bid`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orig: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gear: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier_hz: Option<f32>,
+        #[serde(default)]
+        blocks: Vec<u16>,
+        #[serde(default)]
+        include_header: bool,
+    },
     /// fix11: change BUSY sensitivity / extra offset on the running daemon (Setup applies these live).
     SetBusySettings {
         sensitivity: String,
@@ -487,6 +537,24 @@ pub struct LinkStatus {
     /// Active non-blocking bandplan coaching advisory for the current dial frequency & mode.
     #[serde(default)]
     pub bandplan_advisory: Option<BandplanAdvisory>,
+    /// Remaining Virtual Carrier Sense (NAV) reservation in seconds (`0.0` when clear).
+    #[serde(default)]
+    pub nav_remaining_sec: f32,
+    /// Brief description of the overheard third-party burst holding NAV (e.g. `"W7AW DATA"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_source: Option<String>,
+    /// Remaining CSMA/CA contention backoff window in seconds (`0.0` when clear).
+    #[serde(default)]
+    pub csma_backoff_sec: f32,
+    /// Joined `#TALKGROUP` roundtable channel names (uppercase with leading `#`).
+    #[serde(default)]
+    pub joined_talkgroups: Vec<String>,
+    /// True when attended-only 1-hop skip-zone roundtable auto-relay is enabled (always `false` when unattended).
+    #[serde(default)]
+    pub relay_enabled: bool,
+    /// Cumulative 1-hop roundtable relays transmitted in this daemon session.
+    #[serde(default)]
+    pub relay_tx_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -635,6 +703,58 @@ pub enum ServerEvent {
         level: String,
         code: String,
         message: String,
+    },
+    /// Delivered `#TALKGROUP` roundtable broadcast message (direct or 1-hop relayed).
+    TalkgroupRx {
+        group: String,
+        orig: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+        #[serde(default)]
+        hop: u8,
+        #[serde(default)]
+        seq: u16,
+        #[serde(default)]
+        gear: String,
+        #[serde(default)]
+        snr_db: Option<f32>,
+        #[serde(default)]
+        carrier_hz: Option<f32>,
+        #[serde(default)]
+        rf_freq_hz: Option<f64>,
+        text: String,
+    },
+    /// FLAMP-style multicast bulletin progress, completion, or incoming fill request (`StreamId::Bulletin`).
+    BulletinRx {
+        /// `progress`, `complete`, `fill_req`, `tx_started`, or `error`.
+        phase: String,
+        bid: u16,
+        orig: String,
+        dst: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        total_blocks: u16,
+        #[serde(default)]
+        received_blocks: u16,
+        #[serde(default)]
+        missing_blocks: Vec<u16>,
+        #[serde(default)]
+        want_header: bool,
+        #[serde(default)]
+        total_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha_ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snr_db: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

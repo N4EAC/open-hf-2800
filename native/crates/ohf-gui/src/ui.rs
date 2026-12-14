@@ -25,6 +25,7 @@ use crate::rf_deck::show_rf_deck;
 pub enum ActiveTab {
     ChatFiles,
     RapidQso,
+    Roundtable,
     Winlink,
     Setup,
 }
@@ -69,6 +70,15 @@ pub struct OhfGuiApp {
     qso_comment: String,
     qso_custom_msg: String,
     selected_heard: Option<String>,
+    // Roundtable & FLAMP Bulletin form state
+    tg_join_input: String,
+    tg_active_target: String,
+    tg_msg_input: String,
+    bul_dst_input: String,
+    bul_title_input: String,
+    bul_body_input: String,
+    bul_file_input: String,
+    bul_compress: bool,
     // Frequency entry
     freq_mhz_input: String,
     show_logs_drawer: bool,
@@ -96,6 +106,9 @@ pub struct OhfGuiApp {
     // Setup: "Auto-expire pending TX (seconds)" text and its validation message (None = valid).
     tx_expire_input: String,
     tx_expire_err: Option<String>,
+    // Setup: "Auto-Join Talkgroups" comma-separated list and validation message (None = valid).
+    default_talkgroups_input: String,
+    default_talkgroups_err: Option<String>,
     // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
     cal_mode: CalibrateMode,
     cal_hold_active: bool,
@@ -135,6 +148,7 @@ impl OhfGuiApp {
             qsl_dir,
             auto_check_updates,
             tx_expire_text,
+            default_tg_text,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -148,6 +162,7 @@ impl OhfGuiApp {
                 PathBuf::from(&st.config.qsl_templates_dir),
                 st.config.auto_check_updates,
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
+                ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -194,6 +209,14 @@ impl OhfGuiApp {
             qso_comment: if is_capture { "POTA US-3182".into() } else { String::new() },
             qso_custom_msg: String::new(),
             selected_heard: if is_capture { Some("K7POTA".into()) } else { None },
+            tg_join_input: String::new(),
+            tg_active_target: "#PNWNET".into(),
+            tg_msg_input: String::new(),
+            bul_dst_input: "#PNWNET".into(),
+            bul_title_input: "bulletin.txt".into(),
+            bul_body_input: String::new(),
+            bul_file_input: String::new(),
+            bul_compress: true,
             freq_mhz_input: freq_mhz,
             show_logs_drawer: false,
             show_report_modal: false,
@@ -217,6 +240,8 @@ impl OhfGuiApp {
             deck_height: 270.0,
             tx_expire_input: tx_expire_text,
             tx_expire_err: None,
+            default_talkgroups_input: default_tg_text,
+            default_talkgroups_err: None,
             cal_mode: CalibrateMode::BurstG4,
             cal_hold_active: false,
             cal_started_at: None,
@@ -617,6 +642,32 @@ impl OhfGuiApp {
                         {
                             self.ctrl.set_ignore_busy(true);
                         }
+                    }
+
+                    if st.nav_remaining_sec > 0.05 {
+                        let nav_tip = match st.nav_source.as_deref() {
+                            Some(src) if !src.is_empty() => format!(
+                                "Virtual Carrier Sense (NAV) active from overheard third-party exchange ({src}). \
+                                 Shared-channel datagrams defer automatically to avoid hidden-node collisions."
+                            ),
+                            _ => "Virtual Carrier Sense (NAV) active from overheard third-party burst.".into(),
+                        };
+                        pill(
+                            ui,
+                            &format!("NAV {:.1}s", st.nav_remaining_sec),
+                            Color32::from_rgb(130, 74, 16),
+                            Color32::from_rgb(255, 224, 150),
+                        )
+                        .on_hover_text(nav_tip);
+                    }
+                    if st.csma_backoff_sec > 0.05 {
+                        pill(
+                            ui,
+                            &format!("CSMA {:.1}s", st.csma_backoff_sec),
+                            Color32::from_rgb(30, 76, 118),
+                            Color32::from_rgb(185, 230, 255),
+                        )
+                        .on_hover_text("Slotted CSMA/CA random contention backoff before shared-channel TX.");
                     }
 
                     let mut hold = st.tx_hold;
@@ -1855,6 +1906,477 @@ impl OhfGuiApp {
             });
     }
 
+    fn show_roundtable_tab(&mut self, ui: &mut egui::Ui) {
+        let (
+            joined_groups,
+            relay_enabled,
+            relay_tx_count,
+            unattended,
+            nav_sec,
+            nav_src,
+            csma_sec,
+            tg_feed,
+            bulletins,
+        ) = {
+            let st = self.ctrl.state.lock().unwrap();
+            let ls = st.link_status.as_ref();
+            (
+                ls.map(|s| s.joined_talkgroups.clone()).unwrap_or_default(),
+                ls.map(|s| s.relay_enabled).unwrap_or(false),
+                ls.map(|s| s.relay_tx_count).unwrap_or(0),
+                ls.map(|s| s.unattended).unwrap_or(false),
+                ls.map(|s| s.nav_remaining_sec).unwrap_or(0.0),
+                ls.and_then(|s| s.nav_source.clone()),
+                ls.map(|s| s.csma_backoff_sec).unwrap_or(0.0),
+                st.talkgroup_feed.iter().cloned().collect::<Vec<_>>(),
+                st.bulletins.clone(),
+            )
+        };
+
+        // Shared-channel MAC strip
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Shared-Channel MAC:").strong());
+            if nav_sec > 0.05 {
+                let src_s = nav_src.as_deref().unwrap_or("third-party");
+                pill(
+                    ui,
+                    &format!("NAV {:.1}s ({src_s})", nav_sec),
+                    Color32::from_rgb(130, 74, 16),
+                    Color32::from_rgb(255, 224, 150),
+                );
+            } else if csma_sec > 0.05 {
+                pill(
+                    ui,
+                    &format!("CSMA Backoff {:.1}s", csma_sec),
+                    Color32::from_rgb(30, 76, 118),
+                    Color32::from_rgb(185, 230, 255),
+                );
+            } else {
+                pill(
+                    ui,
+                    "Channel Clear (NAV 0.0s)",
+                    Color32::from_rgb(22, 68, 56),
+                    Color32::from_rgb(130, 240, 200),
+                );
+            }
+            ui.separator();
+            let mut rel = relay_enabled;
+            let rel_cb = ui
+                .add_enabled(
+                    !unattended,
+                    egui::Checkbox::new(&mut rel, "1-Hop Auto-Relay (Attended)"),
+                )
+                .on_hover_text(
+                    "Attended-only 1-hop skip-zone relay for joined #TALKGROUPs. \
+                     Re-transmits under your own callsign (§ 97.119) with randomized backoff \
+                     and automatic suppression if another station relays first. Hard-blocked in --unattended mode.",
+                );
+            if rel_cb.changed() {
+                self.ctrl.set_relay_enabled(rel);
+            }
+            ui.label(
+                RichText::new(format!("Relayed: {relay_tx_count}"))
+                    .small()
+                    .color(Color32::from_rgb(175, 190, 210)),
+            );
+            if ui
+                .add_enabled(!unattended, egui::Button::new("Relay Last").small())
+                .on_hover_text("Manually relay the most recent direct #TALKGROUP message (1-hop, attended-only).")
+                .clicked()
+            {
+                let g = if self.tg_active_target.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.tg_active_target.trim().to_owned())
+                };
+                self.ctrl.relay_last_talkgroup(g);
+            }
+        });
+        ui.separator();
+
+        ui.columns(2, |cols| {
+            // ---------------- Left column: #TALKGROUP Roundtable ----------------
+            cols[0].heading("#TALKGROUP Roundtable");
+            cols[0].horizontal(|ui| {
+                ui.label("Join:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.tg_join_input)
+                        .hint_text("#PNWNET")
+                        .desired_width(120.0),
+                );
+                let submit = ui.button("Join").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if submit && !self.tg_join_input.trim().is_empty() {
+                    let g = self.tg_join_input.trim().to_owned();
+                    self.ctrl.join_talkgroup(&g);
+                    let norm = if g.starts_with('#') {
+                        g.to_ascii_uppercase()
+                    } else {
+                        format!("#{}", g.to_ascii_uppercase())
+                    };
+                    self.tg_active_target = norm.clone();
+                    self.bul_dst_input = norm;
+                    self.tg_join_input.clear();
+                }
+            });
+
+            cols[0].horizontal_wrapped(|ui| {
+                if joined_groups.is_empty() {
+                    ui.label(
+                        RichText::new("No talkgroups joined yet — join e.g. #PNWNET above.")
+                            .small()
+                            .color(Color32::from_rgb(160, 170, 185)),
+                    );
+                } else {
+                    for g in &joined_groups {
+                        let selected = self.tg_active_target.eq_ignore_ascii_case(g);
+                        let btn = egui::Button::new(RichText::new(g).strong().color(if selected {
+                            Color32::BLACK
+                        } else {
+                            Color32::from_rgb(190, 230, 255)
+                        }))
+                        .fill(if selected {
+                            Color32::from_rgb(95, 200, 255)
+                        } else {
+                            Color32::from_rgb(35, 50, 72)
+                        })
+                        .small();
+                        if ui.add(btn).clicked() {
+                            self.tg_active_target = g.clone();
+                            self.bul_dst_input = g.clone();
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(format!("Leave {g}"))
+                            .clicked()
+                        {
+                            self.ctrl.leave_talkgroup(g);
+                        }
+                    }
+                }
+            });
+
+            cols[0].add_space(4.0);
+            let feed_h = (cols[0].available_height() - 42.0).max(120.0);
+            egui::Frame::group(cols[0].style())
+                .fill(Color32::from_rgb(14, 18, 26))
+                .show(&mut cols[0], |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("roundtable_tg_feed")
+                        .max_height(feed_h)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if tg_feed.is_empty() {
+                                ui.label(
+                                    RichText::new("Waiting for #TALKGROUP roundtable traffic...")
+                                        .italics()
+                                        .color(Color32::from_rgb(130, 145, 165)),
+                                );
+                            }
+                            for m in &tg_feed {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(m.ts.format("%H:%M:%S").to_string())
+                                            .monospace()
+                                            .small()
+                                            .color(Color32::from_rgb(120, 132, 150)),
+                                    );
+                                    ui.label(
+                                        RichText::new(&m.group)
+                                            .monospace()
+                                            .strong()
+                                            .color(Color32::from_rgb(110, 210, 255)),
+                                    );
+                                    let orig_color = if m.outgoing {
+                                        Color32::from_rgb(120, 235, 175)
+                                    } else {
+                                        Color32::from_rgb(245, 215, 130)
+                                    };
+                                    ui.label(RichText::new(&m.orig).strong().color(orig_color));
+                                    if let Some(ref via) = m.via {
+                                        ui.label(
+                                            RichText::new(format!("(via {via})"))
+                                                .small()
+                                                .color(Color32::from_rgb(255, 175, 90)),
+                                        );
+                                    }
+                                    if let Some(snr) = m.snr_db {
+                                        ui.label(
+                                            RichText::new(format!("[{snr:+.1} dB]"))
+                                                .small()
+                                                .color(Color32::from_rgb(145, 160, 180)),
+                                        );
+                                    }
+                                    ui.label(&m.text);
+                                });
+                            }
+                        });
+                });
+
+            cols[0].add_space(4.0);
+            cols[0].horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tg_active_target)
+                        .hint_text("#PNWNET")
+                        .desired_width(92.0),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.tg_msg_input)
+                        .hint_text("Type roundtable message...")
+                        .desired_width((ui.available_width() - 62.0).max(80.0)),
+                );
+                let send = ui.button("Send").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if send && !self.tg_msg_input.trim().is_empty() {
+                    let target = self.tg_active_target.trim().to_owned();
+                    let msg = self.tg_msg_input.trim().to_owned();
+                    self.ctrl.send_talkgroup_chat(&target, &msg, None, None);
+                    self.tg_msg_input.clear();
+                }
+            });
+
+            // ---------------- Right column: FLAMP-Style Multicast Bulletins ----------------
+            cols[1].heading("FLAMP-Style Multicast Bulletins (<= 64 KiB)");
+            egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("To:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bul_dst_input)
+                            .hint_text("#PNWNET / QST")
+                            .desired_width(96.0),
+                    );
+                    ui.label("Title:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bul_title_input)
+                            .hint_text("net-report.txt")
+                            .desired_width(130.0),
+                    );
+                    ui.checkbox(&mut self.bul_compress, "zstd");
+                });
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.bul_body_input)
+                        .hint_text("Enter bulletin text to multicast in numbered blocks...")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!unattended, egui::Button::new("Send Text Bulletin"))
+                        .on_disabled_hover_text("Multicast bulletin TX is attended-only (--unattended mode).")
+                        .clicked()
+                        && !self.bul_body_input.trim().is_empty()
+                    {
+                        let dst = if self.bul_dst_input.trim().is_empty() {
+                            "QST".to_owned()
+                        } else {
+                            self.bul_dst_input.trim().to_owned()
+                        };
+                        let title = if self.bul_title_input.trim().is_empty() {
+                            "bulletin.txt".to_owned()
+                        } else {
+                            self.bul_title_input.trim().to_owned()
+                        };
+                        let bytes = self.bul_body_input.as_bytes().to_vec();
+                        self.ctrl
+                            .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None);
+                        self.bul_body_input.clear();
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bul_file_input)
+                            .hint_text("File path (<= 64 KiB)")
+                            .desired_width((ui.available_width() - 120.0).max(80.0)),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            self.bul_file_input = p.to_string_lossy().into_owned();
+                        }
+                    }
+                    if ui
+                        .add_enabled(!unattended, egui::Button::new("Send File").small())
+                        .on_disabled_hover_text("Multicast bulletin TX is attended-only (--unattended mode).")
+                        .clicked()
+                        && !self.bul_file_input.trim().is_empty()
+                    {
+                        let dst = if self.bul_dst_input.trim().is_empty() {
+                            "QST".to_owned()
+                        } else {
+                            self.bul_dst_input.trim().to_owned()
+                        };
+                        let path = PathBuf::from(self.bul_file_input.trim());
+                        self.ctrl
+                            .send_bulletin_file(&dst, &path, None, self.bul_compress, None);
+                    }
+                });
+            });
+
+            cols[1].add_space(4.0);
+            cols[1].label(RichText::new("Active & Received Bulletins").strong());
+            egui::ScrollArea::vertical()
+                .id_salt("roundtable_bulletins")
+                .show(&mut cols[1], |ui| {
+                    if bulletins.is_empty() {
+                        ui.label(
+                            RichText::new("No active bulletins yet.")
+                                .italics()
+                                .color(Color32::from_rgb(130, 145, 165)),
+                        );
+                    }
+                    for b in bulletins.iter().rev() {
+                        egui::Frame::group(ui.style())
+                            .fill(Color32::from_rgb(18, 22, 32))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[#{}]", b.bid))
+                                            .monospace()
+                                            .strong()
+                                            .color(Color32::from_rgb(110, 210, 255)),
+                                    );
+                                    let title = if b.title.is_empty() {
+                                        "(awaiting header)"
+                                    } else {
+                                        b.title.as_str()
+                                    };
+                                    ui.label(RichText::new(title).strong());
+                                    ui.label(
+                                        RichText::new(format!("{} -> {}", b.orig, b.dst))
+                                            .small()
+                                            .color(Color32::from_rgb(175, 188, 208)),
+                                    );
+                                    let blk_text = if b.total_blocks > 0 {
+                                        format!("{}/{} blks", b.received_blocks, b.total_blocks)
+                                    } else {
+                                        format!("{} blks", b.received_blocks)
+                                    };
+                                    ui.label(RichText::new(blk_text).monospace().small());
+                                    if b.phase == "complete" {
+                                        match b.sha_ok {
+                                            Some(true) => {
+                                                pill(
+                                                    ui,
+                                                    "SHA OK",
+                                                    Color32::from_rgb(20, 95, 55),
+                                                    Color32::from_rgb(165, 250, 195),
+                                                );
+                                            }
+                                            Some(false) => {
+                                                pill(
+                                                    ui,
+                                                    "SHA MISMATCH",
+                                                    Color32::from_rgb(145, 30, 30),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            None => {}
+                                        }
+                                    } else if b.phase == "tx_started" {
+                                        pill(
+                                            ui,
+                                            "TX",
+                                            Color32::from_rgb(35, 70, 120),
+                                            Color32::from_rgb(195, 225, 255),
+                                        );
+                                    }
+                                });
+
+                                if !b.missing_blocks.is_empty() || b.want_header {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Missing: {:?}{}",
+                                                b.missing_blocks,
+                                                if b.want_header { " (+ header)" } else { "" }
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(255, 200, 110)),
+                                        );
+                                        if !b.outgoing
+                                            && b.phase != "complete"
+                                            && ui
+                                                .add_enabled(!unattended, egui::Button::new("Request Fills").small())
+                                                .on_disabled_hover_text("Bulletin fill requests are attended-only (--unattended mode).")
+                                                .clicked()
+                                        {
+                                            let dst = if b.dst.is_empty() {
+                                                "#PNWNET".to_owned()
+                                            } else {
+                                                b.dst.clone()
+                                            };
+                                            self.ctrl.request_bulletin_fills(
+                                                &b.orig, b.bid, &dst, None, None,
+                                            );
+                                        }
+                                    });
+                                }
+
+                                if !b.pending_fill_requesters.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Fill req from {}: {:?}",
+                                                b.pending_fill_requesters.join(", "),
+                                                b.pending_fill_blocks
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(255, 175, 95)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !unattended,
+                                                egui::Button::new("Send Fills").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.ctrl.send_bulletin_fills(
+                                                b.bid, Some(b.orig.clone()), None, vec![], false, None, None,
+                                            );
+                                        }
+                                    });
+                                } else if b.outgoing || b.phase == "complete" {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !unattended,
+                                                egui::Button::new("Rebroadcast All").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            let all_blks: Vec<u16> = (0..b.total_blocks).collect();
+                                            self.ctrl.send_bulletin_fills(
+                                                b.bid, Some(b.orig.clone()), None, all_blks, true, None, None,
+                                            );
+                                        }
+                                    });
+                                }
+
+                                if let Some(ref p) = b.saved_path {
+                                    ui.label(
+                                        RichText::new(format!("Saved: {p}"))
+                                            .small()
+                                            .color(Color32::from_rgb(135, 225, 175)),
+                                    );
+                                }
+                                if let Some(ref prev) = b.preview_text {
+                                    ui.label(
+                                        RichText::new(prev)
+                                            .small()
+                                            .color(Color32::from_rgb(210, 220, 235)),
+                                    );
+                                }
+                                if let Some(ref err) = b.error {
+                                    ui.label(
+                                        RichText::new(format!("Error: {err}"))
+                                            .small()
+                                            .color(Color32::from_rgb(255, 120, 120)),
+                                    );
+                                }
+                            });
+                    }
+                });
+        });
+    }
+
     fn show_winlink_tab(&mut self, ui: &mut egui::Ui) {
         let (enabled, ctrl_p, data_p, kiss_en, kiss_p, connected, buf_b) = {
             let st = self.ctrl.state.lock().unwrap();
@@ -2167,6 +2689,38 @@ impl OhfGuiApp {
                                 "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
                                  after QSO disconnect and when the periodic station ID timer expires.",
                             );
+                    });
+                    ui.end_row();
+
+                    ui.label("Auto-Join Talkgroups:");
+                    ui.vertical(|ui| {
+                        let resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.default_talkgroups_input)
+                                    .desired_width(260.0)
+                                    .hint_text("#PNWNET, #ARES (comma-separated, optional)"),
+                            )
+                            .on_hover_text(
+                                "Talkgroups passed as --talkgroup when starting the managed ohf-modemd daemon (up to 8).",
+                            );
+                        if resp.changed() || self.default_talkgroups_err.is_some() {
+                            match ohf_app::config::parse_default_talkgroups_input(
+                                &self.default_talkgroups_input,
+                            ) {
+                                Ok(groups) => {
+                                    cfg.default_talkgroups = groups;
+                                    self.default_talkgroups_err = None;
+                                }
+                                Err(e) => self.default_talkgroups_err = Some(e),
+                            }
+                        }
+                        if let Some(err) = &self.default_talkgroups_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(255, 130, 120)),
+                            );
+                        }
                     });
                     ui.end_row();
 
@@ -2757,10 +3311,10 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
-                let setup_valid = self.tx_expire_err.is_none();
+                let setup_valid = self.tx_expire_err.is_none() && self.default_talkgroups_err.is_none();
                 if ui
                     .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
-                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
                     {
@@ -3308,6 +3862,7 @@ impl eframe::App for OhfGuiApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, ActiveTab::ChatFiles, "💬 Chat & Files");
                 ui.selectable_value(&mut self.tab, ActiveTab::RapidQso, "⚡ Rapid QSO (4-Slot)");
+                ui.selectable_value(&mut self.tab, ActiveTab::Roundtable, "🌐 Roundtable");
                 ui.selectable_value(&mut self.tab, ActiveTab::Winlink, "✉ Winlink / Pat");
                 ui.selectable_value(&mut self.tab, ActiveTab::Setup, "⚙ Setup & Calibration");
             });
@@ -3316,6 +3871,7 @@ impl eframe::App for OhfGuiApp {
             match self.tab {
                 ActiveTab::ChatFiles => self.show_chat_files_tab(ui),
                 ActiveTab::RapidQso => self.show_rapid_qso_tab(ui),
+                ActiveTab::Roundtable => self.show_roundtable_tab(ui),
                 ActiveTab::Winlink => self.show_winlink_tab(ui),
                 ActiveTab::Setup => self.show_setup_tab(ui),
             }
@@ -4963,6 +5519,9 @@ impl FrontendParity for GuiParity {
             UiFeature::SafetyHotkeysAbortHoldId => FeatureSupport::Supported("Top HUD Abort, TX Hold & ID Now buttons"),
             UiFeature::BandplanProfiles => FeatureSupport::Supported(
                 "Setup regional profile picker, verified catalog sync, TOML import, Duplicate & Customize, and HUD bandplan coaching",
+            ),
+            UiFeature::RoundtableAndBulletins => FeatureSupport::Supported(
+                "Roundtable tab (#TALKGROUP join/chat, attended 1-hop relay, FLAMP multicast bulletins & fills) + HUD NAV/CSMA pills",
             ),
         }
     }
