@@ -223,6 +223,13 @@ pub fn cbor_as_str(v: &CborValue) -> Option<&str> {
     }
 }
 
+pub fn cbor_as_bytes(v: &CborValue) -> Option<&[u8]> {
+    match v {
+        CborValue::Bytes(b) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
 pub fn cbor_as_i64(v: &CborValue) -> Option<i64> {
     match v {
         CborValue::Integer(n) => {

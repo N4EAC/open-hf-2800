@@ -37,6 +37,8 @@ use crate::waterfall::WaterfallStore;
 
 pub const MAX_CHAT_HISTORY: usize = 500;
 pub const MAX_QSO_FEED: usize = 300;
+pub const MAX_TALKGROUP_HISTORY: usize = 300;
+pub const MAX_BULLETIN_ITEMS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -193,6 +195,44 @@ pub struct FileTransferItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct TalkgroupMessage {
+    pub ts: DateTime<Utc>,
+    pub group: String,
+    pub orig: String,
+    pub via: Option<String>,
+    pub hop: u8,
+    pub seq: u16,
+    pub gear: String,
+    pub snr_db: Option<f32>,
+    pub outgoing: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BulletinItem {
+    pub bid: u16,
+    pub orig: String,
+    pub dst: String,
+    pub title: String,
+    pub outgoing: bool,
+    pub phase: String,
+    pub total_blocks: u16,
+    pub received_blocks: u16,
+    pub missing_blocks: Vec<u16>,
+    pub want_header: bool,
+    pub total_bytes: u32,
+    pub sha256_hex: Option<String>,
+    pub sha_ok: Option<bool>,
+    pub saved_path: Option<String>,
+    pub preview_text: Option<String>,
+    pub pending_fill_requesters: Vec<String>,
+    pub pending_fill_blocks: Vec<u16>,
+    pub snr_db: Option<f32>,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HeardEntry {
     pub callsign: String,
     pub last_seen: DateTime<Utc>,
@@ -273,6 +313,8 @@ pub struct AppState {
     pub heard: BTreeMap<String, HeardEntry>,
     pub qso_feed: VecDeque<QsoFeedItem>,
     pub qso_log: Vec<QsoLogEntry>,
+    pub talkgroup_feed: VecDeque<TalkgroupMessage>,
+    pub bulletins: Vec<BulletinItem>,
     pub active_slot_hz: f32,
     pub audio_inputs: Vec<AudioDeviceInfo>,
     pub audio_outputs: Vec<AudioDeviceInfo>,
@@ -310,6 +352,8 @@ impl AppState {
             heard: BTreeMap::new(),
             qso_feed: VecDeque::with_capacity(MAX_QSO_FEED),
             qso_log: Vec::new(),
+            talkgroup_feed: VecDeque::with_capacity(MAX_TALKGROUP_HISTORY),
+            bulletins: Vec::new(),
             active_slot_hz: 1_500.0,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
@@ -756,7 +800,16 @@ impl AppState {
                     &[],
                     "DGRAM",
                 );
-                if stream_id == StreamId::RawCq as u8 || stream_id == StreamId::Chat as u8 {
+                // Bulletin blocks and relay envelopes are binary CBOR surfaced through BULLETIN_RX /
+                // TALKGROUP_RX; `#TALKGROUP` chat is shown in the Roundtable feed (TALKGROUP_RX), so
+                // none of these belong in the main chat or the Rapid QSO feed.
+                let shared_channel_only = stream_id == StreamId::Bulletin as u8
+                    || stream_id == StreamId::Relay as u8;
+                let talkgroup_chat = stream_id == StreamId::Chat as u8 && dst.starts_with('#');
+                if !shared_channel_only
+                    && !talkgroup_chat
+                    && (stream_id == StreamId::RawCq as u8 || stream_id == StreamId::Chat as u8)
+                {
                     self.push_chat(
                         format!("{src} -> {dst} ({gear})"),
                         text.clone(),
@@ -776,19 +829,21 @@ impl AppState {
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
                 }
-                if self.qso_feed.len() >= MAX_QSO_FEED {
-                    self.qso_feed.pop_front();
+                if !shared_channel_only {
+                    if self.qso_feed.len() >= MAX_QSO_FEED {
+                        self.qso_feed.pop_front();
+                    }
+                    self.qso_feed.push_back(QsoFeedItem {
+                        utc: Utc::now(),
+                        src,
+                        dst,
+                        carrier_hz: carrier_hz.unwrap_or(1500.0),
+                        gear,
+                        snr_db,
+                        text,
+                        addressed_to_us,
+                    });
                 }
-                self.qso_feed.push_back(QsoFeedItem {
-                    utc: Utc::now(),
-                    src,
-                    dst,
-                    carrier_hz: carrier_hz.unwrap_or(1500.0),
-                    gear,
-                    snr_db,
-                    text,
-                    addressed_to_us,
-                });
             }
             ServerEvent::BeaconRx {
                 src,
@@ -943,6 +998,281 @@ impl AppState {
                 );
             }
             ServerEvent::SpotRx(_) => {}
+            ServerEvent::TalkgroupRx {
+                group,
+                orig,
+                via,
+                hop,
+                seq,
+                gear,
+                snr_db,
+                carrier_hz,
+                rf_freq_hz,
+                text,
+            } => {
+                if self.talkgroup_feed.len() >= MAX_TALKGROUP_HISTORY {
+                    self.talkgroup_feed.pop_front();
+                }
+                self.talkgroup_feed.push_back(TalkgroupMessage {
+                    ts: Utc::now(),
+                    group: group.clone(),
+                    orig: orig.clone(),
+                    via: via.clone(),
+                    hop,
+                    seq,
+                    gear: gear.clone(),
+                    snr_db,
+                    outgoing: false,
+                    text: text.clone(),
+                });
+                let heard_call = via.as_deref().unwrap_or(&orig);
+                self.upsert_heard(
+                    heard_call,
+                    snr_db.unwrap_or(0.0),
+                    0.0,
+                    carrier_hz.unwrap_or(1_500.0),
+                    rf_freq_hz,
+                    &gear,
+                    "",
+                    &[],
+                    if hop > 0 { "RELAY" } else { "GROUP" },
+                );
+            }
+            ServerEvent::BulletinRx {
+                phase,
+                bid,
+                orig,
+                dst,
+                title,
+                total_blocks,
+                received_blocks,
+                missing_blocks,
+                want_header,
+                total_bytes,
+                sha256_hex,
+                sha_ok,
+                data_b64,
+                requester,
+                snr_db,
+                error,
+            } => {
+                self.apply_bulletin_event(
+                    phase,
+                    bid,
+                    orig,
+                    dst,
+                    title,
+                    total_blocks,
+                    received_blocks,
+                    missing_blocks,
+                    want_header,
+                    total_bytes,
+                    sha256_hex,
+                    sha_ok,
+                    data_b64,
+                    requester,
+                    snr_db,
+                    error,
+                );
+            }
+        }
+    }
+
+    /// Destination group of a known bulletin from `orig` (for default fill-request targets).
+    pub fn bulletin_dst(&self, orig: &str, bid: u16) -> Option<String> {
+        let o = orig.trim().to_ascii_uppercase();
+        self.bulletins
+            .iter()
+            .rev()
+            .find(|b| b.bid == bid && b.orig == o && !b.dst.trim().is_empty())
+            .map(|b| b.dst.clone())
+    }
+
+    /// Originator of the bulletin with `bid`, if exactly one known bulletin has that bid.
+    pub fn bulletin_unique_orig(&self, bid: u16) -> Option<String> {
+        let mut origs: Vec<&str> = self
+            .bulletins
+            .iter()
+            .filter(|b| b.bid == bid)
+            .map(|b| b.orig.as_str())
+            .collect();
+        origs.sort_unstable();
+        origs.dedup();
+        match origs.as_slice() {
+            [one] => Some((*one).to_owned()),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bulletin_event(
+        &mut self,
+        phase: String,
+        bid: u16,
+        orig: String,
+        dst: String,
+        title: String,
+        total_blocks: u16,
+        received_blocks: u16,
+        missing_blocks: Vec<u16>,
+        want_header: bool,
+        total_bytes: u32,
+        sha256_hex: Option<String>,
+        sha_ok: Option<bool>,
+        data_b64: Option<String>,
+        requester: Option<String>,
+        snr_db: Option<f32>,
+        error: Option<String>,
+    ) {
+        let orig_up = orig.trim().to_ascii_uppercase();
+        if phase == "fill_req" {
+            let req_call = requester.clone().unwrap_or_else(|| "UNKNOWN".into());
+            if let Some(item) = self
+                .bulletins
+                .iter_mut()
+                .find(|b| b.bid == bid && (orig_up.is_empty() || b.orig == orig_up))
+            {
+                if !item.pending_fill_requesters.contains(&req_call) {
+                    item.pending_fill_requesters.push(req_call.clone());
+                }
+                for m in &missing_blocks {
+                    if !item.pending_fill_blocks.contains(m) {
+                        item.pending_fill_blocks.push(*m);
+                    }
+                }
+                item.pending_fill_blocks.sort_unstable();
+                item.want_header |= want_header;
+                item.updated_at = Utc::now();
+            }
+            self.last_notice = Some(format!(
+                "Bulletin fill request from {req_call} for bid={bid} ({} missing blk{})",
+                missing_blocks.len(),
+                if want_header { " + hdr" } else { "" }
+            ));
+            return;
+        }
+
+        let is_outgoing = phase == "tx_started";
+        let mut saved_path: Option<String> = None;
+        let mut preview_text: Option<String> = None;
+        if phase == "complete" {
+            if let Some(ref b64) = data_b64 {
+                if let Ok(bytes) = B64.decode(b64) {
+                    if let Ok(s) = std::str::from_utf8(&bytes) {
+                        let snippet: String = s.chars().take(400).collect();
+                        preview_text = Some(snippet);
+                    }
+                    if sha_ok != Some(false) {
+                        let safe_orig: String = orig_up
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+                            .collect();
+                        let safe_title: String = if title.trim().is_empty() {
+                            "bulletin.bin".into()
+                        } else {
+                            title
+                                .trim()
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .take(48)
+                                .collect()
+                        };
+                        let dir = PathBuf::from(&self.config.rx_dir).join("bulletins");
+                        if fs::create_dir_all(&dir).is_ok() {
+                            let fname = format!("{safe_orig}_{bid}_{safe_title}");
+                            let path = dir.join(fname);
+                            if fs::write(&path, &bytes).is_ok() {
+                                saved_path = Some(path.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            let tag = match sha_ok {
+                Some(true) => "SHA OK",
+                Some(false) => "SHA MISMATCH",
+                None => "DONE",
+            };
+            self.last_notice = Some(format!(
+                "Bulletin '{title}' from {orig_up} complete ({tag}, {total_bytes} B)"
+            ));
+        } else if phase == "error" {
+            self.last_notice = Some(format!(
+                "Bulletin bid={bid} error: {}",
+                error.as_deref().unwrap_or("unknown")
+            ));
+        }
+
+        if let Some(item) = self
+            .bulletins
+            .iter_mut()
+            .find(|b| b.bid == bid && b.orig == orig_up)
+        {
+            item.phase = phase;
+            if !dst.is_empty() {
+                item.dst = dst;
+            }
+            if !title.is_empty() {
+                item.title = title;
+            }
+            if total_blocks > 0 {
+                item.total_blocks = total_blocks;
+            }
+            item.received_blocks = received_blocks;
+            item.missing_blocks = missing_blocks;
+            item.want_header = want_header;
+            if total_bytes > 0 {
+                item.total_bytes = total_bytes;
+            }
+            if sha256_hex.is_some() {
+                item.sha256_hex = sha256_hex;
+            }
+            if sha_ok.is_some() {
+                item.sha_ok = sha_ok;
+            }
+            if saved_path.is_some() {
+                item.saved_path = saved_path;
+            }
+            if preview_text.is_some() {
+                item.preview_text = preview_text;
+            }
+            if snr_db.is_some() {
+                item.snr_db = snr_db;
+            }
+            item.error = error;
+            item.updated_at = Utc::now();
+        } else {
+            if self.bulletins.len() >= MAX_BULLETIN_ITEMS {
+                self.bulletins.remove(0);
+            }
+            self.bulletins.push(BulletinItem {
+                bid,
+                orig: orig_up,
+                dst,
+                title,
+                outgoing: is_outgoing,
+                phase,
+                total_blocks,
+                received_blocks,
+                missing_blocks,
+                want_header,
+                total_bytes,
+                sha256_hex,
+                sha_ok,
+                saved_path,
+                preview_text,
+                pending_fill_requesters: Vec::new(),
+                pending_fill_blocks: Vec::new(),
+                snr_db,
+                error,
+                updated_at: Utc::now(),
+            });
         }
     }
 
@@ -2325,6 +2655,415 @@ impl AppController {
         self.send_cmd_async(ControlCmd::SetEnforceBandplan { enabled });
     }
 
+    // -----------------------------------------------------------------------
+    // v0.5.2 Shared-Channel #TALKGROUP Roundtable, 1-Hop Relay & FLAMP Bulletins
+    // -----------------------------------------------------------------------
+
+    pub fn join_talkgroup(&self, group: &str) {
+        let trimmed = group.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot join talkgroup.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::JoinTalkgroup { group: trimmed }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let norm = resp
+                                .extra
+                                .get("group")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            s.last_notice = Some(format!("Joined talkgroup {norm}"));
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Join talkgroup failed: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Join talkgroup RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn leave_talkgroup(&self, group: &str) {
+        let trimmed = group.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send_cmd_async(ControlCmd::LeaveTalkgroup { group: trimmed });
+    }
+
+    /// Transmit a chat datagram (`StreamId::Chat`) addressed to a `#TALKGROUP` and mirror it in `talkgroup_feed`.
+    pub fn send_talkgroup_chat(
+        &self,
+        group: &str,
+        text: &str,
+        gear: Option<String>,
+        carrier_hz: Option<f32>,
+    ) {
+        let trimmed = text.trim();
+        let raw_g = group.trim();
+        if trimmed.is_empty() || raw_g.is_empty() {
+            return;
+        }
+        let norm_g = if raw_g.starts_with('#') {
+            raw_g.to_ascii_uppercase()
+        } else {
+            format!("#{}", raw_g.to_ascii_uppercase())
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            let orig = st.config.callsign.trim().to_ascii_uppercase();
+            if st.talkgroup_feed.len() >= MAX_TALKGROUP_HISTORY {
+                st.talkgroup_feed.pop_front();
+            }
+            st.talkgroup_feed.push_back(TalkgroupMessage {
+                ts: Utc::now(),
+                group: norm_g.clone(),
+                orig,
+                via: None,
+                hop: 0,
+                seq: 0,
+                gear: gear.clone().unwrap_or_default(),
+                snr_db: None,
+                outgoing: true,
+                text: trimmed.to_owned(),
+            });
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::DgramTx {
+            dst: norm_g,
+            data_b64: B64.encode(trimmed.as_bytes()),
+            gear,
+            stream_id: StreamId::Chat as u8,
+            seq: None,
+            rv: 0,
+            ack_req: false,
+            carrier_hz,
+            backoff_ms: 0.0,
+        });
+    }
+
+    pub fn set_relay_enabled(&self, enabled: bool) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot change relay state.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::SetRelay { enabled }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let on = resp
+                                .extra
+                                .get("relay_enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(enabled);
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.relay_enabled = on;
+                            }
+                            s.last_notice = Some(if on {
+                                "Attended 1-hop skip-zone relay ENABLED.".into()
+                            } else {
+                                "Attended 1-hop skip-zone relay disabled.".into()
+                            });
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Relay toggle refused: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Relay RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn relay_last_talkgroup(&self, group: Option<String>) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot relay.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::RelayLast { group }) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                            s.last_notice = Some(format!("Queued manual 1-hop relay (seq={seq})."));
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Manual relay refused: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Manual relay RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn send_bulletin(
+        &self,
+        dst: &str,
+        title: &str,
+        bytes: Vec<u8>,
+        gear: Option<String>,
+        compress: bool,
+        carrier_hz: Option<f32>,
+    ) {
+        if bytes.is_empty() {
+            self.state.lock().unwrap().last_notice = Some("Bulletin payload is empty.".into());
+            (self.wake_ui)();
+            return;
+        }
+        if bytes.len() > ohf_proto::MAX_BULLETIN_BYTES {
+            self.state.lock().unwrap().last_notice = Some(format!(
+                "Bulletin too large ({} B; max {} B / 64 KiB).",
+                bytes.len(),
+                ohf_proto::MAX_BULLETIN_BYTES
+            ));
+            (self.wake_ui)();
+            return;
+        }
+        let dst_norm = dst.trim().to_ascii_uppercase();
+        let title_owned = title.trim().to_owned();
+        let b64 = B64.encode(&bytes);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot send bulletin.".into());
+                }
+                wake();
+                return;
+            };
+            let cmd = ControlCmd::BulletinSend {
+                dst: dst_norm.clone(),
+                title: title_owned.clone(),
+                data_b64: b64,
+                gear,
+                carrier_hz,
+                compress,
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let bid = resp.extra.get("bid").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let nblk = resp
+                                .extra
+                                .get("total_blocks")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            s.last_notice = Some(format!(
+                                "Queued bulletin '{title_owned}' to {dst_norm} (bid={bid}, {nblk} blocks)."
+                            ));
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Bulletin send failed: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Bulletin send RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn send_bulletin_file(
+        &self,
+        dst: &str,
+        path: &Path,
+        gear: Option<String>,
+        compress: bool,
+        carrier_hz: Option<f32>,
+    ) {
+        match read_bulletin_file(path) {
+            Ok(bytes) => {
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("bulletin.bin");
+                self.send_bulletin(dst, title, bytes, gear, compress, carrier_hz);
+            }
+            Err(e) => {
+                self.state.lock().unwrap().last_notice = Some(e);
+                (self.wake_ui)();
+            }
+        }
+    }
+
+    pub fn request_bulletin_fills(
+        &self,
+        orig: &str,
+        bid: u16,
+        dst: &str,
+        gear: Option<String>,
+        carrier_hz: Option<f32>,
+    ) {
+        let orig_u = orig.trim().to_ascii_uppercase();
+        let dst_u = dst.trim().to_ascii_uppercase();
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot request fills.".into());
+                }
+                wake();
+                return;
+            };
+            let cmd = ControlCmd::BulletinReqFills {
+                bid,
+                orig: orig_u.clone(),
+                dst: dst_u.clone(),
+                gear,
+                carrier_hz,
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            s.last_notice = Some(format!(
+                                "Queued fill request for {orig_u} bid={bid} -> {dst_u}."
+                            ));
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Fill request failed: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Fill request RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    /// `orig` is the bulletin's author (needed when bulletins from two stations share `bid`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_bulletin_fills(
+        &self,
+        bid: u16,
+        orig: Option<String>,
+        dst: Option<String>,
+        blocks: Vec<u16>,
+        include_header: bool,
+        gear: Option<String>,
+        carrier_hz: Option<f32>,
+    ) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot send fills.".into());
+                }
+                wake();
+                return;
+            };
+            let orig_u = orig.map(|o| o.trim().to_ascii_uppercase()).filter(|o| !o.is_empty());
+            let cmd = ControlCmd::BulletinSendFills {
+                bid,
+                orig: orig_u.clone(),
+                dst,
+                gear,
+                carrier_hz,
+                blocks,
+                include_header,
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            let q = resp.extra.get("queued").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if let Some(item) = s.bulletins.iter_mut().find(|b| {
+                                b.bid == bid && orig_u.as_ref().is_none_or(|o| &b.orig == o)
+                            }) {
+                                item.pending_fill_blocks.clear();
+                                item.pending_fill_requesters.clear();
+                                item.want_header = false;
+                            }
+                            s.last_notice = Some(format!(
+                                "Queued {q} fill frame(s) for bulletin bid={bid}."
+                            ));
+                        } else {
+                            s.last_notice = Some(format!(
+                                "Send fills refused: {}",
+                                resp.error.unwrap_or_else(|| "rejected".into())
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("Send fills RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
     /// Toggle 500 Hz Narrow Only mode live on the running daemon (without restarting).
     pub fn set_narrow_only_live(&self, enabled: bool) {
         let prev = {
@@ -3099,6 +3838,35 @@ fn push_profile_blocking(
             wake();
         }
     }
+}
+
+/// Read a bulletin file, refusing anything over `MAX_BULLETIN_BYTES` *before* reading it, so a
+/// large file picked by mistake does not stall the UI thread or load gigabytes into memory.
+/// The read itself is also capped, for files whose metadata size is 0 or wrong (pipes, `/dev/*`).
+pub fn read_bulletin_file(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let max = ohf_proto::MAX_BULLETIN_BYTES;
+    let too_large = |n: u64| {
+        format!(
+            "Bulletin file {} is too large ({n} B; max {max} B / 64 KiB).",
+            path.display()
+        )
+    };
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to read bulletin file {}: {e}", path.display()))?;
+    if meta.len() > max as u64 {
+        return Err(too_large(meta.len()));
+    }
+    let f = fs::File::open(path)
+        .map_err(|e| format!("Failed to read bulletin file {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read bulletin file {}: {e}", path.display()))?;
+    if bytes.len() > max {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(bytes)
 }
 
 impl Drop for AppController {

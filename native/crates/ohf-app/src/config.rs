@@ -173,6 +173,9 @@ pub struct ClientConfig {
     /// Automatically switch session narrow/wide mode when picking a calling preset marked Narrow/Wide.
     #[serde(default = "default_true")]
     pub auto_narrow_on_preset: bool,
+    /// Talkgroups (`#PNWNET`, etc.) to auto-join when starting the managed daemon.
+    #[serde(default)]
+    pub default_talkgroups: Vec<String>,
 
     // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
@@ -269,6 +272,7 @@ impl Default for ClientConfig {
             bandplan_profile_id: default_bandplan_profile_id(),
             enforce_bandplan: false,
             auto_narrow_on_preset: true,
+            default_talkgroups: Vec::new(),
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,

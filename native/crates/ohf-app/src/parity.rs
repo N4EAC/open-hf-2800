@@ -28,6 +28,7 @@ pub enum UiFeature {
     AutoUpdater,
     SafetyHotkeysAbortHoldId,
     BandplanProfiles,
+    RoundtableAndBulletins,
 }
 
 impl UiFeature {
@@ -52,6 +53,7 @@ impl UiFeature {
         Self::AutoUpdater,
         Self::SafetyHotkeysAbortHoldId,
         Self::BandplanProfiles,
+        Self::RoundtableAndBulletins,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -76,6 +78,7 @@ impl UiFeature {
             Self::AutoUpdater => "Release Update Check & One-Click Apply",
             Self::SafetyHotkeysAbortHoldId => "Global Safety Controls (Abort / TX Hold / ID Now)",
             Self::BandplanProfiles => "Regional Bandplan Profiles & Verified Sync",
+            Self::RoundtableAndBulletins => "#TALKGROUP Roundtable, 1-Hop Relay & FLAMP Bulletins",
         }
     }
 }
@@ -167,7 +170,8 @@ mod tests {
                 | UiFeature::DiagnosticsBundleExport
                 | UiFeature::AutoUpdater
                 | UiFeature::SafetyHotkeysAbortHoldId
-                | UiFeature::BandplanProfiles => seen.contains(&f),
+                | UiFeature::BandplanProfiles
+                | UiFeature::RoundtableAndBulletins => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

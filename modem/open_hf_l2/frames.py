@@ -100,6 +100,10 @@ class StreamID(IntEnum):
     QSO = 10          # Structured rapid QSO / POTA / SOTA / Contest exchanges (compact CBOR over DGRAM)
     APRS = 11         # Verbatim APRS TNC2 info payloads (zero CBOR tax for HF iGates & KISS bridges)
     KISS = 12         # Raw binary AX.25 / packet frames bridged by KISS-over-TCP (:8100)
+    # 13/14 are registered for wire compatibility only: bulletins and relays are implemented in
+    # ohf-modemd (Rust) and deliberately not in this reference (see GEMINI.md, v0.5.2 roundtable).
+    BULLETIN = 13     # FLAMP-style multicast bulletins (CBOR hdr/blk/req) — Rust-only
+    RELAY = 14        # Attended 1-hop #TALKGROUP skip-zone relay envelope — Rust-only
     EXTENDED = 255    # Reserved escape for future extended service multiplexing
 
 

@@ -1038,3 +1038,375 @@ fn explicit_id_interval_survives_live_profile_switch() {
         .unwrap();
     assert!((engine2.id_interval_sec() - 840.0).abs() < 1e-6);
 }
+
+// ---------------------------------------------------------------------------
+// 7. v0.5.2 Shared-Channel NAV/CSMA, #TALKGROUP 1-Hop Relay & FLAMP Bulletins
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nav_defers_shared_channel_dgram_and_qsy_or_override_clears() {
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7PEER");
+    let rig_c = hub.attach("K7LIST");
+    let rig_u = hub.attach("W7AUTO");
+
+    rig_a.set_cat_freq(Some(14_105_000.0), true);
+    rig_b.set_cat_freq(Some(14_105_000.0), true);
+    rig_c.set_cat_freq(Some(14_105_000.0), true);
+    rig_u.set_cat_freq(Some(14_105_000.0), true);
+
+    let eng_a = OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a.clone(), None, None).unwrap();
+    let _eng_b = OpenHFLinkEngine::new(EngineConfig::new("W7PEER"), rig_b.clone(), None, None).unwrap();
+    let eng_c = OpenHFLinkEngine::new(EngineConfig::new("K7LIST"), rig_c.clone(), None, None).unwrap();
+    let mut cfg_u = EngineConfig::new("W7AUTO");
+    cfg_u.unattended = true;
+    let eng_u = OpenHFLinkEngine::new(cfg_u, rig_u.clone(), None, None).unwrap();
+
+    // A sends a CONNECT to B; third-party stations C and U overhear it and set NAV.
+    eng_a.connect("W7PEER", None, None).unwrap();
+    eng_a.run_tick(Duration::from_millis(5));
+    assert_eq!(rig_a.tx_burst_count(), 1);
+
+    eng_c.run_tick(Duration::from_millis(5));
+    eng_u.run_tick(Duration::from_millis(5));
+
+    let st_c = eng_c.get_status();
+    assert!(
+        st_c.nav_remaining_sec > 0.5,
+        "expected third-party NAV > 0.5s, got {}",
+        st_c.nav_remaining_sec
+    );
+    assert!(
+        st_c.nav_source.as_deref().unwrap_or("").contains("NT7S"),
+        "expected nav_source to reference NT7S, got {:?}",
+        st_c.nav_source
+    );
+
+    // While NAV is active, C's queued shared-channel datagram must defer.
+    eng_c
+        .send_datagram("#PNWNET", b"HELLO", Some(GearId::G2), StreamId::Chat as u8, None, 0, false, None, 0.0)
+        .unwrap();
+    eng_c.run_tick(Duration::from_millis(5));
+    assert_eq!(rig_c.tx_burst_count(), 0, "NAV should defer shared-channel TX");
+
+    // Unattended station U also sets NAV and cannot override BUSY/NAV.
+    assert!(eng_u.get_status().nav_remaining_sec > 0.5);
+    assert!(!eng_u.set_ignore_busy(true));
+
+    // QSY >= 100 Hz on C clears NAV and drops stale queued datagram cleanly.
+    let (ok, _, _) = eng_c.set_dial_freq_hz(7_088_000.0);
+    assert!(ok);
+    let st_c_after_qsy = eng_c.get_status();
+    assert_eq!(st_c_after_qsy.nav_remaining_sec, 0.0);
+    assert!(st_c_after_qsy.nav_source.is_none());
+    assert_eq!(st_c_after_qsy.pending_dgrams, 0);
+
+    // Attended override bypasses NAV.
+    eng_a.abort();
+    eng_a.set_dial_freq_hz(7_088_000.0);
+    eng_a.connect("W7PEER", None, None).unwrap();
+    eng_a.run_tick(Duration::from_millis(5));
+    eng_c.run_tick(Duration::from_millis(5));
+    assert!(eng_c.get_status().nav_remaining_sec > 0.5);
+    assert!(eng_c.set_ignore_busy(true));
+    eng_c
+        .send_datagram("#PNWNET", b"URGENT", Some(GearId::G2), StreamId::Chat as u8, None, 0, false, None, 0.0)
+        .unwrap();
+    eng_c.run_tick(Duration::from_millis(5));
+    assert_eq!(rig_c.tx_burst_count(), 1, "attended override should bypass NAV");
+}
+
+#[test]
+fn roundtable_talkgroup_1hop_skip_zone_relay_dedup_and_unattended_refusal() {
+    use ohf_l2::TalkgroupRxEvent;
+
+    let hub = SimChannelHub::new();
+    // Skip-zone topology:
+    //   NT7S (A) cannot reach K7SKIP (C) directly, nor vice-versa.
+    //   W7REL (B) hears A and reaches C.
+    //   N7BOTH (D) hears both A and B (must receive message only once — deduped).
+    hub.set_impairment(Some(Arc::new(|sender, dst, iq| {
+        if (sender == "NT7S" && dst == "K7SKIP") || (sender == "K7SKIP" && dst == "NT7S") {
+            None
+        } else {
+            Some(iq.to_vec())
+        }
+    })));
+
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7REL");
+    let rig_c = hub.attach("K7SKIP");
+    let rig_d = hub.attach("N7BOTH");
+    let rig_u = hub.attach("W7AUTO");
+
+    let rx_b: Arc<Mutex<Vec<TalkgroupRxEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_c: Arc<Mutex<Vec<TalkgroupRxEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_d: Arc<Mutex<Vec<TalkgroupRxEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mk_cb = |sink: Arc<Mutex<Vec<TalkgroupRxEvent>>>| EngineCallbacks {
+        on_talkgroup_rx: Some(Arc::new(move |ev| {
+            sink.lock().unwrap().push(ev);
+        })),
+        ..Default::default()
+    };
+
+    let eng_a = OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a.clone(), None, None).unwrap();
+    let eng_b = OpenHFLinkEngine::new(EngineConfig::new("W7REL"), rig_b.clone(), None, None).unwrap();
+    let eng_c = OpenHFLinkEngine::new(EngineConfig::new("K7SKIP"), rig_c.clone(), None, None).unwrap();
+    let eng_d = OpenHFLinkEngine::new(EngineConfig::new("N7BOTH"), rig_d.clone(), None, None).unwrap();
+    eng_b.set_callbacks(mk_cb(rx_b.clone()));
+    eng_c.set_callbacks(mk_cb(rx_c.clone()));
+    eng_d.set_callbacks(mk_cb(rx_d.clone()));
+
+    let mut cfg_u = EngineConfig::new("W7AUTO");
+    cfg_u.unattended = true;
+    let eng_u = OpenHFLinkEngine::new(cfg_u, rig_u.clone(), None, None).unwrap();
+
+    // Unattended station hard-refuses auto-relay and manual relay.
+    assert!(eng_u.set_relay_enabled(true).is_err());
+    assert!(eng_u.relay_last_talkgroup(None).is_err());
+
+    // All attended stations join #PNWNET; B & C enable attended 1-hop relay.
+    assert_eq!(eng_a.join_talkgroup("pnwnet").unwrap(), "#PNWNET");
+    assert_eq!(eng_b.join_talkgroup("#PNWNET").unwrap(), "#PNWNET");
+    assert_eq!(eng_c.join_talkgroup("#PNWNET").unwrap(), "#PNWNET");
+    assert_eq!(eng_d.join_talkgroup("#PNWNET").unwrap(), "#PNWNET");
+    assert!(eng_b.set_relay_enabled(true).unwrap());
+    assert!(eng_c.set_relay_enabled(true).unwrap());
+
+    // A transmits a direct #PNWNET message.
+    eng_a
+        .send_datagram("#PNWNET", b"CQ PNWNET DE NT7S", Some(GearId::G2), StreamId::Chat as u8, None, 0, false, None, 0.0)
+        .unwrap();
+
+    let delivered = wait_until(Duration::from_secs(5), || {
+        eng_a.run_tick(Duration::from_millis(10));
+        eng_b.run_tick(Duration::from_millis(10));
+        eng_c.run_tick(Duration::from_millis(10));
+        eng_d.run_tick(Duration::from_millis(10));
+        !rx_c.lock().unwrap().is_empty()
+    });
+    assert!(delivered, "K7SKIP should receive NT7S message via W7REL 1-hop relay");
+
+    // Pump extra ticks to verify C never re-relays hop=1 and D never sees duplicates.
+    for _ in 0..25 {
+        eng_b.run_tick(Duration::from_millis(10));
+        eng_c.run_tick(Duration::from_millis(10));
+        eng_d.run_tick(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let b_evs = rx_b.lock().unwrap().clone();
+    let c_evs = rx_c.lock().unwrap().clone();
+    let d_evs = rx_d.lock().unwrap().clone();
+
+    assert_eq!(b_evs.len(), 1);
+    assert_eq!(b_evs[0].orig, "NT7S");
+    assert_eq!(b_evs[0].via, None);
+    assert_eq!(b_evs[0].hop, 0);
+    assert_eq!(b_evs[0].text, "CQ PNWNET DE NT7S");
+
+    assert_eq!(c_evs.len(), 1, "skip-zone station should receive exactly 1 relayed copy");
+    assert_eq!(c_evs[0].group, "#PNWNET");
+    assert_eq!(c_evs[0].orig, "NT7S");
+    assert_eq!(c_evs[0].via.as_deref(), Some("W7REL"));
+    assert_eq!(c_evs[0].hop, 1);
+    assert_eq!(c_evs[0].text, "CQ PNWNET DE NT7S");
+
+    assert_eq!(d_evs.len(), 1, "station hearing both direct and relay must dedup");
+    assert_eq!(d_evs[0].via, None);
+
+    assert_eq!(eng_b.get_status().relay_tx_count, 1);
+    assert_eq!(rig_c.tx_burst_count(), 0, "hop=1 relay must never be re-relayed");
+}
+
+#[test]
+fn flamp_bulletin_multicast_dropped_block_fill_and_sha256_verify() {
+    use base64::Engine as _;
+    use ohf_l2::BulletinEvent;
+
+    let hub = SimChannelHub::new();
+    let a_burst_num = Arc::new(AtomicUsize::new(0));
+    let drop_counter = Arc::clone(&a_burst_num);
+    // Drop burst #2 from NT7S -> W7RX (0=header, 1=block 0, 2=block 1 -> drop block 1).
+    hub.set_impairment(Some(Arc::new(move |sender, dst, iq| {
+        if sender == "NT7S" && dst == "W7RX" {
+            let n = drop_counter.fetch_add(1, Ordering::SeqCst);
+            if n == 2 {
+                return None;
+            }
+        }
+        Some(iq.to_vec())
+    })));
+
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7RX");
+    let rig_u = hub.attach("W7AUTO");
+
+    let evs_a: Arc<Mutex<Vec<BulletinEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: Arc<Mutex<Vec<BulletinEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb_a = EngineCallbacks {
+        on_bulletin_rx: Some(Arc::new({
+            let s = Arc::clone(&evs_a);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    };
+    let cb_b = EngineCallbacks {
+        on_bulletin_rx: Some(Arc::new({
+            let s = Arc::clone(&evs_b);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    };
+
+    let eng_a = OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a.clone(), None, None).unwrap();
+    let eng_b = OpenHFLinkEngine::new(EngineConfig::new("W7RX"), rig_b.clone(), None, None).unwrap();
+    eng_a.set_callbacks(cb_a);
+    eng_b.set_callbacks(cb_b);
+    let mut cfg_u = EngineConfig::new("W7AUTO");
+    cfg_u.unattended = true;
+    let eng_u = OpenHFLinkEngine::new(cfg_u, rig_u.clone(), None, None).unwrap();
+
+    // Unattended station refuses bulletin fill rebroadcast.
+    assert!(eng_u.send_bulletin_fills(1, None, None, &[0], false, None, None).is_err());
+
+    // Build a deterministic incompressible-ish 900-byte payload so at G2 (240B blocks) it needs >= 4 blocks.
+    let mut payload = Vec::with_capacity(900);
+    let mut x: u32 = 0x1234_5678;
+    for _ in 0..900 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        payload.push((x >> 24) as u8);
+    }
+
+    let (bid, total_blocks) = eng_a
+        .send_bulletin("#PNWNET", "wx-report.bin", &payload, Some(GearId::G2), None, false)
+        .unwrap();
+    assert!(total_blocks >= 3, "expected >= 3 blocks, got {total_blocks}");
+
+    // Pump until A drains its initial bulletin queue and B has received header + all non-dropped blocks.
+    let initial_done = wait_until(Duration::from_secs(6), || {
+        eng_a.run_tick(Duration::from_millis(10));
+        eng_b.run_tick(Duration::from_millis(10));
+        eng_a.get_status().pending_dgrams == 0
+            && evs_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.bid == bid && e.received_blocks == total_blocks - 1 && e.missing_blocks == vec![1])
+    });
+    assert!(initial_done, "B should be missing exactly block [1] after drop");
+
+    // B transmits a compact FLAMP fill request for block [1].
+    eng_b
+        .request_bulletin_fills("NT7S", bid, "#PNWNET", Some(GearId::G2), None)
+        .unwrap();
+
+    let got_req = wait_until(Duration::from_secs(4), || {
+        eng_b.run_tick(Duration::from_millis(10));
+        eng_a.run_tick(Duration::from_millis(10));
+        evs_a
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.phase == "fill_req" && e.bid == bid && e.missing_blocks == vec![1])
+    });
+    assert!(got_req, "A should receive fill_req for missing block [1]");
+
+    // A (attended) sends the requested fill block(s).
+    let fill_count = eng_a
+        .send_bulletin_fills(bid, None, None, &[], false, Some(GearId::G2), None)
+        .unwrap();
+    assert_eq!(fill_count, 1);
+
+    let completed = wait_until(Duration::from_secs(4), || {
+        eng_a.run_tick(Duration::from_millis(10));
+        eng_b.run_tick(Duration::from_millis(10));
+        evs_b
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.phase == "complete" && e.bid == bid)
+    });
+    assert!(completed, "B should complete bulletin after receiving fill block");
+
+    let done_ev = evs_b
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.phase == "complete" && e.bid == bid)
+        .cloned()
+        .unwrap();
+    assert_eq!(done_ev.sha_ok, Some(true));
+    assert_eq!(done_ev.total_bytes as usize, payload.len());
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(done_ev.data_b64.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn rate_limited_auto_relay_is_deferred_not_dropped() {
+    use ohf_l2::{SimClock, TalkgroupRxEvent};
+
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7REL");
+
+    let rx_b: Arc<Mutex<Vec<TalkgroupRxEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let eng_a = OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a.clone(), None, None).unwrap();
+    // The relay station runs on a simulated clock so the 8 s relay spacing can be stepped over.
+    let clock_b = Arc::new(SimClock::new());
+    let eng_b = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("W7REL"),
+        rig_b.clone(),
+        None,
+        None,
+        clock_b.clone(),
+    )
+    .unwrap();
+    eng_b.set_callbacks(EngineCallbacks {
+        on_talkgroup_rx: Some(Arc::new({
+            let s = Arc::clone(&rx_b);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    });
+    eng_b.join_talkgroup("#PNWNET").unwrap();
+    assert!(eng_b.set_relay_enabled(true).unwrap());
+
+    // Two roundtable messages back to back: both mature inside one 8 s relay window.
+    for text in [&b"FIRST CHECK-IN"[..], &b"SECOND CHECK-IN"[..]] {
+        eng_a
+            .send_datagram("#PNWNET", text, Some(GearId::G2), StreamId::Chat as u8, None, 0, false, None, 0.0)
+            .unwrap();
+    }
+    let heard_both = wait_until(Duration::from_secs(6), || {
+        eng_a.run_tick(Duration::from_millis(10));
+        eng_b.run_tick(Duration::from_millis(10));
+        rx_b.lock().unwrap().len() == 2
+    });
+    assert!(heard_both, "relay station should hear both direct messages");
+
+    let pump_b = |secs: f64| {
+        let steps = (secs / 0.25).ceil() as usize;
+        for _ in 0..steps {
+            clock_b.advance(Duration::from_millis(250));
+            eng_b.run_tick(Duration::from_millis(5));
+        }
+    };
+
+    // Both relays mature; the first goes out, the second hits the rate limit.
+    pump_b(4.0);
+    assert_eq!(eng_b.get_status().relay_tx_count, 1);
+
+    // After the 8 s spacing the deferred relay must still go out.
+    pump_b(10.0);
+    assert_eq!(
+        eng_b.get_status().relay_tx_count,
+        2,
+        "rate-limited relay must be deferred, not dropped"
+    );
+    assert_eq!(rig_b.tx_burst_count(), 2);
+}

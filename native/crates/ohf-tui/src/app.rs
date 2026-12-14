@@ -26,34 +26,38 @@ pub enum TuiTab {
     QueueLogs = 2,
     Setup = 3,
     Help = 4,
+    Roundtable = 5,
 }
 
 impl TuiTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ChatFiles,
         Self::RapidQso,
         Self::QueueLogs,
         Self::Setup,
         Self::Help,
+        Self::Roundtable,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::ChatFiles => "1:Chat & Files",
+            Self::ChatFiles => "1:Chat",
             Self::RapidQso => "2:Rapid QSO",
-            Self::QueueLogs => "3:Queue & Logs",
-            Self::Setup => "4:Setup & Rig",
-            Self::Help => "5:Help & Parity",
+            Self::QueueLogs => "3:Queue",
+            Self::Setup => "4:Setup",
+            Self::Help => "5:Help",
+            Self::Roundtable => "6:Roundtable",
         }
     }
 
     pub const fn from_index(idx: usize) -> Self {
-        match idx % 5 {
+        match idx % 6 {
             0 => Self::ChatFiles,
             1 => Self::RapidQso,
             2 => Self::QueueLogs,
             3 => Self::Setup,
-            _ => Self::Help,
+            4 => Self::Help,
+            _ => Self::Roundtable,
         }
     }
 
@@ -62,7 +66,7 @@ impl TuiTab {
     }
 
     pub const fn prev(self) -> Self {
-        Self::from_index((self as usize + 4) % 5)
+        Self::from_index((self as usize + 5) % 6)
     }
 }
 
@@ -428,7 +432,7 @@ impl TuiApp {
         }
 
         if alt_mod {
-            if let KeyCode::Char(c @ '1'..='5') = key.code {
+            if let KeyCode::Char(c @ '1'..='6') = key.code {
                 let idx = (c as usize) - ('1' as usize);
                 self.active_tab = TuiTab::from_index(idx);
                 if self.input_mode == InputMode::SetupEdit {
@@ -644,6 +648,10 @@ impl TuiApp {
                 self.active_tab = TuiTab::Help;
                 return true;
             }
+            KeyCode::Char('6') => {
+                self.active_tab = TuiTab::Roundtable;
+                return true;
+            }
             KeyCode::Tab => {
                 self.active_tab = self.active_tab.next();
                 return true;
@@ -707,7 +715,7 @@ impl TuiApp {
             TuiTab::RapidQso => self.handle_rapid_qso_key(key),
             TuiTab::QueueLogs => self.handle_queue_logs_key(key),
             TuiTab::Setup => self.handle_setup_key(key),
-            TuiTab::Help => false,
+            TuiTab::Help | TuiTab::Roundtable => false,
         }
     }
 

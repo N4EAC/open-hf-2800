@@ -308,11 +308,12 @@ Press **`2`** in `[NORMAL]` mode to switch to **Rapid QSO**, designed for fast o
   - **`F8` / `Ctrl+T`:** Toggle **TX Hold** (halts in-flight TX and pauses queued items).
   - **`F9`:** Send explicit § 97.119 **CW / Station ID** now.
   - **`F2`:** Collapse/expand the live **RF Spectrum & RX/TX Audio Meter Deck**.
-  - **`1`–`5` / `F1`:** Switch tabs (**`1` Chat & Files**, **`2` Rapid QSO**, **`3` Queue & Logs**, **`4` Setup**, **`5` Help & Parity**).
+  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Queue**, **`4` Setup**, **`5` Help**, **`6` Roundtable**).
   - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
 - **Command-Bar Slash Commands (press `/` from any tab):**
   - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
   - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
+  - Roundtable & Bulletins: `/join <#GROUP>`, `/leave <#GROUP>`, `/groups`, `/say <#GROUP> <message>`, `/relay [on|off|last [#GROUP]]`, `/bulletin list`, `/bulletin send <#GROUP|QST> <title> | <text>`, `/bulletin file <#GROUP|QST> <path>`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`
   - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
   - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 80m`, `/qsy 80m n`, `/qsy +5`), `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
   - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`

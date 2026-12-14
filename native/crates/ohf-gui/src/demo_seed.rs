@@ -143,6 +143,12 @@ pub fn seed_demo_state(st: &mut AppState) {
         profile_name: "United States (FCC Part 97)".into(),
         enforce_bandplan: false,
         bandplan_advisory: None,
+        nav_remaining_sec: 0.0,
+        nav_source: None,
+        csma_backoff_sec: 0.0,
+        joined_talkgroups: vec!["#PNWNET".into()],
+        relay_enabled: false,
+        relay_tx_count: 0,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());
