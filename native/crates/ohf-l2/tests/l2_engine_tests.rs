@@ -1422,3 +1422,613 @@ fn rate_limited_auto_relay_is_deferred_not_dropped() {
     );
     assert_eq!(rig_b.tx_burst_count(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// 8. v0.5.2 Fail-Safe Coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) & Rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coordinated_qsy_same_band_commits_and_continues_session_on_new_freq() {
+    use ohf_l2::{QsyPhaseEvent, SimClock};
+
+    let hub = SimChannelHub::new();
+    hub.set_freq_selective(true);
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7PEER");
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+
+    let clock = Arc::new(SimClock::new());
+    let eng_a = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("NT7S"),
+        rig_a.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    let eng_b = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("W7PEER"),
+        rig_b.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+
+    let evs_a: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_chat_b: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+
+    eng_a.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_a);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    });
+    eng_b.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_b);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        on_stream_data: Some(Arc::new({
+            let s = Arc::clone(&rx_chat_b);
+            move |sid, _off, data, _fin| {
+                if sid == StreamId::Chat as u8 {
+                    s.lock().unwrap().extend_from_slice(&data);
+                }
+            }
+        })),
+        ..Default::default()
+    });
+
+    let pump_pair = |steps: usize| {
+        for _ in 0..steps {
+            clock.advance(Duration::from_millis(200));
+            eng_a.run_tick(Duration::from_millis(2));
+            eng_b.run_tick(Duration::from_millis(2));
+        }
+    };
+
+    // Establish 1-to-1 session on 14.115 MHz calling channel.
+    eng_a.connect("W7PEER", None, None).unwrap();
+    pump_pair(15);
+    assert_eq!(eng_a.link_state(), LinkState::Connected);
+    assert_eq!(eng_b.link_state(), LinkState::Connected);
+
+    // Propose clean same-band +5 kHz QSY to 14.120 MHz.
+    let qid = eng_a
+        .propose_qsy(14_120_000.0, Some(8), None, Some("off-calling"), false)
+        .unwrap();
+    assert_eq!(qid, 1);
+
+    pump_pair(25);
+
+    assert_eq!(eng_a.get_status().dial_freq_hz, Some(14_120_000.0));
+    assert_eq!(eng_b.get_status().dial_freq_hz, Some(14_120_000.0));
+    assert_eq!(eng_a.get_status().qsy_state, "idle");
+    assert_eq!(eng_b.get_status().qsy_state, "idle");
+    assert!(evs_a.lock().unwrap().iter().any(|e| e.phase == "committed" && e.qid == qid));
+    assert!(evs_b.lock().unwrap().iter().any(|e| e.phase == "committed" && e.qid == qid));
+
+    // Verify the active session continues cleanly on 14.120 MHz (frequency-selective!).
+    eng_a
+        .send_stream_data(StreamId::Chat as u8, b"QSY 14.120 OK!", false, Some(true), Some(true))
+        .unwrap();
+    pump_pair(20);
+    assert_eq!(rx_chat_b.lock().unwrap().as_slice(), b"QSY 14.120 OK!");
+}
+
+#[test]
+fn coordinated_qsy_atomically_rolls_back_when_target_slot_is_dead_or_busy() {
+    use ohf_l2::{L2RigBackend, QsyPhaseEvent, SimClock};
+
+    let hub = SimChannelHub::new();
+    hub.set_freq_selective(true);
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7PEER");
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+
+    // Drop every burst sent once either station tunes away from 14.115 MHz (simulating QRM/dead slot).
+    let rig_a_imp = rig_a.clone();
+    hub.set_impairment(Some(Arc::new(move |_sender, _dst, iq| {
+        if rig_a_imp.get_dial_freq_hz() == Some(14_120_000.0) {
+            None
+        } else {
+            Some(iq.to_vec())
+        }
+    })));
+
+    let clock = Arc::new(SimClock::new());
+    let eng_a = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("NT7S"),
+        rig_a.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    let eng_b = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("W7PEER"),
+        rig_b.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+
+    let evs_a: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_chat_b: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+
+    eng_a.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_a);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    });
+    eng_b.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_b);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        on_stream_data: Some(Arc::new({
+            let s = Arc::clone(&rx_chat_b);
+            move |sid, _off, data, _fin| {
+                if sid == StreamId::Chat as u8 {
+                    s.lock().unwrap().extend_from_slice(&data);
+                }
+            }
+        })),
+        ..Default::default()
+    });
+
+    let pump_pair = |steps: usize| {
+        for _ in 0..steps {
+            clock.advance(Duration::from_millis(250));
+            eng_a.run_tick(Duration::from_millis(2));
+            eng_b.run_tick(Duration::from_millis(2));
+        }
+    };
+
+    eng_a.connect("W7PEER", None, None).unwrap();
+    pump_pair(12);
+    assert_eq!(eng_a.link_state(), LinkState::Connected);
+    assert_eq!(eng_b.link_state(), LinkState::Connected);
+
+    // Propose QSY to 14.120 MHz with 6 s fallback timer.
+    let qid = eng_a
+        .propose_qsy(14_120_000.0, Some(6), None, Some("qrm"), false)
+        .unwrap();
+
+    // Pump enough for both sides to enter probing on 14.120 MHz.
+    pump_pair(8);
+    assert_eq!(eng_a.get_status().qsy_state, "probing");
+    assert_eq!(eng_b.get_status().qsy_state, "probing");
+    assert_eq!(eng_a.get_status().dial_freq_hz, Some(14_120_000.0));
+    assert_eq!(eng_b.get_status().dial_freq_hz, Some(14_120_000.0));
+
+    // Advance past the 6 s fallback window -> both atomically roll back to 14.115 MHz!
+    pump_pair(32);
+    assert_eq!(eng_a.get_status().dial_freq_hz, Some(14_115_000.0));
+    assert_eq!(eng_b.get_status().dial_freq_hz, Some(14_115_000.0));
+    assert_eq!(eng_a.get_status().qsy_state, "idle");
+    assert_eq!(eng_b.get_status().qsy_state, "idle");
+    assert_eq!(eng_a.link_state(), LinkState::Connected);
+    assert_eq!(eng_b.link_state(), LinkState::Connected);
+    assert!(evs_a.lock().unwrap().iter().any(|e| e.phase == "rolled_back" && e.qid == qid));
+    assert!(evs_b.lock().unwrap().iter().any(|e| e.phase == "rolled_back" && e.qid == qid));
+
+    // Session must still pass data cleanly back on 14.115 MHz!
+    eng_a
+        .send_stream_data(StreamId::Chat as u8, b"BACK ON 14.115!", false, Some(true), Some(true))
+        .unwrap();
+    pump_pair(16);
+    assert_eq!(rx_chat_b.lock().unwrap().as_slice(), b"BACK ON 14.115!");
+}
+
+#[test]
+fn coordinated_qsy_cross_band_confirmation_auto_bands_and_bandplan_guards() {
+    use ohf_l2::{QsyPhaseEvent, SimClock};
+    use ohf_proto::builtin_profile;
+
+    let hub = SimChannelHub::new();
+    hub.set_freq_selective(true);
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("M9IAN");
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+
+    let clock = Arc::new(SimClock::new());
+    let eng_a = OpenHFLinkEngine::new_with_clock(
+        EngineConfig::new("NT7S"),
+        rig_a.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    let mut cfg_b = EngineConfig::new("M9IAN");
+    cfg_b.bandplan_profile = builtin_profile("uk-rsgb").unwrap();
+    let eng_b = OpenHFLinkEngine::new_with_clock(
+        cfg_b,
+        rig_b.clone(),
+        None,
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+
+    let evs_a: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: Arc<Mutex<Vec<QsyPhaseEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    eng_a.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_a);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    });
+    eng_b.set_callbacks(EngineCallbacks {
+        on_qsy_event: Some(Arc::new({
+            let s = Arc::clone(&evs_b);
+            move |ev| s.lock().unwrap().push(ev)
+        })),
+        ..Default::default()
+    });
+
+    let pump_pair = |steps: usize| {
+        for _ in 0..steps {
+            clock.advance(Duration::from_millis(200));
+            eng_a.run_tick(Duration::from_millis(2));
+            eng_b.run_tick(Duration::from_millis(2));
+        }
+    };
+
+    eng_a.connect("M9IAN", None, None).unwrap();
+    pump_pair(12);
+    assert_eq!(eng_a.link_state(), LinkState::Connected);
+    assert_eq!(eng_b.link_state(), LinkState::Connected);
+
+    // 1. Legally blocked phone segment (14.250 MHz under us-fcc) is refused at initiator.
+    let err_phone = eng_a
+        .propose_qsy(14_250_000.0, Some(8), Some(false), None, true)
+        .unwrap_err();
+    assert!(err_phone.contains("blocked"), "unexpected error: {err_phone}");
+
+    // 2. Cross-band 20m -> 40m without confirmed=true and empty auto_bands is refused at initiator.
+    let err_xb = eng_a
+        .propose_qsy(7_088_000.0, Some(8), Some(false), Some("band-change"), false)
+        .unwrap_err();
+    assert!(err_xb.contains("Cross-band"), "unexpected error: {err_xb}");
+
+    // 3. Initiator confirms cross-band -> Responder (empty auto_bands) must NOT auto-tune; enters awaiting_approval.
+    let qid1 = eng_a
+        .propose_qsy(7_088_000.0, Some(8), Some(false), Some("band-change"), true)
+        .unwrap();
+    pump_pair(8);
+    assert_eq!(eng_b.get_status().qsy_state, "awaiting_approval");
+    assert_eq!(eng_b.get_status().dial_freq_hz, Some(14_115_000.0));
+    assert!(evs_b
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "incoming_request" && e.requires_confirm && e.is_cross_band));
+
+    // Responder declines -> initiator receives rejection and stays on 14.115 MHz.
+    eng_b.respond_qsy(false, Some(qid1)).unwrap();
+    pump_pair(10);
+    assert_eq!(eng_a.get_status().qsy_state, "idle");
+    assert_eq!(eng_b.get_status().qsy_state, "idle");
+    assert_eq!(eng_a.get_status().dial_freq_hz, Some(14_115_000.0));
+    assert!(evs_a
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "rejected" && e.qid == qid1));
+
+    // 4. Responder whitelists "80m" in auto_bands, BUT UK/RSGB 3.581 MHz wide triggers a bandplan advisory,
+    //    so Responder MUST STILL require operator confirmation instead of auto-accepting wide!
+    eng_b.set_qsy_config(None, Some(vec!["80m".into(), "40m".into()])).unwrap();
+    let qid2 = eng_a
+        .propose_qsy(3_581_000.0, Some(8), Some(false), Some("80m-wide"), true)
+        .unwrap();
+    pump_pair(8);
+    assert_eq!(
+        eng_b.get_status().qsy_state,
+        "awaiting_approval",
+        "UK RSGB 80m 500 Hz bandplan advisory must block silent auto-accept for wide QSY"
+    );
+    assert!(eng_b.get_status().qsy_advisory.is_some());
+    eng_b.respond_qsy(false, Some(qid2)).unwrap();
+    pump_pair(10);
+
+    // 5. Now propose clean 40m (in Responder's auto_bands, zero bandplan advisory) -> auto-accepts & commits!
+    let qid3 = eng_a
+        .propose_qsy(7_088_000.0, Some(8), Some(false), Some("40m-clean"), true)
+        .unwrap();
+    pump_pair(25);
+    assert_eq!(eng_a.get_status().dial_freq_hz, Some(7_088_000.0));
+    assert_eq!(eng_b.get_status().dial_freq_hz, Some(7_088_000.0));
+    assert!(evs_a
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "committed" && e.qid == qid3));
+    assert!(evs_b
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "committed" && e.qid == qid3));
+}
+
+// ---------------------------------------------------------------------------
+// 8b. Coordinated QSY review fixes (session drop, stuck accept, qid namespaces,
+//     post-commit guard, peer cancel)
+// ---------------------------------------------------------------------------
+
+type QsyEvents = Arc<Mutex<Vec<ohf_l2::QsyPhaseEvent>>>;
+
+struct QsyPair {
+    hub: SimChannelHub,
+    rig_a: Arc<ohf_l2::SimRigBackend>,
+    rig_b: Arc<ohf_l2::SimRigBackend>,
+    clock: Arc<ohf_l2::SimClock>,
+    eng_a: OpenHFLinkEngine,
+    eng_b: OpenHFLinkEngine,
+    evs_a: QsyEvents,
+    evs_b: QsyEvents,
+}
+
+impl QsyPair {
+    fn connected() -> Self {
+        let hub = SimChannelHub::new();
+        hub.set_freq_selective(true);
+        let rig_a = hub.attach("NT7S");
+        let rig_b = hub.attach("W7PEER");
+        rig_a.set_cat_freq(Some(14_115_000.0), true);
+        rig_b.set_cat_freq(Some(14_115_000.0), true);
+        let clock = Arc::new(ohf_l2::SimClock::new());
+        let mk = |call: &str, rig: &Arc<ohf_l2::SimRigBackend>, evs: &QsyEvents| {
+            let eng = OpenHFLinkEngine::new_with_clock(
+                EngineConfig::new(call),
+                rig.clone(),
+                None,
+                None,
+                clock.clone(),
+            )
+            .unwrap();
+            let s = Arc::clone(evs);
+            eng.set_callbacks(EngineCallbacks {
+                on_qsy_event: Some(Arc::new(move |ev| s.lock().unwrap().push(ev))),
+                ..Default::default()
+            });
+            eng
+        };
+        let evs_a: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+        let evs_b: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+        let eng_a = mk("NT7S", &rig_a, &evs_a);
+        let eng_b = mk("W7PEER", &rig_b, &evs_b);
+        let p = Self {
+            hub,
+            rig_a,
+            rig_b,
+            clock,
+            eng_a,
+            eng_b,
+            evs_a,
+            evs_b,
+        };
+        p.eng_a.connect("W7PEER", None, None).unwrap();
+        p.pump(15);
+        assert_eq!(p.eng_a.link_state(), LinkState::Connected);
+        assert_eq!(p.eng_b.link_state(), LinkState::Connected);
+        p
+    }
+
+    fn pump(&self, steps: usize) {
+        for _ in 0..steps {
+            self.clock.advance(Duration::from_millis(200));
+            self.eng_a.run_tick(Duration::from_millis(2));
+            self.eng_b.run_tick(Duration::from_millis(2));
+        }
+    }
+
+    fn has(evs: &QsyEvents, phase: &str, qid: u16) -> bool {
+        evs.lock().unwrap().iter().any(|e| e.phase == phase && e.qid == qid)
+    }
+}
+
+#[test]
+fn qsy_session_drop_while_probing_rolls_the_rig_back() {
+    use ohf_l2::L2RigBackend;
+    let p = QsyPair::connected();
+    // Nothing is heard on 14.120, so both sides sit in "probing" there.
+    let rig_a = p.rig_a.clone();
+    p.hub.set_impairment(Some(Arc::new(move |_s, _d, iq| {
+        (rig_a.get_dial_freq_hz() != Some(14_120_000.0)).then(|| iq.to_vec())
+    })));
+    let qid = p.eng_a.propose_qsy(14_120_000.0, Some(30), None, None, false).unwrap();
+    p.pump(12);
+    assert_eq!(p.eng_a.get_status().qsy_state, "probing");
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_120_000.0));
+
+    // Operator hangs up mid-probe, long before the 30 s fallback.
+    p.eng_a.disconnect();
+    p.pump(3);
+    assert_eq!(
+        p.rig_a.get_dial_freq_hz(),
+        Some(14_115_000.0),
+        "a session that ends while probing must put the rig back on the original frequency"
+    );
+    assert_eq!(p.eng_a.get_status().qsy_state, "idle");
+    assert!(p
+        .evs_a
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "rolled_back" && e.qid == qid && e.reason.as_deref() == Some("session_ended")));
+}
+
+#[test]
+fn qsy_accept_that_never_goes_on_air_does_not_freeze_the_session() {
+    use ohf_l2::L2RigBackend;
+    let p = QsyPair::connected();
+    // B holds TX: its auto-accept stays queued and is never transmitted.
+    p.eng_b.set_tx_hold(true);
+    p.eng_a.propose_qsy(14_120_000.0, Some(8), None, None, false).unwrap();
+    p.pump(6);
+    assert_eq!(p.eng_b.get_status().qsy_state, "tuning");
+
+    // Well past QSY_ACCEPT_TX_TIMEOUT_SEC (20 s): B gives up instead of blocking data forever.
+    p.pump(120);
+    assert_eq!(
+        p.eng_b.get_status().qsy_state,
+        "idle",
+        "a responder whose accept never went out must not stay in 'tuning'"
+    );
+    assert!(p.evs_b.lock().unwrap().iter().any(|e| e.phase == "failed"));
+    p.eng_b.set_tx_hold(false);
+    p.pump(10);
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_115_000.0), "the stale accept must not retune B");
+}
+
+#[test]
+fn qsy_qids_from_each_side_do_not_collide_and_commit_guard_clears() {
+    use ohf_l2::L2RigBackend;
+    let p = QsyPair::connected();
+    let qa = p.eng_a.propose_qsy(14_120_000.0, Some(8), None, None, false).unwrap();
+    p.pump(25);
+    assert!(QsyPair::has(&p.evs_a, "committed", qa) && QsyPair::has(&p.evs_b, "committed", qa));
+
+    // Long past fallback_sec: the responder's post-commit guard was cleared by A's commit
+    // notice, so B must NOT roll back on its own.
+    p.pump(60);
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_120_000.0));
+    assert!(!QsyPair::has(&p.evs_b, "rolled_back", qa));
+
+    // B now proposes its own first QSY; B's qid counter also starts at 1.
+    let qb = p.eng_b.propose_qsy(14_125_000.0, Some(8), None, None, false).unwrap();
+    assert_eq!(qb, qa, "both sides allocate qid 1 first");
+    p.pump(25);
+    assert!(
+        QsyPair::has(&p.evs_b, "committed", qb),
+        "A must not drop B's QSY_REQ as a duplicate of its own committed qid"
+    );
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_125_000.0));
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_125_000.0));
+}
+
+#[test]
+fn qsy_responder_rolls_back_when_initiator_never_hears_its_confirm() {
+    use ohf_l2::L2RigBackend;
+    let p = QsyPair::connected();
+    // On 14.120 only A -> B gets through: B hears A's probe and commits, A never hears B.
+    let rig_b = p.rig_b.clone();
+    p.hub.set_impairment(Some(Arc::new(move |sender, _d, iq| {
+        let b_on_target = rig_b.get_dial_freq_hz() == Some(14_120_000.0);
+        (!(sender == "W7PEER" && b_on_target)).then(|| iq.to_vec())
+    })));
+    let qid = p.eng_a.propose_qsy(14_120_000.0, Some(8), None, None, false).unwrap();
+    p.pump(80);
+    assert!(QsyPair::has(&p.evs_b, "committed", qid), "B heard A's probe on target");
+    assert!(QsyPair::has(&p.evs_a, "rolled_back", qid), "A never heard B on target");
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_115_000.0));
+    assert_eq!(
+        p.rig_b.get_dial_freq_hz(),
+        Some(14_115_000.0),
+        "B must follow A back instead of staying alone on the target"
+    );
+    assert!(QsyPair::has(&p.evs_b, "rolled_back", qid));
+}
+
+#[test]
+fn qsy_cancel_by_initiator_clears_the_peers_approval_prompt() {
+    let p = QsyPair::connected();
+    // Cross-band, confirmed by A: B (empty auto_bands) must ask its operator.
+    let qid = p.eng_a.propose_qsy(7_088_000.0, Some(8), Some(false), None, true).unwrap();
+    p.pump(6);
+    assert_eq!(p.eng_b.get_status().qsy_state, "awaiting_approval");
+    p.eng_a.cancel_qsy().unwrap();
+    p.pump(6);
+    assert_eq!(
+        p.eng_b.get_status().qsy_state,
+        "idle",
+        "the initiator's cancel must reach the responder"
+    );
+    assert!(p
+        .evs_b
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.phase == "cancelled" && e.qid == qid && e.reason.as_deref() == Some("peer_cancelled")));
+    assert!(p.eng_b.respond_qsy(true, Some(qid)).is_err(), "nothing left to accept");
+}
+
+#[test]
+fn qsy_propose_reports_which_refusals_only_need_confirmation() {
+    let p = QsyPair::connected();
+    let xb = p
+        .eng_a
+        .propose_qsy_detailed(7_088_000.0, Some(8), Some(false), None, false)
+        .unwrap_err();
+    assert!(xb.needs_confirm, "cross-band refusal is confirmable: {}", xb.message);
+    let blocked = p
+        .eng_a
+        .propose_qsy_detailed(14_250_000.0, Some(8), Some(false), None, true)
+        .unwrap_err();
+    assert!(!blocked.needs_confirm, "a legal block is not confirmable: {}", blocked.message);
+}
+
+#[test]
+fn qsy_commit_guard_blocks_concurrent_propose_and_clears_on_fresh_peer_req() {
+    use ohf_l2::L2RigBackend;
+    let p = QsyPair::connected();
+
+    // Let A -> B confirm and B -> A confirm pass, then drop A's follow-up commit notice so
+    // both sides have committed on 14.120 MHz while B's post-commit guard stays armed.
+    let drop_a_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_flag = Arc::clone(&drop_a_commit);
+    let evs_b = Arc::clone(&p.evs_b);
+    p.hub.set_impairment(Some(Arc::new(move |sender, _d, iq| {
+        if sender == "NT7S"
+            && drop_flag.load(std::sync::atomic::Ordering::SeqCst)
+            && evs_b.lock().unwrap().iter().any(|e| e.phase == "committed" && e.qid == 1)
+        {
+            return None;
+        }
+        Some(iq.to_vec())
+    })));
+    drop_a_commit.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let q1 = p.eng_a.propose_qsy(14_120_000.0, Some(10), None, None, false).unwrap();
+    p.pump(18);
+    assert!(QsyPair::has(&p.evs_a, "committed", q1));
+    assert!(QsyPair::has(&p.evs_b, "committed", q1));
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_120_000.0));
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_120_000.0));
+
+    // While B's commit guard is armed, B must refuse to start a new QSY of its own so an
+    // expiring guard cannot roll the rig back to 14.115 MHz mid-proposal.
+    let err = p
+        .eng_b
+        .propose_qsy_detailed(14_125_000.0, Some(8), None, None, false)
+        .unwrap_err();
+    assert!(!err.needs_confirm, "guard refusal is temporary, not confirmable: {}", err.message);
+    assert!(err.message.contains("confirm previous QSY"), "unexpected error: {}", err.message);
+
+    // Lift the impairment and have A immediately propose a fresh QSY (qid=2) from 14.120 MHz.
+    // B's handle_qsy_req must clear its stale guard from q1 and cleanly complete q2 without
+    // ever rolling back to 14.115 MHz.
+    drop_a_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+    let q2 = p.eng_a.propose_qsy(14_125_000.0, Some(8), None, None, false).unwrap();
+    assert_eq!(q2, 2);
+    p.pump(60);
+    assert!(QsyPair::has(&p.evs_a, "committed", q2));
+    assert!(QsyPair::has(&p.evs_b, "committed", q2));
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_125_000.0));
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_125_000.0));
+    assert!(!QsyPair::has(&p.evs_b, "rolled_back", q1));
+}

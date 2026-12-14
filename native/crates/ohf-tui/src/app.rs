@@ -107,6 +107,8 @@ pub enum SetupField {
     NarrowSlotsEnabled,
     CwIdEnabled,
     DefaultTalkgroups,
+    QsyAutoSameBand,
+    QsyAutoBands,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -137,6 +139,8 @@ impl SetupField {
         Self::NarrowSlotsEnabled,
         Self::CwIdEnabled,
         Self::DefaultTalkgroups,
+        Self::QsyAutoSameBand,
+        Self::QsyAutoBands,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -167,6 +171,8 @@ impl SetupField {
             Self::NarrowSlotsEnabled => "Decode 4 Narrow Slots (Enter=toggle)",
             Self::CwIdEnabled => "CW ID Enabled (Enter=toggle)",
             Self::DefaultTalkgroups => "Auto-Join Talkgroups (#GRP, ...)",
+            Self::QsyAutoSameBand => "QSY Auto-Accept Same-Band (Enter=toggle)",
+            Self::QsyAutoBands => "QSY Auto-Bands Whitelist (e.g. 40m, 20m)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -233,6 +239,14 @@ impl SetupField {
                     "(none)".into()
                 } else {
                     ohf_app::config::format_default_talkgroups(&cfg.default_talkgroups)
+                }
+            }
+            Self::QsyAutoSameBand => yes_no(cfg.qsy_auto_same_band).into(),
+            Self::QsyAutoBands => {
+                if cfg.qsy_auto_bands.is_empty() {
+                    "(always confirm cross-band)".into()
+                } else {
+                    ohf_app::config::format_auto_bands(&cfg.qsy_auto_bands)
                 }
             }
             Self::WinlinkEnabled => format!(
@@ -1082,6 +1096,13 @@ impl TuiApp {
                 st.config.cw_id_enabled = !st.config.cw_id_enabled;
                 self.setup_dirty = true;
             }
+            SetupField::QsyAutoSameBand => {
+                let next = !st.config.qsy_auto_same_band;
+                drop(st);
+                // Push to the running daemon too (remote-attach included), not just the config.
+                self.ctrl.set_qsy_config_live(Some(next), None);
+                self.setup_dirty = true;
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1122,6 +1143,9 @@ impl TuiApp {
                     SetupField::DefaultTalkgroups => {
                         ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups)
                     }
+                    SetupField::QsyAutoBands => {
+                        ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands)
+                    }
                     _ => other.value_from(&st.config),
                 };
                 drop(st);
@@ -1136,6 +1160,7 @@ impl TuiApp {
         let mut live_gain: Option<f32> = None;
         let mut live_busy: Option<(String, f32)> = None;
         let mut live_expire: Option<Option<f32>> = None;
+        let mut live_qsy_bands: Option<Vec<String>> = None;
         let mut err: Option<String> = None;
         {
             let mut st = self.ctrl.state.lock().unwrap();
@@ -1233,6 +1258,15 @@ impl TuiApp {
                         Err(e) => err = Some(e),
                     }
                 }
+                SetupField::QsyAutoBands => {
+                    match ohf_app::config::parse_auto_bands_input(trimmed) {
+                        Ok(bands) => {
+                            st.config.qsy_auto_bands = bands.clone();
+                            live_qsy_bands = Some(bands);
+                        }
+                        Err(e) => err = Some(e),
+                    }
+                }
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
             }
@@ -1250,6 +1284,9 @@ impl TuiApp {
         }
         if let Some(exp) = live_expire {
             self.ctrl.set_tx_expire_live(exp);
+        }
+        if let Some(bands) = live_qsy_bands {
+            self.ctrl.set_qsy_config_live(None, Some(bands));
         }
     }
 
@@ -1726,6 +1763,40 @@ mod tests {
             ctrl.state.lock().unwrap().config.default_talkgroups,
             vec!["#PNWNET".to_owned(), "#ARES/7".to_owned()],
             "invalid talkgroup edit must preserve prior config"
+        );
+
+        // Coordinated QSY auto_bands whitelist & toggle
+        app.activate_setup_field(SetupField::QsyAutoSameBand);
+        assert!(!ctrl.state.lock().unwrap().config.qsy_auto_same_band);
+        app.apply_setup_text_edit(SetupField::QsyAutoBands, "40M, 20m");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.qsy_auto_bands,
+            vec!["40m".to_owned(), "20m".to_owned()]
+        );
+        app.apply_setup_text_edit(SetupField::QsyAutoBands, "2m");
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.qsy_auto_bands,
+            vec!["40m".to_owned(), "20m".to_owned()],
+            "invalid band edit must preserve prior auto_bands"
+        );
+
+        // With a modem attached (remote-attach included), QSY Setup edits reach the daemon live.
+        let (conn, log) = ohf_app::testkit::FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        app.activate_setup_field(SetupField::QsyAutoSameBand);
+        let cmd = ohf_app::testkit::FakeDaemon::wait_for_cmd(&log, "SET_QSY_CONFIG")
+            .expect("toggling QSY auto-accept must push SET_QSY_CONFIG");
+        assert_eq!(cmd["auto_accept_same_band"], serde_json::json!(true));
+        app.apply_setup_text_edit(SetupField::QsyAutoBands, "15m");
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5)
+            && !log.lock().unwrap().iter().any(|v| v["auto_bands"] == serde_json::json!(["15m"]))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            log.lock().unwrap().iter().any(|v| v["auto_bands"] == serde_json::json!(["15m"])),
+            "auto_bands edit must push SET_QSY_CONFIG"
         );
     }
 }

@@ -76,6 +76,9 @@ impl FrontendParity for TuiParity {
             UiFeature::RoundtableAndBulletins => {
                 FeatureSupport::Supported("Tab 6 Roundtable/Bulletins, header NAV/CSMA badges, /join, /leave, /groups, /say, /relay, /bulletin")
             }
+            UiFeature::CoordinatedCatQsy => {
+                FeatureSupport::Supported("/qsy-peer, /qsy-accept, /qsy-decline, /qsy-cancel, header QSY badge, Tab 4 QSY auto-same-band & auto_bands whitelist")
+            }
         }
     }
 }

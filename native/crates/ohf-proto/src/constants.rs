@@ -178,3 +178,46 @@ pub mod beacon_caps {
     pub const WIDE: u8 = 0x40;
     pub const SPOTTER: u8 = 0x80;
 }
+
+/// ADIF 3.1.4 amateur band for a dial frequency in Hz (`"160m"` … `"6m"`, `"4m"`), or `None`
+/// outside the bands. The single band table shared by QSY cross-band checks in `ohf-l2`, the
+/// GUI/TUI pre-checks and ADIF logging in `ohf-app`, so they can never disagree.
+pub fn amateur_band_for_freq_hz(freq_hz: f64) -> Option<&'static str> {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return None;
+    }
+    const BANDS: [(f64, f64, &str); 12] = [
+        (1.8, 2.0, "160m"),
+        (3.5, 4.0, "80m"),
+        (5.06, 5.45, "60m"),
+        (7.0, 7.3, "40m"),
+        (10.1, 10.15, "30m"),
+        (14.0, 14.35, "20m"),
+        (18.068, 18.168, "17m"),
+        (21.0, 21.45, "15m"),
+        (24.89, 24.99, "12m"),
+        (28.0, 29.7, "10m"),
+        (50.0, 54.0, "6m"),
+        (70.0, 71.0, "4m"),
+    ];
+    let mhz = freq_hz / 1e6;
+    BANDS
+        .iter()
+        .find(|(lo, hi, _)| (*lo..=*hi).contains(&mhz))
+        .map(|(_, _, name)| *name)
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::amateur_band_for_freq_hz;
+
+    #[test]
+    fn adif_band_edges() {
+        assert_eq!(amateur_band_for_freq_hz(5_100_000.0), Some("60m"));
+        assert_eq!(amateur_band_for_freq_hz(5_403_500.0), Some("60m"));
+        assert_eq!(amateur_band_for_freq_hz(5_500_000.0), None);
+        assert_eq!(amateur_band_for_freq_hz(14_115_000.0), Some("20m"));
+        assert_eq!(amateur_band_for_freq_hz(10_000_000.0), None);
+        assert_eq!(amateur_band_for_freq_hz(f64::NAN), None);
+    }
+}

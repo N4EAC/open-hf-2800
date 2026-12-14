@@ -3,6 +3,8 @@
 pub mod adif;
 pub mod audio_select;
 pub mod client;
+#[doc(hidden)]
+pub mod testkit;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
@@ -44,10 +46,9 @@ pub use qsl::{
 };
 pub use state::{
     dgram_state_from_link_status, pack_file_stream_payload, read_bulletin_file,
-    telemetry_wake_interval, AppController,
-    AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus, ConnectionState,
-    FileTransferItem, HeardEntry, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir,
-    SOFTWARE_RENDERER_MAX_WAKE_FPS,
+    telemetry_wake_interval, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage,
+    ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt, QsoFeedItem,
+    TalkgroupMessage, TelemetryWakePacer, TransferDir, SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
@@ -413,6 +414,16 @@ winlink_enabled = true
             joined_talkgroups: vec![],
             relay_enabled: false,
             relay_tx_count: 0,
+            qsy_state: "idle".into(),
+            qsy_qid: None,
+            qsy_target_hz: None,
+            qsy_old_hz: None,
+            qsy_remaining_sec: 0.0,
+            qsy_cross_band: false,
+            qsy_reason: None,
+            qsy_advisory: None,
+            qsy_auto_same_band: true,
+            qsy_auto_bands: vec![],
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -548,6 +559,16 @@ winlink_enabled = true
                 joined_talkgroups: vec![],
                 relay_enabled: false,
                 relay_tx_count: 0,
+                qsy_state: "idle".into(),
+                qsy_qid: None,
+                qsy_target_hz: None,
+                qsy_old_hz: None,
+                qsy_remaining_sec: 0.0,
+                qsy_cross_band: false,
+                qsy_reason: None,
+                qsy_advisory: None,
+                qsy_auto_same_band: true,
+                qsy_auto_bands: vec![],
             }
         }
 
@@ -771,6 +792,8 @@ winlink_enabled = true
             (5_330_500.0, "60m"),
             (5_357_000.0, "60m"),
             (5_403_500.0, "60m"),
+            // ADIF 60m starts at 5.06 MHz; the QSY engine uses the same table.
+            (5_100_000.0, "60m"),
             (7_088_000.0, "40m"),
             (10_133_000.0, "30m"),
             (14_115_000.0, "20m"),
@@ -897,6 +920,16 @@ winlink_enabled = true
             joined_talkgroups: vec![],
             relay_enabled: false,
             relay_tx_count: 0,
+            qsy_state: "idle".into(),
+            qsy_qid: None,
+            qsy_target_hz: None,
+            qsy_old_hz: None,
+            qsy_remaining_sec: 0.0,
+            qsy_cross_band: false,
+            qsy_reason: None,
+            qsy_advisory: None,
+            qsy_auto_same_band: true,
+            qsy_auto_bands: vec![],
         };
         st.link_status = Some(ls);
 
@@ -966,6 +999,72 @@ winlink_enabled = true
             "offline /narrow on must not set Setup's permanent narrow_only (=> --narrow-only hard lock)"
         );
         assert!(notice.contains("No modem connected"), "unexpected notice: {notice}");
+    }
+
+    #[test]
+    fn qsy_proposal_needing_confirmation_raises_a_confirm_prompt_not_a_dead_end() {
+        use crate::testkit::FakeDaemon;
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        let (conn, log) = FakeDaemon::spawn(|cmd| {
+            if cmd["confirmed"] == serde_json::json!(true) {
+                serde_json::json!({"ok": true, "qid": 3})
+            } else {
+                serde_json::json!({
+                    "ok": false,
+                    "error": "Bandplan advisory at 14.0950 MHz: narrow only — confirm explicitly",
+                    "needs_confirm": true
+                })
+            }
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        ctrl.propose_qsy(14_095_000.0, None, None, Some("off-calling".into()), false);
+        let start = std::time::Instant::now();
+        let mut pending = None;
+        while pending.is_none() && start.elapsed() < std::time::Duration::from_secs(5) {
+            pending = ctrl.state.lock().unwrap().pending_qsy_confirm.clone();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = pending.expect("advisory refusal must raise a confirm prompt");
+        assert_eq!(p.freq_hz, 14_095_000.0);
+        assert_eq!(p.narrow, None, "confirm must keep the original narrow choice");
+        assert!(p.message.contains("Bandplan advisory"));
+        assert!(FakeDaemon::wait_for_cmd(&log, "QSY_PROPOSE").is_some());
+
+        // Confirming resends with confirmed=true and clears the prompt.
+        ctrl.propose_qsy(p.freq_hz, p.fallback_sec, p.narrow, p.reason, true);
+        let start = std::time::Instant::now();
+        while log.lock().unwrap().len() < 2 && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let second = log.lock().unwrap()[1].clone();
+        assert_eq!(second["confirmed"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn qsy_setup_policy_is_pushed_to_an_attached_daemon() {
+        use crate::testkit::FakeDaemon;
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        // Offline: config only, no "Modem is offline" error for a Setup edit.
+        ctrl.set_qsy_config_live(Some(false), None);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(!st.config.qsy_auto_same_band);
+            assert!(st.last_notice.is_none(), "offline Setup edit must not raise an error");
+        }
+        let (conn, log) = FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        ctrl.set_qsy_config_live(None, Some(vec!["40m".into()]));
+        let cmd = FakeDaemon::wait_for_cmd(&log, "SET_QSY_CONFIG")
+            .expect("Setup QSY change must reach the running daemon");
+        assert_eq!(cmd["auto_bands"], serde_json::json!(["40m"]));
     }
 
     #[cfg(unix)]

@@ -87,7 +87,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -136,6 +136,11 @@ impl ApiInner {
             st.joined_talkgroups,
             st.relay_enabled,
             st.relay_tx_count,
+            st.qsy_state,
+            st.qsy_qid,
+            st.qsy_target_hz,
+            st.qsy_auto_same_band,
+            st.qsy_auto_bands,
         )
     }
 
@@ -845,6 +850,100 @@ impl ApiInner {
                     json!({"ok": false, "cmd": cmd, "error": detail, "freq_hz": actual_hz})
                 }
             }
+            "QSY_PROPOSE" => {
+                let Some(freq_hz) = req_opt_f64!("freq_hz") else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing numeric 'freq_hz'"});
+                };
+                let fallback_sec = req_opt_u16!("fallback_sec");
+                let narrow = req_opt_bool!("narrow");
+                let reason = match req.get("reason") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'reason' must be a string, got {other}")
+                        });
+                    }
+                };
+                let confirmed = req_bool!("confirmed", false);
+                match self
+                    .engine
+                    .propose_qsy_detailed(freq_hz, fallback_sec, narrow, reason, confirmed)
+                {
+                    Ok(qid) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "qid": qid, "freq_hz": freq_hz})
+                    }
+                    // `needs_confirm`: resend with `"confirmed": true` after asking the operator.
+                    Err(e) => json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": e.message,
+                        "needs_confirm": e.needs_confirm,
+                    }),
+                }
+            }
+            "QSY_RESPOND" => {
+                let Some(accept) = req_opt_bool!("accept") else {
+                    return json!({"ok": false, "cmd": cmd, "error": "Missing boolean 'accept'"});
+                };
+                let qid = req_opt_u16!("qid");
+                match self.engine.respond_qsy(accept, qid) {
+                    Ok(()) => {
+                        self.broadcast_status(None);
+                        json!({"ok": true, "cmd": cmd, "accept": accept})
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "QSY_CANCEL" => match self.engine.cancel_qsy() {
+                Ok(()) => {
+                    self.broadcast_status(None);
+                    json!({"ok": true, "cmd": cmd})
+                }
+                Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+            },
+            "SET_QSY_CONFIG" => {
+                let auto_same = req_opt_bool!("auto_accept_same_band");
+                let auto_bands = match req.get("auto_bands") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "error": format!("'auto_bands' elements must be strings, got {item}")
+                                });
+                            };
+                            out.push(s.to_owned());
+                        }
+                        Some(out)
+                    }
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'auto_bands' must be an array of band strings, got {other}")
+                        });
+                    }
+                };
+                match self.engine.set_qsy_config(auto_same, auto_bands) {
+                    Ok(cfg) => {
+                        self.broadcast_status(None);
+                        json!({
+                            "ok": true,
+                            "cmd": cmd,
+                            "auto_accept_same_band": cfg.auto_accept_same_band,
+                            "auto_bands": cfg.auto_bands,
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
             "ID_NOW" => {
                 let text = req.get("text").and_then(JsonValue::as_str).unwrap_or("");
                 let cw = req_bool!("cw", false);
@@ -1067,6 +1166,7 @@ impl L2ApiServer {
             let i_resume = Arc::clone(&inner);
             let i_tg = Arc::clone(&inner);
             let i_bul = Arc::clone(&inner);
+            let i_qsy = Arc::clone(&inner);
 
             engine.update_callbacks(|cbs| {
                 let prev_stream = cbs.on_stream_data.take();
@@ -1257,6 +1357,29 @@ impl L2ApiServer {
                         "error": ev.error,
                     }));
                     if let Some(ref p) = prev_bul {
+                        p(ev);
+                    }
+                }));
+
+                let prev_qsy = cbs.on_qsy_event.take();
+                cbs.on_qsy_event = Some(Arc::new(move |ev| {
+                    i_qsy.broadcast(&json!({
+                        "event": "QSY_STATE",
+                        "phase": ev.phase,
+                        "qid": ev.qid,
+                        "peer": ev.peer,
+                        "from_hz": ev.from_hz,
+                        "to_hz": ev.to_hz,
+                        "from_band": ev.from_band,
+                        "to_band": ev.to_band,
+                        "is_cross_band": ev.is_cross_band,
+                        "narrow": ev.narrow,
+                        "fallback_sec": ev.fallback_sec,
+                        "requires_confirm": ev.requires_confirm,
+                        "advisory": ev.advisory,
+                        "reason": ev.reason,
+                    }));
+                    if let Some(ref p) = prev_qsy {
                         p(ev);
                     }
                 }));
@@ -1897,5 +2020,49 @@ mod tests {
         assert_eq!(r_lv["ok"], json!(true));
         assert_eq!(r_lv["removed"], json!(true));
         assert_eq!(r_lv["joined_talkgroups"], json!([]));
+    }
+
+    #[test]
+    fn coordinated_qsy_api_commands_enforce_strict_types_and_validate_auto_bands() {
+        let (inner, _eng) = make_test_api(false);
+
+        // SET_QSY_CONFIG validates types and band names
+        let r_ok = inner.handle_cmd(
+            r#"{"cmd":"SET_QSY_CONFIG","auto_accept_same_band":false,"auto_bands":["40M","20m","40m"]}"#,
+            1,
+        );
+        assert_eq!(r_ok["ok"], json!(true));
+        assert_eq!(r_ok["auto_accept_same_band"], json!(false));
+        assert_eq!(r_ok["auto_bands"], json!(["40m", "20m"]));
+
+        let r_bad_band = inner.handle_cmd(
+            r#"{"cmd":"SET_QSY_CONFIG","auto_bands":["2m"]}"#,
+            1,
+        );
+        assert_eq!(r_bad_band["ok"], json!(false));
+        let r_bad_bool = inner.handle_cmd(
+            r#"{"cmd":"SET_QSY_CONFIG","auto_accept_same_band":"yes"}"#,
+            1,
+        );
+        assert_eq!(r_bad_bool["ok"], json!(false));
+
+        // QSY_PROPOSE rejects wrong types and non-connected state
+        let r_bad_f = inner.handle_cmd(r#"{"cmd":"QSY_PROPOSE","freq_hz":"14120000"}"#, 1);
+        assert_eq!(r_bad_f["ok"], json!(false));
+        let r_bad_conf = inner.handle_cmd(
+            r#"{"cmd":"QSY_PROPOSE","freq_hz":14120000,"confirmed":"yes"}"#,
+            1,
+        );
+        assert_eq!(r_bad_conf["ok"], json!(false));
+        let r_nocat = inner.handle_cmd(r#"{"cmd":"QSY_PROPOSE","freq_hz":14120000}"#, 1);
+        assert_eq!(r_nocat["ok"], json!(false));
+
+        // QSY_RESPOND rejects missing/non-bool accept and idle state
+        let r_bad_resp = inner.handle_cmd(r#"{"cmd":"QSY_RESPOND","accept":"true"}"#, 1);
+        assert_eq!(r_bad_resp["ok"], json!(false));
+        let r_idle_resp = inner.handle_cmd(r#"{"cmd":"QSY_RESPOND","accept":true}"#, 1);
+        assert_eq!(r_idle_resp["ok"], json!(false));
+        let r_idle_cancel = inner.handle_cmd(r#"{"cmd":"QSY_CANCEL"}"#, 1);
+        assert_eq!(r_idle_cancel["ok"], json!(false));
     }
 }

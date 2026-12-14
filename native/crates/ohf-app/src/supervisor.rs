@@ -505,6 +505,13 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
             args.push(t.into());
         }
     }
+    if !cfg.qsy_auto_same_band {
+        args.push("--no-qsy-auto-same-band".into());
+    }
+    if !cfg.qsy_auto_bands.is_empty() {
+        args.push("--auto-bands".into());
+        args.push(cfg.qsy_auto_bands.join(","));
+    }
     if cfg.cw_id_enabled {
         args.push("--cw-id".into());
     } else {

@@ -315,6 +315,110 @@ pub fn execute_input_line(
             }
         }
 
+        "/qsy-peer" => {
+            if rest.is_empty() {
+                return CommandOutcome::Error(
+                    "Usage: /qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]".into(),
+                );
+            }
+            let mut target_tok: Option<&str> = None;
+            let mut fallback_sec: Option<u16> = None;
+            let mut narrow: Option<bool> = None;
+            let mut confirmed = false;
+            for &tok in &rest {
+                match tok.to_ascii_lowercase().as_str() {
+                    "--narrow" | "-n" => narrow = Some(true),
+                    "--wide" | "-w" => narrow = Some(false),
+                    "--confirm" | "-y" => confirmed = true,
+                    _ => {
+                        if target_tok.is_none() {
+                            target_tok = Some(tok);
+                        } else if fallback_sec.is_none() {
+                            match tok.parse::<u16>() {
+                                Ok(s) if (6..=60).contains(&s) => fallback_sec = Some(s),
+                                _ => {
+                                    return CommandOutcome::Error(format!(
+                                        "Invalid fallback_sec '{tok}' (use 6..=60 seconds)."
+                                    ));
+                                }
+                            }
+                        } else {
+                            return CommandOutcome::Error(format!(
+                                "Unexpected argument '{tok}'. Usage: /qsy-peer <target> [fallback_s] [--narrow] [--confirm]"
+                            ));
+                        }
+                    }
+                }
+            }
+            let Some(t) = target_tok else {
+                return CommandOutcome::Error(
+                    "Usage: /qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]".into(),
+                );
+            };
+            let (cur_hz, active_prof, auto_bands) = {
+                let st = ctrl.state.lock().unwrap();
+                let hz = st.link_status.as_ref().and_then(|ls| ls.dial_freq_hz);
+                let ab = st
+                    .link_status
+                    .as_ref()
+                    .map(|ls| ls.qsy_auto_bands.clone())
+                    .unwrap_or_else(|| st.config.qsy_auto_bands.clone());
+                (hz, st.active_bandplan().profile.clone(), ab)
+            };
+            let resolved = if t.starts_with('+') || t.starts_with('-') {
+                parse_qsy_or_offset_hz(t, cur_hz)
+            } else if let Some((hz, mode_opt)) = parse_qsy_input_for_profile(t, &active_prof) {
+                if narrow.is_none() {
+                    if let Some(m) = mode_opt {
+                        narrow = Some(m.is_narrow());
+                    }
+                }
+                Some(hz)
+            } else {
+                parse_qsy_or_offset_hz(t, cur_hz)
+            };
+            let Some(target_hz) = resolved else {
+                return CommandOutcome::Error(format!(
+                    "Could not parse QSY target '{t}' (relative +/-kHz requires live CAT dial frequency)."
+                ));
+            };
+            if let Some(old_hz) = cur_hz {
+                let old_b = ohf_app::freq_to_band(old_hz);
+                let new_b = ohf_app::freq_to_band(target_hz);
+                let is_xb = old_b != new_b || old_b.is_empty();
+                let wl = auto_bands.iter().any(|b| b.eq_ignore_ascii_case(new_b));
+                if is_xb && !wl && !confirmed {
+                    return CommandOutcome::Error(format!(
+                        "Cross-band QSY ({old_b} -> {new_b}, {:.4} MHz): verify antenna/ATU and rerun with '--confirm' (or add '{new_b}' to auto_bands).",
+                        target_hz / 1e6
+                    ));
+                }
+            }
+            ctrl.propose_qsy(target_hz, fallback_sec, narrow, None, confirmed);
+            CommandOutcome::Notice(format!(
+                "Proposing coordinated QSY to {:.4} MHz{}...",
+                target_hz / 1e6,
+                if narrow == Some(true) { " [500 Hz]" } else { "" }
+            ))
+        }
+
+        "/qsy-accept" => {
+            let qid = ctrl.state.lock().unwrap().pending_qsy.as_ref().map(|p| p.qid);
+            ctrl.respond_qsy(true, qid);
+            CommandOutcome::Notice("Accepting incoming coordinated QSY...".into())
+        }
+
+        "/qsy-decline" => {
+            let qid = ctrl.state.lock().unwrap().pending_qsy.as_ref().map(|p| p.qid);
+            ctrl.respond_qsy(false, qid);
+            CommandOutcome::Notice("Declining incoming coordinated QSY...".into())
+        }
+
+        "/qsy-cancel" => {
+            ctrl.cancel_qsy();
+            CommandOutcome::Notice("Cancelling active coordinated QSY...".into())
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {
@@ -1185,5 +1289,89 @@ mod tests {
             }
             other => panic!("expected Notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn coordinated_qsy_slash_commands_validate_and_guard_cross_band() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let ls: ohf_proto::LinkStatus = serde_json::from_value(serde_json::json!({
+            "callsign": "NT7S",
+            "state": "CONNECTED",
+            "peer": "W7PEER",
+            "session_id": 1,
+            "last_disconnect_reason": null,
+            "tx_gear": "G4",
+            "tx_bps": 3600,
+            "narrow_only": false,
+            "narrow_locked": false,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [600.0, 1150.0, 1700.0, 2250.0],
+            "monitor_dgrams": true,
+            "dial_freq_hz": 14_115_000.0,
+            "cat_live": true,
+            "rx_snr_db": 16.0,
+            "rx_evm_db": -18.0,
+            "tx_check": { "state": "OK", "reports": 1, "best_evm_db": -22.0 },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 1,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 1,
+            "frames_rx": 1,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0,
+            "id_due_in_sec": 500.0,
+            "qsy_auto_bands": []
+        }))
+        .unwrap();
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        assert!(matches!(
+            execute_input_line("/qsy-peer", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/qsy-peer +5 999", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        match execute_input_line("/qsy-peer +5 12", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("14.1200 MHz"), "got: {n}"),
+            other => panic!("expected Notice with 14.1200 MHz, got {other:?}"),
+        }
+        match execute_input_line("/qsy-peer 40m", &ctrl, 1500.0) {
+            CommandOutcome::Error(e) => {
+                assert!(e.contains("Cross-band") && e.contains("--confirm"), "got: {e}");
+            }
+            other => panic!("expected cross-band confirmation error, got {other:?}"),
+        }
+        assert!(matches!(
+            execute_input_line("/qsy-peer 40m --confirm", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/qsy-accept", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/qsy-decline", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert!(matches!(
+            execute_input_line("/qsy-cancel", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
     }
 }

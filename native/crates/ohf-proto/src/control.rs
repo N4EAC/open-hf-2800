@@ -214,6 +214,33 @@ pub enum ControlCmd {
     SetFreq {
         freq_hz: Option<f64>,
     },
+    /// Propose a fail-safe coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) on the active 1-to-1 session.
+    QsyPropose {
+        freq_hz: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_sec: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narrow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+    },
+    /// Accept or decline an incoming coordinated CAT QSY request awaiting operator approval.
+    QsyRespond {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qid: Option<u16>,
+    },
+    /// Cancel an outgoing proposal or abort an in-progress QSY probe (rolling back if probing).
+    QsyCancel,
+    /// Update live coordinated QSY auto-accept policy (`auto_accept_same_band` + `auto_bands` antenna whitelist).
+    SetQsyConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_accept_same_band: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_bands: Option<Vec<String>>,
+    },
     IdNow {
         #[serde(default)]
         text: String,
@@ -555,6 +582,36 @@ pub struct LinkStatus {
     /// Cumulative 1-hop roundtable relays transmitted in this daemon session.
     #[serde(default)]
     pub relay_tx_count: u64,
+    /// Coordinated CAT QSY handshake state (`"idle"`, `"proposing"`, `"awaiting_approval"`, `"tuning"`, `"probing"`).
+    #[serde(default)]
+    pub qsy_state: String,
+    /// Active QSY transaction ID when `qsy_state != "idle"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsy_qid: Option<u16>,
+    /// Target USB dial frequency (Hz) for an active coordinated QSY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsy_target_hz: Option<f64>,
+    /// Original USB dial frequency (Hz) to restore on atomic fallback rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsy_old_hz: Option<f64>,
+    /// Remaining seconds before QSY timeout / automatic fallback rollback (`0.0` when idle).
+    #[serde(default)]
+    pub qsy_remaining_sec: f32,
+    /// True if the active QSY crosses amateur bands (requires confirmation unless whitelisted in `qsy_auto_bands`).
+    #[serde(default)]
+    pub qsy_cross_band: bool,
+    /// Optional human-readable reason for the active QSY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsy_reason: Option<String>,
+    /// Regional bandplan advisory applying at the proposed QSY frequency, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsy_advisory: Option<String>,
+    /// True when same-band small-shift coordinated QSY requests auto-accept when CAT is live and bandplan is clean.
+    #[serde(default)]
+    pub qsy_auto_same_band: bool,
+    /// Antenna/ATU band whitelist (e.g. `["40m", "20m"]`) allowed to auto-accept cross-band QSY requests.
+    #[serde(default)]
+    pub qsy_auto_bands: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -755,6 +812,31 @@ pub enum ServerEvent {
         snr_db: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// Coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) lifecycle & approval notification.
+    QsyState {
+        /// `proposed`, `incoming_request`, `accepted`, `probing`, `committed`, `rolled_back`, `rejected`, `cancelled`, or `failed`.
+        phase: String,
+        qid: u16,
+        peer: String,
+        from_hz: f64,
+        to_hz: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_band: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_band: Option<String>,
+        #[serde(default)]
+        is_cross_band: bool,
+        #[serde(default)]
+        narrow: bool,
+        #[serde(default)]
+        fallback_sec: u16,
+        #[serde(default)]
+        requires_confirm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advisory: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 

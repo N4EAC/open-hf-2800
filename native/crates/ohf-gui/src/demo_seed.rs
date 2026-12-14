@@ -149,6 +149,16 @@ pub fn seed_demo_state(st: &mut AppState) {
         joined_talkgroups: vec!["#PNWNET".into()],
         relay_enabled: false,
         relay_tx_count: 0,
+        qsy_state: "idle".into(),
+        qsy_qid: None,
+        qsy_target_hz: None,
+        qsy_old_hz: None,
+        qsy_remaining_sec: 0.0,
+        qsy_cross_band: false,
+        qsy_reason: None,
+        qsy_advisory: None,
+        qsy_auto_same_band: true,
+        qsy_auto_bands: vec!["40m".into(), "20m".into()],
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

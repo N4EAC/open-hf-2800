@@ -232,6 +232,33 @@ pub struct BulletinItem {
     pub updated_at: DateTime<Utc>,
 }
 
+/// An outgoing coordinated QSY that needs the operator's explicit confirmation (cross-band
+/// without `auto_bands`, or a bandplan advisory). The GUI shows a confirm dialog; the TUI asks
+/// for `/qsy-peer … --confirm`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingQsyConfirm {
+    pub freq_hz: f64,
+    pub fallback_sec: Option<u16>,
+    pub narrow: Option<bool>,
+    pub reason: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingQsyPrompt {
+    pub qid: u16,
+    pub peer: String,
+    pub from_hz: f64,
+    pub to_hz: f64,
+    pub from_band: Option<String>,
+    pub to_band: Option<String>,
+    pub is_cross_band: bool,
+    pub narrow: bool,
+    pub fallback_sec: u16,
+    pub advisory: Option<String>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeardEntry {
     pub callsign: String,
@@ -315,6 +342,8 @@ pub struct AppState {
     pub qso_log: Vec<QsoLogEntry>,
     pub talkgroup_feed: VecDeque<TalkgroupMessage>,
     pub bulletins: Vec<BulletinItem>,
+    pub pending_qsy: Option<PendingQsyPrompt>,
+    pub pending_qsy_confirm: Option<PendingQsyConfirm>,
     pub active_slot_hz: f32,
     pub audio_inputs: Vec<AudioDeviceInfo>,
     pub audio_outputs: Vec<AudioDeviceInfo>,
@@ -354,6 +383,8 @@ impl AppState {
             qso_log: Vec::new(),
             talkgroup_feed: VecDeque::with_capacity(MAX_TALKGROUP_HISTORY),
             bulletins: Vec::new(),
+            pending_qsy: None,
+            pending_qsy_confirm: None,
             active_slot_hz: 1_500.0,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
@@ -1074,6 +1105,105 @@ impl AppState {
                     snr_db,
                     error,
                 );
+            }
+            ServerEvent::QsyState {
+                phase,
+                qid,
+                peer,
+                from_hz,
+                to_hz,
+                from_band,
+                to_band,
+                is_cross_band,
+                narrow,
+                fallback_sec,
+                requires_confirm,
+                advisory,
+                reason,
+            } => {
+                let mode_tag = if narrow { "500 Hz Narrow" } else { "Wide" };
+                let msg = match phase.as_str() {
+                    "incoming_request" => {
+                        if requires_confirm {
+                            self.pending_qsy = Some(PendingQsyPrompt {
+                                qid,
+                                peer: peer.clone(),
+                                from_hz,
+                                to_hz,
+                                from_band: from_band.clone(),
+                                to_band: to_band.clone(),
+                                is_cross_band,
+                                narrow,
+                                fallback_sec,
+                                advisory: advisory.clone(),
+                                reason: reason.clone(),
+                            });
+                        }
+                        let xb = if is_cross_band { " [CROSS-BAND]" } else { "" };
+                        format!(
+                            "Incoming QSY from {peer}: {:.4} -> {:.4} MHz ({mode_tag}){xb} — accept or decline.",
+                            from_hz / 1e6,
+                            to_hz / 1e6
+                        )
+                    }
+                    "proposed" => format!(
+                        "Proposed QSY to {peer}: {:.4} -> {:.4} MHz ({mode_tag}, fallback {fallback_sec}s)",
+                        from_hz / 1e6,
+                        to_hz / 1e6
+                    ),
+                    "accepted" => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Accepted QSY with {peer}: tuning {:.4} -> {:.4} MHz...",
+                            from_hz / 1e6,
+                            to_hz / 1e6
+                        )
+                    }
+                    "probing" => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Probing {peer} on {:.4} MHz (rollback to {:.4} MHz in {fallback_sec}s if no reply)...",
+                            to_hz / 1e6,
+                            from_hz / 1e6
+                        )
+                    }
+                    "committed" => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Coordinated QSY committed with {peer} on {:.4} MHz!",
+                            to_hz / 1e6
+                        )
+                    }
+                    "rolled_back" => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Coordinated QSY rolled back to {:.4} MHz ({}).",
+                            from_hz / 1e6,
+                            reason.as_deref().unwrap_or("fallback")
+                        )
+                    }
+                    "rejected" => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Coordinated QSY to {:.4} MHz rejected ({}).",
+                            to_hz / 1e6,
+                            reason.as_deref().unwrap_or("declined")
+                        )
+                    }
+                    "cancelled" => {
+                        self.pending_qsy = None;
+                        format!("Coordinated QSY to {:.4} MHz cancelled.", to_hz / 1e6)
+                    }
+                    _ => {
+                        self.pending_qsy = None;
+                        format!(
+                            "Coordinated QSY failed ({}).",
+                            reason.as_deref().unwrap_or("error")
+                        )
+                    }
+                };
+                self.last_notice = Some(msg.clone());
+                self.push_chat("QSY", msg, false, true);
             }
         }
     }
@@ -3062,6 +3192,152 @@ impl AppController {
             }
             wake();
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.5.2 Fail-Safe Coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`)
+    // -----------------------------------------------------------------------
+
+    pub fn propose_qsy(
+        &self,
+        freq_hz: f64,
+        fallback_sec: Option<u16>,
+        narrow: Option<bool>,
+        reason: Option<String>,
+        confirmed: bool,
+    ) {
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot propose coordinated QSY.".into());
+                }
+                wake();
+                return;
+            };
+            let cmd = ControlCmd::QsyPropose {
+                freq_hz,
+                fallback_sec,
+                narrow,
+                reason: reason.clone(),
+                confirmed,
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            s.pending_qsy_confirm = None;
+                            s.last_notice = Some(format!(
+                                "Proposed coordinated QSY to {:.4} MHz.",
+                                freq_hz / 1e6
+                            ));
+                        } else {
+                            let err = resp.error.clone().unwrap_or_else(|| "rejected".into());
+                            let needs_confirm = !confirmed
+                                && resp.extra.get("needs_confirm").and_then(|v| v.as_bool())
+                                    == Some(true);
+                            if needs_confirm {
+                                s.pending_qsy_confirm = Some(PendingQsyConfirm {
+                                    freq_hz,
+                                    fallback_sec,
+                                    narrow,
+                                    reason,
+                                    message: err.clone(),
+                                });
+                                s.last_notice = Some(format!(
+                                    "QSY needs confirmation: {err} (TUI: rerun /qsy-peer with --confirm)"
+                                ));
+                            } else {
+                                s.last_notice = Some(format!("QSY proposal refused: {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("QSY proposal RPC failed: {e}"));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    pub fn respond_qsy(&self, accept: bool, qid: Option<u16>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.pending_qsy = None;
+        }
+        (self.wake_ui)();
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    s.last_notice = Some("Modem is offline — cannot respond to QSY.".into());
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&ControlCmd::QsyRespond { accept, qid }) {
+                Ok(resp) if !resp.ok => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!(
+                            "QSY response error: {}",
+                            resp.error.unwrap_or_else(|| "rejected".into())
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.last_notice = Some(format!("QSY response RPC failed: {e}"));
+                    }
+                }
+                _ => {}
+            }
+            wake();
+        });
+    }
+
+    pub fn cancel_qsy(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.pending_qsy = None;
+        }
+        (self.wake_ui)();
+        self.send_cmd_async(ControlCmd::QsyCancel);
+    }
+
+    /// Apply a Setup change to the QSY auto-accept policy: store it in the config and, when a
+    /// modem is attached (managed or remote), push it to the running daemon. Offline, the
+    /// config reaches the daemon as `--no-qsy-auto-same-band` / `--auto-bands` at start.
+    pub fn set_qsy_config_live(&self, auto_accept_same_band: Option<bool>, auto_bands: Option<Vec<String>>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(a) = auto_accept_same_band {
+                st.config.qsy_auto_same_band = a;
+            }
+            if let Some(ref b) = auto_bands {
+                st.config.qsy_auto_bands = b.clone();
+            }
+        }
+        if self.conn.lock().unwrap().is_none() {
+            return;
+        }
+        self.send_cmd_async(ControlCmd::SetQsyConfig {
+            auto_accept_same_band,
+            auto_bands,
+        });
+    }
+
+    /// Attach an already-open daemon connection without the normal connect handshake.
+    /// For frontend tests that run against a scripted fake daemon.
+    #[doc(hidden)]
+    pub fn attach_connection_for_test(&self, conn: OhfConnection) {
+        *self.conn.lock().unwrap() = Some(Arc::new(conn));
     }
 
     /// Toggle 500 Hz Narrow Only mode live on the running daemon (without restarting).

@@ -12,6 +12,7 @@ pub mod file_transfer;
 pub mod frames;
 pub mod mac;
 pub mod qso;
+pub mod qsy;
 pub mod regulatory;
 pub mod telemetry;
 pub mod tx_quality;
@@ -41,8 +42,8 @@ pub use clock::{Clock, MonoTime, SimClock, WallClock};
 pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,
     BeaconRxInfo, BusySensitivitySettings, DgramAckInfo, DgramRxMeta, EngineCallbacks,
-    EngineConfig, EngineError, HeardStation, LinkState, OpenHFLinkEngine, StreamState,
-    TalkgroupRxEvent,
+    EngineConfig, EngineError, HeardStation, LinkState, OpenHFLinkEngine, QsyProposeError,
+    StreamState, TalkgroupRxEvent,
 };
 pub use mac::{
     estimate_burst_airtime_sec, nav_reservation_for_overheard, normalize_talkgroup,
@@ -64,6 +65,12 @@ pub use frames::{
 pub use qso::{
     append_adif_log, format_adif_record, format_aprs_tnc2, format_qso_human, freq_hz_to_band,
     gear_1cw_user_bytes, pack_qso_cbor, unpack_qso_cbor, AdifRecordInput, QsoError, QsoMessage,
+};
+pub use qsy::{
+    freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
+    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
+    QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_DEFAULT_FALLBACK_SEC,
+    QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, VALID_AUTO_BANDS,
 };
 pub use regulatory::{
     emission_bw_hz, emission_bw_hz_for_profile, evaluate_bandplan_advisory, evaluate_tx_policy,

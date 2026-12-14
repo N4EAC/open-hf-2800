@@ -178,6 +178,23 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
                 Color::LightBlue,
             ));
         }
+        if !l.qsy_state.is_empty() && l.qsy_state != "idle" {
+            top_spans.push(Span::raw(" "));
+            let lbl = if l.qsy_state == "awaiting_approval" {
+                format!(
+                    "QSY REQ {:.3} (/qsy-accept)",
+                    l.qsy_target_hz.unwrap_or(0.0) / 1e6
+                )
+            } else {
+                format!(
+                    "QSY {} {:.3} ({:.0}s)",
+                    l.qsy_state.to_ascii_uppercase(),
+                    l.qsy_target_hz.unwrap_or(0.0) / 1e6,
+                    l.qsy_remaining_sec
+                )
+            };
+            top_spans.push(badge(&lbl, Color::White, Color::Magenta));
+        }
         if l.rx_scans_shed_recent > 0 {
             top_spans.push(Span::raw(" "));
             top_spans.push(badge(
@@ -1164,6 +1181,7 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
         Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
         Line::from("  /qsy <14.115|40m|+5|-3>       /beacon   /id"),
+        Line::from("  /qsy-peer <target> [--confirm] /qsy-accept /qsy-decline /qsy-cancel"),
         Line::from("  /hold [on|off]                /ignore-busy [on|off]"),
         Line::from("  /busy <normal|low> [dB]       /tx-expire <sec|off>"),
         Line::from("  /tx-gain <0.05..1.5>          /ptt-test [ms]"),
