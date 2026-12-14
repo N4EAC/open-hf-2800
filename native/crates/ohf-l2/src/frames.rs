@@ -64,6 +64,8 @@ pub enum FrameType {
     Disconnect = 0x08,
     ConnBusy = 0x09,
     DataBurst = 0x0A,
+    QsyReq = 0x0B,
+    QsyAck = 0x0C,
 }
 
 impl FrameType {
@@ -79,6 +81,8 @@ impl FrameType {
             0x08 => Some(Self::Disconnect),
             0x09 => Some(Self::ConnBusy),
             0x0A => Some(Self::DataBurst),
+            0x0B => Some(Self::QsyReq),
+            0x0C => Some(Self::QsyAck),
             _ => None,
         }
     }

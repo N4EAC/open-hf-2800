@@ -340,6 +340,13 @@ pub fn is_safe_profile_filename(file: &str) -> bool {
     }
 }
 
+/// Maximum raw TOML size accepted for a single bandplan profile (256 KiB).
+pub const MAX_PROFILE_TOML_BYTES: usize = 256 * 1024;
+const MAX_PROFILE_BANDS: usize = 64;
+const MAX_BAND_SEGMENTS: usize = 256;
+const MAX_BAND_CHANNELS: usize = 256;
+const MAX_BAND_CALLING: usize = 64;
+
 /// Validate a parsed [`BandplanProfile`] for schema, frequency, and preset sanity.
 pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
     if p.schema_version != BANDPLAN_SCHEMA_VERSION {
@@ -390,9 +397,41 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
         }
     }
 
+    if p.bands.len() > MAX_PROFILE_BANDS {
+        return Err(BandplanError::Validation(format!(
+            "profile defines {} bands (max {})",
+            p.bands.len(),
+            MAX_PROFILE_BANDS
+        )));
+    }
+
     for band in &p.bands {
         if band.band.trim().is_empty() {
             return Err(BandplanError::Validation("band name must not be empty".into()));
+        }
+        if band.segments.len() > MAX_BAND_SEGMENTS {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} segments exceeds max {}",
+                band.band,
+                band.segments.len(),
+                MAX_BAND_SEGMENTS
+            )));
+        }
+        if band.channels.len() > MAX_BAND_CHANNELS {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} channels exceeds max {}",
+                band.band,
+                band.channels.len(),
+                MAX_BAND_CHANNELS
+            )));
+        }
+        if band.calling.len() > MAX_BAND_CALLING {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} calling presets exceeds max {}",
+                band.band,
+                band.calling.len(),
+                MAX_BAND_CALLING
+            )));
         }
         let [b_lo, b_hi] = band.edges_hz;
         if b_lo == 0 || b_lo >= b_hi {
@@ -468,6 +507,7 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
                     )));
                 }
                 if seg.effective_mode_enforcement() == EnforcementTier::Legal
+                    && !seg.modes.is_empty()
                     && !seg.modes.contains(&EmissionMode::Data)
                 {
                     return Err(BandplanError::Validation(format!(
@@ -492,6 +532,13 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
 
 /// Parse and strictly validate a TOML profile string.
 pub fn parse_and_validate_toml(raw: &str) -> Result<BandplanProfile, BandplanError> {
+    if raw.len() > MAX_PROFILE_TOML_BYTES {
+        return Err(BandplanError::Validation(format!(
+            "profile TOML is {} bytes (max {} bytes)",
+            raw.len(),
+            MAX_PROFILE_TOML_BYTES
+        )));
+    }
     let profile: BandplanProfile = toml::from_str(raw)?;
     validate_profile(&profile)?;
     Ok(profile)
@@ -499,6 +546,15 @@ pub fn parse_and_validate_toml(raw: &str) -> Result<BandplanProfile, BandplanErr
 
 /// Load and validate a profile from a TOML file on disk.
 pub fn load_profile_file(path: &Path) -> Result<BandplanProfile, BandplanError> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_PROFILE_TOML_BYTES as u64 {
+        return Err(BandplanError::Validation(format!(
+            "profile file {} is {} bytes (max {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_PROFILE_TOML_BYTES
+        )));
+    }
     let raw = fs::read_to_string(path)?;
     parse_and_validate_toml(&raw)
 }
@@ -988,6 +1044,41 @@ mod tests {
         }
     }
 
+    /// Profile sync and the registry decide "already current" by `revision` alone, so a revision
+    /// that has been published on `main` must never be reused for different bytes: stations
+    /// holding the old copy would keep it forever. Append each revision once it reaches `main`.
+    const PUBLISHED_PROFILE_REVISIONS: &[(&str, &str, &str)] = &[
+        ("us-fcc", "2026-12-13", "49ab55cde279e0f3303a3fb5265810c4ff882d0facde30443416be852d707548"),
+        ("uk-rsgb", "2026-12-13", "13c454a55f0af78db72fbae02e9d9098a4651c9bffb7bf5e8d87bf018bc3d0f0"),
+        ("iaru-r1", "2026-12-13", "2c0e9700b3c58432032bcec24429528918bec315ad77a3ceb0a8adc9dbb64cd5"),
+        ("iaru-r2", "2026-12-13", "d60c9eaaa78ea5e56ab906f43be9724c3fa76aab61b58e793925d88d8c0b0d5d"),
+        ("iaru-r3", "2026-12-13", "12fe0b95b9e8c25ea2d3ff343e036f7adba44c23d6edf1e7e4ddfab079a0bfd2"),
+        ("unrestricted", "2026-12-13", "bf4d949ea9b927a84dd3be63d3bc879cafe993f36359aa2b110d7dad61ef0b00"),
+    ];
+
+    #[test]
+    fn changed_profiles_bump_their_published_revision() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../profiles/manifest.json");
+        let manifest: ProfileManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        for entry in &manifest.profiles {
+            for (id, rev, sha) in PUBLISHED_PROFILE_REVISIONS {
+                if entry.id == *id && entry.revision == *rev {
+                    assert!(
+                        entry.sha256.eq_ignore_ascii_case(sha),
+                        "{} changed but still claims published revision {rev}: bump `revision` in the \
+                         .toml and manifest.json so synced copies are replaced",
+                        entry.file
+                    );
+                }
+                if entry.id == *id {
+                    assert!(entry.revision.as_str() >= *rev, "{} revision went backwards", entry.file);
+                }
+            }
+        }
+    }
+
     #[test]
     fn callsign_prefix_suggestions_pick_expected_profiles() {
         let reg = ProfileRegistry::builtin_only();
@@ -1089,5 +1180,19 @@ mod tests {
         assert_eq!(reg.get("my-custom").unwrap().profile.summary, "Version two");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn profile_parser_enforces_size_and_cardinality_bounds() {
+        let huge = "# ".repeat(MAX_PROFILE_TOML_BYTES / 2 + 10);
+        let err = parse_and_validate_toml(&huge).unwrap_err();
+        assert!(err.to_string().contains("max"), "unexpected error: {err}");
+
+        let mut too_many_bands = builtin_profile("us-fcc").unwrap();
+        let template_band = too_many_bands.bands[0].clone();
+        while too_many_bands.bands.len() <= MAX_PROFILE_BANDS {
+            too_many_bands.bands.push(template_band.clone());
+        }
+        assert!(validate_profile(&too_many_bands).is_err());
     }
 }

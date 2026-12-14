@@ -2,8 +2,8 @@
 
 use chrono::{Duration, Utc};
 use ohf_app::{
-    AppState, ConnectionState, FileTransferItem, HeardEntry, PttKind, QsoFeedItem, QsoLogEntry,
-    TransferDir,
+    AppState, BulletinItem, ConnectionState, FileTransferItem, HeardEntry, PttKind, QsoFeedItem,
+    QsoLogEntry, TalkgroupMessage, TransferDir,
 };
 use ohf_proto::{
     dbfs_to_u8, f32_to_q12, tag_flags, AudioDeviceInfo, ConstellationFrame, FftRow, GearId,
@@ -26,6 +26,9 @@ pub fn seed_demo_state(st: &mut AppState) {
     st.config.ref_level_db = -10.0;
     st.config.dyn_range_db = 90.0;
     st.config.winlink_enabled = true;
+    st.config.default_talkgroups = vec!["#PNWNET".into(), "#ARES".into()];
+    st.config.qsy_auto_same_band = true;
+    st.config.qsy_auto_bands = vec!["40m".into(), "20m".into()];
     st.active_slot_hz = 1500.0;
 
     st.conn_state = ConnectionState::Connected {
@@ -146,9 +149,19 @@ pub fn seed_demo_state(st: &mut AppState) {
         nav_remaining_sec: 0.0,
         nav_source: None,
         csma_backoff_sec: 0.0,
-        joined_talkgroups: vec!["#PNWNET".into()],
-        relay_enabled: false,
-        relay_tx_count: 0,
+        joined_talkgroups: vec!["#PNWNET".into(), "#ARES".into()],
+        relay_enabled: true,
+        relay_tx_count: 2,
+        qsy_state: "idle".into(),
+        qsy_qid: None,
+        qsy_target_hz: None,
+        qsy_old_hz: None,
+        qsy_remaining_sec: 0.0,
+        qsy_cross_band: false,
+        qsy_reason: None,
+        qsy_advisory: None,
+        qsy_auto_same_band: true,
+        qsy_auto_bands: vec!["40m".into(), "20m".into()],
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());
@@ -374,5 +387,116 @@ pub fn seed_demo_state(st: &mut AppState) {
         rst_rcvd: "+12".into(),
         gridsquare: "CN85".into(),
         comment: "POTA US-3182".into(),
+    });
+
+    // Seed Roundtable #TALKGROUP feed (including a 1-hop skip-zone relayed message)
+    for (age_s, group, orig, via, hop, seq, gear, snr, outgoing, text) in [
+        (
+            95,
+            "#PNWNET",
+            "W7AW",
+            None,
+            0,
+            101,
+            "G2",
+            Some(18.6),
+            false,
+            "PNW Roundtable open on 14.115 MHz — check-ins welcome!",
+        ),
+        (
+            72,
+            "#PNWNET",
+            "NT7S-1",
+            None,
+            0,
+            102,
+            "G2",
+            None,
+            true,
+            "NT7S-1 checking in from Amity OR (CN85kc), 1-hop relay enabled.",
+        ),
+        (
+            44,
+            "#PNWNET",
+            "K7BOI",
+            Some("W7AW"),
+            1,
+            103,
+            "G2",
+            Some(16.8),
+            false,
+            "K7BOI in Boise ID — skip zone to OR, thanks W7AW for the 1-hop relay!",
+        ),
+        (
+            18,
+            "#ARES",
+            "K7ARES",
+            None,
+            0,
+            104,
+            "G2",
+            Some(13.4),
+            false,
+            "Sending ICS-213 Yamhill County WX advisory bulletin now; request fills if needed.",
+        ),
+    ] {
+        st.talkgroup_feed.push_back(TalkgroupMessage {
+            ts: now - Duration::seconds(age_s),
+            group: group.into(),
+            orig: orig.into(),
+            via: via.map(String::from),
+            hop,
+            seq,
+            gear: gear.into(),
+            snr_db: snr,
+            outgoing,
+            text: text.into(),
+        });
+    }
+
+    // Seed FLAMP-style Multicast Bulletins (1 complete SHA-256 PASS + 1 in-progress awaiting fills)
+    st.bulletins.push(BulletinItem {
+        bid: 1,
+        orig: "W7AW".into(),
+        dst: "#PNWNET".into(),
+        title: "PNW Net Schedule & Frequencies".into(),
+        outgoing: false,
+        phase: "complete".into(),
+        total_blocks: 3,
+        received_blocks: 3,
+        missing_blocks: vec![],
+        want_header: false,
+        total_bytes: 1_420,
+        sha256_hex: Some("8a4d2c91f0b17e6a3d551109e8f2c4a6b90123456789abcdef0123456789abcd".into()),
+        sha_ok: Some(true),
+        saved_path: Some("/home/jason/.local/share/open-hf-2800/inbox/bulletin_W7AW_1_pnw_schedule.txt".into()),
+        preview_text: Some("PNW Net meets Tue/Thu 0300Z on 7.088 MHz (40m) & 14.115 MHz (20m).".into()),
+        pending_fill_requesters: vec![],
+        pending_fill_blocks: vec![],
+        snr_db: Some(18.9),
+        error: None,
+        updated_at: now - Duration::seconds(80),
+    });
+    st.bulletins.push(BulletinItem {
+        bid: 2,
+        orig: "K7ARES".into(),
+        dst: "#ARES".into(),
+        title: "ICS-213 Yamhill County WX Advisory".into(),
+        outgoing: false,
+        phase: "receiving".into(),
+        total_blocks: 6,
+        received_blocks: 4,
+        missing_blocks: vec![2, 5],
+        want_header: false,
+        total_bytes: 2_840,
+        sha256_hex: None,
+        sha_ok: None,
+        saved_path: None,
+        preview_text: None,
+        pending_fill_requesters: vec!["VE7DX".into()],
+        pending_fill_blocks: vec![2],
+        snr_db: Some(13.4),
+        error: None,
+        updated_at: now - Duration::seconds(14),
     });
 }

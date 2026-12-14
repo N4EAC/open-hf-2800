@@ -50,6 +50,14 @@ use crate::mac::{
     RelayEnvelope, SharedChannelMac, RELAY_BACKOFF_MIN_SEC, RELAY_BACKOFF_SPAN_SEC,
     RELAY_DEDUP_TTL_SEC, RELAY_MIN_INTERVAL_SEC,
 };
+use crate::qsy::{
+    freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
+    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
+    QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_ACCEPT_TX_TIMEOUT_SEC,
+    QSY_APPROVAL_TIMEOUT_SEC,
+    QSY_DEFAULT_FALLBACK_SEC, QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_PROPOSAL_RETRY_SEC,
+    QSY_PROPOSAL_TIMEOUT_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, QSY_SETTLE_DELAY_SEC,
+};
 use crate::regulatory::{
     evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
     in_profile_acds_wide, TxPolicyDecision, TxPolicyInput,
@@ -285,6 +293,8 @@ pub struct EngineConfig {
     pub bandplan_profile: BandplanProfile,
     /// When true, voluntary `bandplan` segment limits are hard-enforced like statutory `legal` limits.
     pub enforce_bandplan: bool,
+    /// Coordinated CAT QSY auto-accept policy (same-band & `auto_bands` antenna/ATU whitelist).
+    pub qsy_config: QsyConfig,
     /// Optional deterministic seed for internal L2 sequence/session PRNG (tests & virtual-time benchmarks).
     pub deterministic_seed: Option<u64>,
 }
@@ -320,6 +330,7 @@ impl EngineConfig {
             cw_id_tone_hz: CW_ID_DEFAULT_TONE_HZ,
             bandplan_profile: default_profile(),
             enforce_bandplan: false,
+            qsy_config: QsyConfig::default(),
             deterministic_seed: None,
         }
     }
@@ -398,6 +409,7 @@ pub struct EngineCallbacks {
     pub on_spot_rx: Option<Arc<dyn Fn(JsonValue) + Send + Sync>>,
     pub on_talkgroup_rx: Option<Arc<dyn Fn(TalkgroupRxEvent) + Send + Sync>>,
     pub on_bulletin_rx: Option<Arc<dyn Fn(BulletinEvent) + Send + Sync>>,
+    pub on_qsy_event: Option<Arc<dyn Fn(QsyPhaseEvent) + Send + Sync>>,
     pub on_burst_telemetry: Option<Arc<dyn Fn(HarqRxResult, JsonValue) + Send + Sync>>,
     pub on_state_change: Option<StateChangeCb>,
     pub on_status_update: Option<Arc<dyn Fn(LinkStatus) + Send + Sync>>,
@@ -798,6 +810,17 @@ struct EngineState {
     last_relayable_msg: Option<LastRelayableMsg>,
     pending_auto_relays: Vec<PendingAutoRelay>,
     bulletins: BulletinManager,
+    qsy_config: QsyConfig,
+    qsy_state: QsyState,
+    next_qsy_qid: u16,
+    /// Last committed transaction and our role in it. Initiator and responder allocate qids
+    /// independently, so the role is part of the key.
+    last_committed_qsy: Option<(QsyRole, u16)>,
+    /// Responder-side post-commit guard (see [`QsyCommitGuard`]).
+    qsy_guard: Option<QsyCommitGuard>,
+    /// A non-idle QSY that a session reset interrupted; `service_qsy_timers` rolls the rig back
+    /// (if it had already retuned) and reports it, outside the state lock.
+    qsy_aborted: Option<QsyState>,
     cal_mode: Option<String>,
 
     recent_ack_req_dgrams: HashMap<u16, (MonoTime, GearId)>,
@@ -957,6 +980,11 @@ impl EngineState {
         self.sack_upgrade_blocked_at = None;
         self.last_data_ack_seq = None;
         self.sack_yield_until = None;
+        if !self.qsy_state.is_idle() {
+            self.qsy_aborted = Some(std::mem::take(&mut self.qsy_state));
+        }
+        self.qsy_guard = None;
+        self.last_committed_qsy = None;
         for st in self.streams.values_mut() {
             st.tx_offset = 0;
             st.tx_acked_offset = 0;
@@ -1040,7 +1068,7 @@ impl EngineState {
         session_bound: bool,
         is_interrogation_reply: bool,
         dial_hz: Option<f64>,
-    ) {
+    ) -> u64 {
         let id = self.alloc_item_id();
         let item = PendingControl {
             id,
@@ -1057,6 +1085,66 @@ impl EngineState {
         };
         self.pending_control_tx.push(item);
         self.tx_event_seq += 1;
+        id
+    }
+
+    fn apply_qsy_narrow_locked(&mut self, narrow: bool) {
+        if self.narrow_locked {
+            return;
+        }
+        if narrow != self.narrow_only {
+            self.narrow_only = narrow;
+            if narrow {
+                self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                self.control_gear = GearId::N1;
+                if self.in_flight.is_some() {
+                    self.rechunk_in_flight_for_current_gear_locked();
+                }
+            } else {
+                self.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
+                self.control_gear = GearId::G1;
+                // Keep `session_carrier_hz`: wide TX always runs at 1500 Hz (`transmit_wire`), and
+                // the narrow slot must survive a wide excursion so a QSY rollback (or narrowing
+                // again) lands back on the operator's slot, e.g. 600 Hz at a segment edge.
+            }
+        }
+    }
+
+    /// Queue a `QSY_ACK` to the session peer; returns the control item id (0 if no peer).
+    #[allow(clippy::too_many_arguments)]
+    fn queue_qsy_ack_locked(
+        &mut self,
+        qid: u16,
+        stage: QsyAckStage,
+        ok: bool,
+        freq_hz: u64,
+        reason: &str,
+        session_bound: bool,
+        dial_hz: Option<f64>,
+    ) -> u64 {
+        let Some(peer_addr) = self.peer_addr.clone() else {
+            return 0;
+        };
+        let seq = self.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::QsyAck, self.session_local_addr(), peer_addr);
+        frame.seq = seq;
+        frame.session_id = self.session_id;
+        frame.meta = pack_qsy_ack_meta(&QsyAckPayload {
+            qid,
+            ok,
+            stage,
+            freq_hz,
+            reason: reason.to_owned(),
+        });
+        let ctrl_g = self.control_gear;
+        let c_hz = self.session_carrier_hz;
+        self.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, session_bound, false, dial_hz)
+    }
+
+    fn alloc_qsy_qid(&mut self) -> u16 {
+        let q = self.next_qsy_qid.max(1);
+        self.next_qsy_qid = q.wrapping_add(1).max(1);
+        q
     }
 
     fn set_in_flight_locked(
@@ -1399,7 +1487,7 @@ impl EngineState {
     }
 
     fn probe_silent_peer_locked(&mut self, now: MonoTime) -> (bool, Option<String>) {
-        if self.link_state != LinkState::Connected {
+        if self.link_state != LinkState::Connected || !self.qsy_state.is_idle() {
             return (false, None);
         }
         let Some(peer) = self.peer_addr.clone() else {
@@ -1962,6 +2050,12 @@ impl OpenHFLinkEngine {
             last_relayable_msg: None,
             pending_auto_relays: Vec::new(),
             bulletins: BulletinManager::new(),
+            qsy_config: config.qsy_config.clone(),
+            qsy_state: QsyState::Idle,
+            next_qsy_qid: 1,
+            last_committed_qsy: None,
+            qsy_guard: None,
+            qsy_aborted: None,
             cal_mode: None,
 
             recent_ack_req_dgrams: HashMap::new(),
@@ -2068,7 +2162,19 @@ impl OpenHFLinkEngine {
                 consider(last_id + Duration::from_secs_f64(st.id_tracker.max_interval_sec));
             }
         }
-        if st.link_state == LinkState::Connected && st.in_flight.is_none() {
+        if let Some(qt) = st.qsy_state.next_timer_deadline() {
+            consider(qt);
+        }
+        if st.qsy_aborted.is_some() {
+            consider(self.core.clock.now());
+        }
+        if let Some(g) = &st.qsy_guard {
+            consider(g.next_probe_at.map_or(g.deadline, |p| p.min(g.deadline)));
+        }
+        if st.link_state == LinkState::Connected
+            && st.in_flight.is_none()
+            && st.qsy_state.is_idle()
+        {
             if let Some(last_rx) = st.last_peer_rx_mono {
                 consider(last_rx + Duration::from_secs_f64(PEER_SILENT_PROBE_SEC));
             }
@@ -2510,6 +2616,7 @@ impl OpenHFLinkEngine {
                     st.session_forced_narrow = false;
                     st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
                     st.control_gear = GearId::G1;
+                    // Narrow slot kept for when narrow mode is turned back on (wide TX uses 1500 Hz).
                     true
                 }
             } else {
@@ -2518,6 +2625,9 @@ impl OpenHFLinkEngine {
                 st.session_forced_narrow = false;
                 st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
                 st.control_gear = GearId::N1;
+                if st.in_flight.is_some() {
+                    st.rechunk_in_flight_for_current_gear_locked();
+                }
                 true
             }
         };
@@ -3094,6 +3204,11 @@ impl OpenHFLinkEngine {
         gear: Option<GearId>,
         carrier_hz: Option<f64>,
     ) -> Result<usize, String> {
+        let clean_dst_override = dst_override.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(d) = clean_dst_override {
+            CallsignAddress::parse(d)
+                .map_err(|e| format!("Invalid bulletin fill destination {d:?}: {e}"))?;
+        }
         let (default_dst, frames) = {
             let mut st = self.core.state.lock().unwrap();
             if st.unattended {
@@ -3103,13 +3218,17 @@ impl OpenHFLinkEngine {
                         .to_owned(),
                 );
             }
+            if st.narrow_locked && gear.is_some_and(|g| !g.is_narrow()) {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Wide gear refused for bulletin fills: --narrow-only ceiling is locked (<= 500 Hz)."
+                        .to_owned(),
+                );
+            }
             st.bulletins
                 .collect_fills(orig, bid, explicit_blocks, include_header)?
         };
-        let target_dst = dst_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_dst);
+        let target_dst = clean_dst_override.unwrap_or(&default_dst);
         let count = frames.len();
         for f in frames {
             self.send_datagram(
@@ -3316,6 +3435,546 @@ impl OpenHFLinkEngine {
             freq_hz / 1e6
         ));
         (false, detail, actual)
+    }
+
+    /// Return the current coordinated CAT QSY auto-accept configuration.
+    pub fn qsy_config(&self) -> QsyConfig {
+        self.core.state.lock().unwrap().qsy_config.clone()
+    }
+
+    /// Update coordinated CAT QSY policy (`auto_accept_same_band` and `auto_bands` antenna whitelist).
+    pub fn set_qsy_config(
+        &self,
+        auto_accept_same_band: Option<bool>,
+        auto_bands: Option<Vec<String>>,
+    ) -> Result<QsyConfig, String> {
+        let norm_bands = match auto_bands {
+            Some(list) => Some(normalize_auto_bands(&list)?),
+            None => None,
+        };
+        let cfg = {
+            let mut st = self.core.state.lock().unwrap();
+            let same_changes = auto_accept_same_band
+                .is_some_and(|a| a != st.qsy_config.auto_accept_same_band);
+            let bands_changes = norm_bands
+                .as_ref()
+                .is_some_and(|b| b != &st.qsy_config.auto_bands);
+            if st.unattended && (same_changes || bands_changes) {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Changing coordinated QSY auto-accept policy is blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
+            if let Some(a) = auto_accept_same_band {
+                st.qsy_config.auto_accept_same_band = a;
+            }
+            if let Some(b) = norm_bands {
+                st.qsy_config.auto_bands = b;
+            }
+            st.qsy_config.clone()
+        };
+        self.core.trace(&format!(
+            "[QSY] Policy updated: auto_same_band={}, auto_bands={:?}",
+            cfg.auto_accept_same_band, cfg.auto_bands
+        ));
+        self.core.emit_status();
+        Ok(cfg)
+    }
+
+    /// Initiate a fail-safe coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) on the active 1-to-1 session.
+    ///
+    /// Requires live CAT control, an active `CONNECTED` session, and a legally authorized target
+    /// frequency under the active regional bandplan profile. Cross-band targets outside
+    /// `auto_bands` (and frequencies carrying a voluntary bandplan advisory) require `confirmed = true`.
+    pub fn propose_qsy(
+        &self,
+        target_freq_hz: f64,
+        fallback_sec: Option<u16>,
+        narrow: Option<bool>,
+        reason: Option<&str>,
+        confirmed: bool,
+    ) -> Result<u16, String> {
+        self.propose_qsy_detailed(target_freq_hz, fallback_sec, narrow, reason, confirmed)
+            .map_err(|e| e.message)
+    }
+
+    /// Like [`Self::propose_qsy`], but the error says whether resending with
+    /// `confirmed = true` would get past it (cross-band without `auto_bands`, or a voluntary
+    /// bandplan advisory), so a frontend can offer a confirm dialog instead of a dead end.
+    pub fn propose_qsy_detailed(
+        &self,
+        target_freq_hz: f64,
+        fallback_sec: Option<u16>,
+        narrow: Option<bool>,
+        reason: Option<&str>,
+        confirmed: bool,
+    ) -> Result<u16, QsyProposeError> {
+        let mut needs_confirm = false;
+        self.propose_qsy_inner(
+            target_freq_hz,
+            fallback_sec,
+            narrow,
+            reason,
+            confirmed,
+            &mut needs_confirm,
+        )
+        .map_err(|message| QsyProposeError {
+            message,
+            needs_confirm,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_qsy_inner(
+        &self,
+        target_freq_hz: f64,
+        fallback_sec: Option<u16>,
+        narrow: Option<bool>,
+        reason: Option<&str>,
+        confirmed: bool,
+        needs_confirm: &mut bool,
+    ) -> Result<u16, String> {
+        if self.is_calibrating_tx() || self.core.backend.is_tx_active() {
+            return Err("Cannot propose QSY while transmitting or calibrating TX.".to_owned());
+        }
+        let valid_band_range = (1_800_000.0..=54_000_000.0).contains(&target_freq_hz)
+            || (70_000_000.0..=71_000_000.0).contains(&target_freq_hz);
+        if !target_freq_hz.is_finite() || !valid_band_range {
+            return Err(format!(
+                "Target QSY frequency {:.4} MHz is outside HF/6m/4m (1.8-54.0 / 70.0-71.0 MHz).",
+                target_freq_hz / 1e6
+            ));
+        }
+        let has_live_cat = self.core.backend.has_live_cat_freq();
+        let old_freq_hz = self.core.backend.get_dial_freq_hz();
+        if !has_live_cat || old_freq_hz.is_none() {
+            return Err(
+                "Coordinated CAT QSY requires live CAT frequency control (FLRIG / rigctld / CI-V / Kenwood)."
+                    .to_owned(),
+            );
+        }
+        let old_hz = old_freq_hz.unwrap();
+        let target_hz = target_freq_hz.round();
+        if (target_hz - old_hz).abs() < 500.0 {
+            return Err(format!(
+                "Target {:.4} MHz is within 500 Hz of current dial {:.4} MHz.",
+                target_hz / 1e6,
+                old_hz / 1e6
+            ));
+        }
+
+        let fb_sec = fallback_sec
+            .unwrap_or(QSY_DEFAULT_FALLBACK_SEC)
+            .clamp(QSY_MIN_FALLBACK_SEC, QSY_MAX_FALLBACK_SEC);
+        let reason_str: String = reason
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(crate::qsy::MAX_QSY_REASON_CHARS)
+            .collect();
+        let now = self.core.clock.now();
+
+        let (qid, ev) = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.link_state != LinkState::Connected || st.session_id == 0 {
+                return Err("Coordinated QSY requires an active CONNECTED session.".to_owned());
+            }
+            let Some(peer) = st.peer_addr.clone() else {
+                return Err("Coordinated QSY requires an active connected peer.".to_owned());
+            };
+            if !st.qsy_state.is_idle() {
+                return Err(format!(
+                    "Coordinated QSY already in progress ({}).",
+                    st.qsy_state.label()
+                ));
+            }
+            if st.qsy_guard.is_some() {
+                return Err(
+                    "Waiting for peer to confirm previous QSY commit — try again in a moment."
+                        .to_owned(),
+                );
+            }
+            let old_narrow = st.narrow_only;
+            let target_narrow = narrow.unwrap_or(st.narrow_only || st.narrow_locked);
+            if st.narrow_locked && !target_narrow {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Wide QSY refused: --narrow-only ceiling is locked (<= 500 Hz).".to_owned(),
+                );
+            }
+            let probe_gear = if target_narrow { GearId::N1 } else { GearId::G1 };
+            let probe_carrier_hz = if target_narrow {
+                st.session_carrier_hz
+            } else {
+                USB_CARRIER_HZ as f64
+            };
+            let dec = evaluate_tx_policy_with_profile(
+                &st.profile,
+                st.enforce_bandplan,
+                TxPolicyInput {
+                    unattended: st.unattended,
+                    narrow_locked: st.narrow_locked,
+                    dial_hz: Some(target_hz),
+                    has_live_cat: true,
+                    gear: probe_gear,
+                    carrier_hz: probe_carrier_hz,
+                    tx_kind: "data",
+                    stream_id: Some(StreamId::Chat as u8),
+                    is_interrogation_reply: st.connect_originator == "remote",
+                },
+            );
+            if !dec.allowed {
+                st.regulatory_blocks += 1;
+                return Err(format!(
+                    "Target {:.4} MHz blocked by {}: {}",
+                    target_hz / 1e6,
+                    st.profile.name,
+                    dec.reason
+                ));
+            }
+            let advisory = evaluate_bandplan_advisory(
+                &st.profile,
+                Some(target_hz),
+                probe_carrier_hz,
+                target_narrow,
+            )
+            .map(|a| a.message);
+            let old_band = freq_to_band_name(old_hz);
+            let new_band = freq_to_band_name(target_hz);
+            let is_cross_band = old_band != new_band || old_band.is_none();
+
+            if st.unattended && is_cross_band && !st.qsy_config.band_is_whitelisted(new_band) {
+                st.regulatory_blocks += 1;
+                return Err(format!(
+                    "Cross-band QSY ({} -> {}) is blocked in --unattended mode unless '{}' is in auto_bands.",
+                    old_band.unwrap_or("?"),
+                    new_band.unwrap_or("?"),
+                    new_band.unwrap_or("band")
+                ));
+            }
+            if is_cross_band && !st.qsy_config.band_is_whitelisted(new_band) && !confirmed {
+                *needs_confirm = true;
+                return Err(format!(
+                    "Cross-band QSY ({} -> {}) requires explicit confirmation (antenna/ATU check) or adding '{}' to auto_bands.",
+                    old_band.unwrap_or("?"),
+                    new_band.unwrap_or("?"),
+                    new_band.unwrap_or("band")
+                ));
+            }
+            if let Some(ref adv) = advisory {
+                if !confirmed {
+                    *needs_confirm = true;
+                    return Err(format!(
+                        "Bandplan advisory at {:.4} MHz: {adv} — confirm explicitly or select 500 Hz Narrow.",
+                        target_hz / 1e6
+                    ));
+                }
+            }
+
+            let qid = st.alloc_qsy_qid();
+            let req_payload = QsyReqPayload {
+                qid,
+                freq_hz: target_hz as u64,
+                fallback_sec: fb_sec,
+                narrow: target_narrow,
+                reason: reason_str.clone(),
+            };
+            let seq = st.alloc_seq();
+            let mut frame = L2Frame::new(FrameType::QsyReq, st.session_local_addr(), peer.clone());
+            frame.seq = seq;
+            frame.session_id = st.session_id;
+            frame.meta = pack_qsy_req_meta(&req_payload);
+            let ctrl_g = st.control_gear;
+            let c_hz = st.session_carrier_hz;
+            st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, true, false, Some(old_hz));
+
+            st.qsy_state = QsyState::Proposing {
+                qid,
+                peer: peer.format_call(),
+                old_freq_hz: old_hz,
+                target_freq_hz: target_hz,
+                old_narrow,
+                target_narrow,
+                is_cross_band,
+                fallback_sec: fb_sec,
+                reason: reason_str.clone(),
+                advisory: advisory.clone(),
+                next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                retries_sent: 0,
+                deadline: now + Duration::from_secs_f64(QSY_PROPOSAL_TIMEOUT_SEC),
+            };
+            let ev = QsyPhaseEvent::new(
+                "proposed",
+                qid,
+                peer.format_call(),
+                old_hz,
+                target_hz,
+                target_narrow,
+                fb_sec,
+                false,
+                advisory,
+                if reason_str.is_empty() {
+                    None
+                } else {
+                    Some(reason_str)
+                },
+            );
+            (qid, ev)
+        };
+
+        self.core.trace(&format!(
+            "[QSY] Proposed coordinated QSY qid={qid}: {:.4} -> {:.4} MHz (fallback {}s)",
+            old_hz / 1e6,
+            target_hz / 1e6,
+            fb_sec
+        ));
+        self.core.emit_qsy(ev);
+        self.core.emit_status();
+        Ok(qid)
+    }
+
+    /// Accept or decline an incoming coordinated QSY request awaiting operator confirmation.
+    pub fn respond_qsy(&self, accept: bool, qid_filter: Option<u16>) -> Result<(), String> {
+        let has_live_cat = self.core.backend.has_live_cat_freq();
+        let ev = {
+            let mut st = self.core.state.lock().unwrap();
+            let QsyState::AwaitingApproval {
+                qid,
+                peer,
+                old_freq_hz,
+                target_freq_hz,
+                old_narrow,
+                target_narrow,
+                is_cross_band,
+                fallback_sec,
+                reason,
+                advisory,
+                ..
+            } = st.qsy_state.clone()
+            else {
+                return Err("No incoming QSY request is awaiting approval.".to_owned());
+            };
+            if qid_filter.is_some_and(|q| q != qid) {
+                return Err(format!("QSY qid mismatch (active qid={qid})."));
+            }
+            let Some(peer_addr) = st.peer_addr.clone() else {
+                st.qsy_state = QsyState::Idle;
+                return Err("Session is no longer connected.".to_owned());
+            };
+
+            if !accept {
+                let seq = st.alloc_seq();
+                let mut frame = L2Frame::new(FrameType::QsyAck, st.session_local_addr(), peer_addr);
+                frame.seq = seq;
+                frame.session_id = st.session_id;
+                frame.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                    qid,
+                    ok: false,
+                    stage: QsyAckStage::Reject,
+                    freq_hz: target_freq_hz as u64,
+                    reason: "operator_declined".into(),
+                });
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                st.queue_control_tx_with_reply_locked(
+                    frame,
+                    ctrl_g,
+                    c_hz,
+                    true,
+                    false,
+                    Some(old_freq_hz),
+                );
+                st.qsy_state = QsyState::Idle;
+                QsyPhaseEvent::new(
+                    "rejected",
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    false,
+                    advisory,
+                    Some("operator_declined".into()),
+                )
+            } else {
+                if !has_live_cat {
+                    return Err("Live CAT control is unavailable — cannot accept QSY.".to_owned());
+                }
+                let probe_gear = if target_narrow { GearId::N1 } else { GearId::G1 };
+                let probe_carrier_hz = if target_narrow {
+                    st.session_carrier_hz
+                } else {
+                    USB_CARRIER_HZ as f64
+                };
+                let dec = evaluate_tx_policy_with_profile(
+                    &st.profile,
+                    st.enforce_bandplan,
+                    TxPolicyInput {
+                        unattended: st.unattended,
+                        narrow_locked: st.narrow_locked,
+                        dial_hz: Some(target_freq_hz),
+                        has_live_cat: true,
+                        gear: probe_gear,
+                        carrier_hz: probe_carrier_hz,
+                        tx_kind: "data",
+                        stream_id: Some(StreamId::Chat as u8),
+                        is_interrogation_reply: st.connect_originator == "remote",
+                    },
+                );
+                if !dec.allowed {
+                    st.regulatory_blocks += 1;
+                    return Err(format!(
+                        "Cannot accept QSY to {:.4} MHz: {}",
+                        target_freq_hz / 1e6,
+                        dec.reason
+                    ));
+                }
+
+                let seq = st.alloc_seq();
+                let mut frame = L2Frame::new(FrameType::QsyAck, st.session_local_addr(), peer_addr);
+                frame.seq = seq;
+                frame.session_id = st.session_id;
+                frame.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                    qid,
+                    ok: true,
+                    stage: QsyAckStage::Accept,
+                    freq_hz: target_freq_hz as u64,
+                    reason: String::new(),
+                });
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                let accept_ctrl_id = st.queue_control_tx_with_reply_locked(
+                    frame,
+                    ctrl_g,
+                    c_hz,
+                    true,
+                    false,
+                    Some(old_freq_hz),
+                );
+                st.qsy_state = QsyState::TuningAfterAccept {
+                    qid,
+                    peer: peer.clone(),
+                    old_freq_hz,
+                    target_freq_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason: reason.clone(),
+                    advisory: advisory.clone(),
+                    accept_ctrl_id,
+                    deadline: self.core.clock.now()
+                        + Duration::from_secs_f64(QSY_ACCEPT_TX_TIMEOUT_SEC),
+                };
+                QsyPhaseEvent::new(
+                    "accepted",
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    false,
+                    advisory,
+                    if reason.is_empty() { None } else { Some(reason) },
+                )
+            }
+        };
+
+        self.core.trace(&format!(
+            "[QSY] Operator {} incoming QSY qid={} ({:.4} -> {:.4} MHz)",
+            if accept { "ACCEPTED" } else { "DECLINED" },
+            ev.qid,
+            ev.from_hz / 1e6,
+            ev.to_hz / 1e6
+        ));
+        self.core.emit_qsy(ev);
+        self.core.emit_status();
+        Ok(())
+    }
+
+    /// Cancel an active coordinated QSY (rolling back CAT immediately if currently probing).
+    pub fn cancel_qsy(&self) -> Result<(), String> {
+        enum CancelAction {
+            Idle,
+            DeclineApproval,
+            RollbackProbing,
+            Cancelled(QsyPhaseEvent, u16),
+        }
+        let action = {
+            let mut st = self.core.state.lock().unwrap();
+            match st.qsy_state.clone() {
+                QsyState::Idle => CancelAction::Idle,
+                QsyState::AwaitingApproval { .. } => CancelAction::DeclineApproval,
+                QsyState::Probing { .. } => CancelAction::RollbackProbing,
+                QsyState::Proposing {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                }
+                | QsyState::TuningAfterAccept {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                } => {
+                    st.pending_control_tx.retain(|c| {
+                        !matches!(c.frame.ftype, FrameType::QsyReq | FrameType::QsyAck)
+                    });
+                    st.qsy_state = QsyState::Idle;
+                    // Tell the peer, so it drops its approval prompt / never retunes alone.
+                    st.queue_qsy_ack_locked(
+                        qid,
+                        QsyAckStage::Reject,
+                        false,
+                        target_freq_hz as u64,
+                        "cancelled",
+                        true,
+                        Some(old_freq_hz),
+                    );
+                    let ev = QsyPhaseEvent::new(
+                        "cancelled",
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        target_narrow,
+                        fallback_sec,
+                        false,
+                        advisory,
+                        Some("operator_cancelled".into()),
+                    );
+                    CancelAction::Cancelled(ev, qid)
+                }
+            }
+        };
+        match action {
+            CancelAction::Idle => Err("No coordinated QSY is in progress.".to_owned()),
+            CancelAction::DeclineApproval => self.respond_qsy(false, None),
+            CancelAction::RollbackProbing => {
+                self.core
+                    .rollback_qsy_to_old_freq(self.core.clock.now(), "operator_cancelled");
+                Ok(())
+            }
+            CancelAction::Cancelled(ev, qid) => {
+                self.core
+                    .trace(&format!("[QSY] Cancelled coordinated QSY qid={qid}"));
+                self.core.emit_qsy(ev);
+                self.core.emit_status();
+                Ok(())
+            }
+        }
     }
 
     pub fn set_tx_gain(&self, gain: f64) -> f64 {
@@ -3734,6 +4393,26 @@ impl EngineCore {
         }
     }
 
+    fn emit_qsy(&self, ev: QsyPhaseEvent) {
+        if let Some(logger) = &self.logger {
+            let mut m = JsonMap::new();
+            m.insert("phase".to_owned(), json!(ev.phase));
+            m.insert("qid".to_owned(), json!(ev.qid));
+            m.insert("peer".to_owned(), json!(ev.peer));
+            m.insert("from_hz".to_owned(), json!(round1(ev.from_hz)));
+            m.insert("to_hz".to_owned(), json!(round1(ev.to_hz)));
+            m.insert("is_cross_band".to_owned(), json!(ev.is_cross_band));
+            m.insert("narrow".to_owned(), json!(ev.narrow));
+            m.insert("fallback_sec".to_owned(), json!(ev.fallback_sec));
+            m.insert("reason".to_owned(), json!(ev.reason));
+            logger.log_event("qsy_coord", m);
+        }
+        let cb = self.callbacks.lock().unwrap().on_qsy_event.clone();
+        if let Some(f) = cb {
+            f(ev);
+        }
+    }
+
     fn emit_state(&self) {
         let (state_s, peer_s) = {
             let st = self.state.lock().unwrap();
@@ -3907,7 +4586,11 @@ impl EngineCore {
             bandplan_advisory: evaluate_bandplan_advisory(
                 &st.profile,
                 dial_hz,
-                st.session_carrier_hz,
+                if st.narrow_only || st.narrow_locked {
+                    st.session_carrier_hz
+                } else {
+                    USB_CARRIER_HZ as f64
+                },
                 st.narrow_only || st.narrow_locked,
             ),
             nav_remaining_sec: round1(st.mac.nav_remaining_sec(now)) as f32,
@@ -3916,6 +4599,16 @@ impl EngineCore {
             joined_talkgroups: st.joined_talkgroups.iter().cloned().collect(),
             relay_enabled: st.relay_enabled && !st.unattended,
             relay_tx_count: st.relay_tx_count,
+            qsy_state: st.qsy_state.label().to_owned(),
+            qsy_qid: st.qsy_state.qid(),
+            qsy_target_hz: st.qsy_state.target_freq_hz(),
+            qsy_old_hz: st.qsy_state.old_freq_hz(),
+            qsy_remaining_sec: (st.qsy_state.remaining_sec(now) * 10.0).round() / 10.0,
+            qsy_cross_band: st.qsy_state.is_cross_band(),
+            qsy_reason: st.qsy_state.reason(),
+            qsy_advisory: st.qsy_state.advisory(),
+            qsy_auto_same_band: st.qsy_config.auto_accept_same_band,
+            qsy_auto_bands: st.qsy_config.auto_bands.clone(),
         }
     }
 
@@ -4475,9 +5168,8 @@ impl EngineCore {
             let rep = force_interrogation_reply
                 || match lbl.as_str() {
                     "CONN_ACK" | "CONN_BUSY" | "SACK" => true,
-                    "DATA" | "DATA_BURST" | "DISCONNECT" | "STREAM_RESUME" => {
-                        st.connect_originator == "remote"
-                    }
+                    "DATA" | "DATA_BURST" | "DISCONNECT" | "STREAM_RESUME" | "QSY_REQ"
+                    | "QSY_ACK" => st.connect_originator == "remote",
                     "ID_FRAME" => {
                         let now_id = self.clock.now();
                         st.connect_originator == "remote"
@@ -5165,6 +5857,7 @@ impl EngineCore {
         }
 
         self.service_tx_queue(self.clock.now(), self.is_tx_held());
+        self.service_qsy_timers(self.clock.now());
 
         // Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
         {
@@ -5311,6 +6004,10 @@ impl EngineCore {
             if !sent_ctrl && frm.ftype == FrameType::IdFrame && !tx_hold_now {
                 self.state.lock().unwrap().id_retry_after =
                     Some(self.clock.now() + Duration::from_secs_f64(5.0));
+            }
+
+            if sent_ctrl && frm.ftype == FrameType::QsyAck {
+                self.maybe_complete_qsy_tune_after_accept(item_id);
             }
 
             if frm.ftype == FrameType::Disconnect && !held_mid_encode && (passed || !deferred) {
@@ -5912,13 +6609,15 @@ impl EngineCore {
         let to_tx: Option<ScheduledTx> = {
             let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
+            let qsy_active = !st.qsy_state.is_idle();
             let yielding_after_sack = st.sack_yield_until.is_some_and(|t| now < t);
-            if !yielding_after_sack && st.in_flight.is_none() {
+            if !qsy_active && !yielding_after_sack && st.in_flight.is_none() {
                 if let Some((frm, g, chosen)) = st.pick_next_data_frame_locked() {
                     st.set_in_flight_locked(frm, g, 0, Vec::new(), false, Some(chosen));
                 }
             }
             let mut out = None;
+            if !qsy_active {
             if let Some(inf_snapshot) = st.in_flight.clone() {
                 let is_data_frame = matches!(
                     inf_snapshot.frame.ftype,
@@ -6039,6 +6738,7 @@ impl EngineCore {
                         }
                     }
                 }
+            }
             }
             out
         };
@@ -6804,6 +7504,9 @@ impl EngineCore {
                                     RELAY_BACKOFF_MIN_SEC,
                                     RELAY_BACKOFF_MIN_SEC + RELAY_BACKOFF_SPAN_SEC,
                                 );
+                                if st.pending_auto_relays.len() >= MAX_PENDING_AUTO_RELAYS {
+                                    st.pending_auto_relays.remove(0);
+                                }
                                 st.pending_auto_relays.push(PendingAutoRelay {
                                     msg: rel_msg,
                                     ready_at: now_mono + Duration::from_secs_f64(delay),
@@ -6893,6 +7596,9 @@ impl EngineCore {
         };
         if is_from_peer {
             self.backend.notify_peer_frame_decoded();
+            if is_qsy_commit_evidence(frame.ftype) {
+                self.maybe_commit_qsy_from_peer_frame();
+            }
         }
 
         match frame.ftype {
@@ -6947,7 +7653,1358 @@ impl EngineCore {
                 }
                 self.handle_data_burst(&frame, &rx, &pkt);
             }
+            FrameType::QsyReq => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_qsy_req(&frame);
+            }
+            FrameType::QsyAck => {
+                if !addressed_to_us {
+                    return;
+                }
+                self.handle_qsy_ack(&frame);
+            }
             FrameType::Dgram => {}
+        }
+    }
+
+    fn rollback_qsy_to_old_freq(&self, now: MonoTime, reason: &str) {
+        let info = {
+            let mut st = self.state.lock().unwrap();
+            match st.qsy_state.clone() {
+                QsyState::Probing {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    old_narrow,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                } => {
+                    st.pending_control_tx.retain(|c| {
+                        !matches!(c.frame.ftype, FrameType::QsyReq | FrameType::QsyAck)
+                    });
+                    st.apply_qsy_narrow_locked(old_narrow);
+                    st.qsy_state = QsyState::Idle;
+                    // Refresh liveness timestamp so a QSY fallback never trips dead-peer timeout.
+                    st.last_peer_rx_mono = Some(now);
+                    st.consecutive_link_timeouts = 0;
+                    Some((
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        target_narrow,
+                        fallback_sec,
+                        advisory,
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let Some((qid, peer, old_hz, target_hz, target_narrow, fallback_sec, advisory)) = info
+        else {
+            return;
+        };
+        let (ok, detail) = self.backend.set_dial_freq_hz(old_hz);
+        self.check_busy_context();
+        self.trace(&format!(
+            "[QSY] ROLLBACK qid={qid}: {:.4} -> {:.4} MHz ({reason}; cat_ok={ok}, {detail})",
+            target_hz / 1e6,
+            old_hz / 1e6
+        ));
+        self.emit_qsy(QsyPhaseEvent::new(
+            "rolled_back",
+            qid,
+            peer,
+            old_hz,
+            target_hz,
+            target_narrow,
+            fallback_sec,
+            false,
+            advisory,
+            Some(reason.to_owned()),
+        ));
+        self.emit_status();
+    }
+
+    /// Report (and, if the rig had already retuned, undo) a QSY that a session reset interrupted.
+    fn finish_aborted_qsy(&self, prev: QsyState) {
+        let (Some(qid), Some(old_hz), Some(target_hz)) =
+            (prev.qid(), prev.old_freq_hz(), prev.target_freq_hz())
+        else {
+            return;
+        };
+        let (peer, narrow, fallback_sec) = match &prev {
+            QsyState::Proposing { peer, target_narrow, fallback_sec, .. }
+            | QsyState::AwaitingApproval { peer, target_narrow, fallback_sec, .. }
+            | QsyState::TuningAfterAccept { peer, target_narrow, fallback_sec, .. }
+            | QsyState::Probing { peer, target_narrow, fallback_sec, .. } => {
+                (peer.clone(), *target_narrow, *fallback_sec)
+            }
+            QsyState::Idle => return,
+        };
+        let phase = if prev.is_probing() {
+            // The rig is on the target: put it back where the operator left it. The session's
+            // narrow/wide mode is restored by the disconnect path itself.
+            let (ok, detail) = self.backend.set_dial_freq_hz(old_hz);
+            self.check_busy_context();
+            self.trace(&format!(
+                "[QSY] ROLLBACK qid={qid}: session ended while probing — {:.4} -> {:.4} MHz (cat_ok={ok}, {detail})",
+                target_hz / 1e6,
+                old_hz / 1e6
+            ));
+            "rolled_back"
+        } else {
+            self.trace(&format!(
+                "[QSY] Session ended during {} qid={qid} — QSY abandoned",
+                prev.label()
+            ));
+            "cancelled"
+        };
+        self.emit_qsy(QsyPhaseEvent::new(
+            phase,
+            qid,
+            peer,
+            old_hz,
+            target_hz,
+            narrow,
+            fallback_sec,
+            false,
+            prev.advisory(),
+            Some("session_ended".into()),
+        ));
+        self.emit_status();
+    }
+
+    fn maybe_complete_qsy_tune_after_accept(&self, ctrl_id: u64) {
+        let info = {
+            let st = self.state.lock().unwrap();
+            match &st.qsy_state {
+                QsyState::TuningAfterAccept {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason,
+                    advisory,
+                    accept_ctrl_id,
+                    ..
+                } if *accept_ctrl_id == ctrl_id => Some((
+                    *qid,
+                    peer.clone(),
+                    *old_freq_hz,
+                    *target_freq_hz,
+                    *old_narrow,
+                    *target_narrow,
+                    *is_cross_band,
+                    *fallback_sec,
+                    reason.clone(),
+                    advisory.clone(),
+                )),
+                _ => None,
+            }
+        };
+        let Some((
+            qid,
+            peer,
+            old_hz,
+            target_hz,
+            old_narrow,
+            target_narrow,
+            is_cross_band,
+            fallback_sec,
+            reason,
+            advisory,
+        )) = info
+        else {
+            return;
+        };
+
+        let (ok, detail) = self.backend.set_dial_freq_hz(target_hz);
+        let now = self.clock.now();
+        if !ok {
+            {
+                let mut st = self.state.lock().unwrap();
+                if matches!(
+                    &st.qsy_state,
+                    QsyState::TuningAfterAccept { qid: q, accept_ctrl_id: cid, .. }
+                        if *q == qid && *cid == ctrl_id
+                ) {
+                    st.qsy_state = QsyState::Idle;
+                }
+            }
+            self.trace(&format!(
+                "[QSY] CAT tune failed on responder qid={qid} ({:.4} MHz): {detail}",
+                target_hz / 1e6
+            ));
+            self.emit_qsy(QsyPhaseEvent::new(
+                "failed",
+                qid,
+                peer,
+                old_hz,
+                target_hz,
+                target_narrow,
+                fallback_sec,
+                false,
+                advisory,
+                Some(format!("CAT tune failed: {detail}")),
+            ));
+            self.emit_status();
+            return;
+        }
+        let still_active = {
+            let mut st = self.state.lock().unwrap();
+            let valid = st.link_state == LinkState::Connected
+                && matches!(
+                    &st.qsy_state,
+                    QsyState::TuningAfterAccept { qid: q, accept_ctrl_id: cid, .. }
+                        if *q == qid && *cid == ctrl_id
+                );
+            if valid {
+                st.apply_qsy_narrow_locked(target_narrow);
+                st.qsy_state = QsyState::Probing {
+                    role: QsyRole::Responder,
+                    qid,
+                    peer: peer.clone(),
+                    old_freq_hz: old_hz,
+                    target_freq_hz: target_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason: reason.clone(),
+                    advisory: advisory.clone(),
+                    next_probe_at: None,
+                    probes_sent: 0,
+                    deadline: now + Duration::from_secs(fallback_sec as u64),
+                };
+            }
+            valid
+        };
+        if !still_active {
+            // Cancelled or disconnected while CAT was tuning: restore old_hz immediately.
+            let _ = self.backend.set_dial_freq_hz(old_hz);
+            self.check_busy_context();
+            self.trace(&format!(
+                "[QSY] Responder QSY qid={qid} was cancelled/ended during CAT tune — restored {:.4} MHz",
+                old_hz / 1e6
+            ));
+            return;
+        }
+        self.check_busy_context();
+        self.trace(&format!(
+            "[QSY] Responder tuned to {:.4} MHz (qid={qid}), awaiting peer confirm within {}s",
+            target_hz / 1e6,
+            fallback_sec
+        ));
+        self.emit_qsy(QsyPhaseEvent::new(
+            "probing",
+            qid,
+            peer,
+            old_hz,
+            target_hz,
+            target_narrow,
+            fallback_sec,
+            false,
+            advisory,
+            if reason.is_empty() { None } else { Some(reason) },
+        ));
+        self.emit_status();
+    }
+
+    fn service_qsy_timers(&self, now: MonoTime) {
+        enum TimerAction {
+            None,
+            Emit(QsyPhaseEvent, String),
+            Rollback(&'static str),
+        }
+        let (aborted, guard_expired) = {
+            let mut st = self.state.lock().unwrap();
+            if st.link_state != LinkState::Connected && !st.qsy_state.is_idle() {
+                let prev = std::mem::take(&mut st.qsy_state);
+                st.qsy_aborted = Some(prev);
+            }
+            if st.link_state != LinkState::Connected {
+                st.qsy_guard = None;
+            }
+            let aborted = st.qsy_aborted.take();
+            let mut guard_expired = None;
+            if let Some(g) = st.qsy_guard.clone() {
+                if now >= g.deadline {
+                    st.qsy_guard = None;
+                    st.last_committed_qsy = None;
+                    st.apply_qsy_narrow_locked(g.old_narrow);
+                    st.last_peer_rx_mono = Some(now);
+                    st.consecutive_link_timeouts = 0;
+                    guard_expired = Some(g);
+                } else if g.probes_sent < 2 && g.next_probe_at.is_some_and(|t| now >= t) {
+                    // LBT-gated, like the initiator's probes.
+                    st.queue_qsy_ack_locked(
+                        g.qid,
+                        QsyAckStage::Confirm,
+                        true,
+                        g.target_freq_hz as u64,
+                        "",
+                        false,
+                        Some(g.target_freq_hz),
+                    );
+                    let sent = g.probes_sent + 1;
+                    let gap = (g.fallback_sec as f64 * 0.3).max(2.0);
+                    st.qsy_guard = Some(QsyCommitGuard {
+                        probes_sent: sent,
+                        next_probe_at: (sent < 2).then(|| now + Duration::from_secs_f64(gap)),
+                        ..g
+                    });
+                }
+            }
+            (aborted, guard_expired)
+        };
+        if let Some(prev) = aborted {
+            self.finish_aborted_qsy(prev);
+        }
+        if let Some(g) = guard_expired {
+            let (ok, detail) = self.backend.set_dial_freq_hz(g.old_freq_hz);
+            self.check_busy_context();
+            self.trace(&format!(
+                "[QSY] ROLLBACK qid={} after commit: peer never confirmed on {:.4} MHz -> {:.4} MHz (cat_ok={ok}, {detail})",
+                g.qid,
+                g.target_freq_hz / 1e6,
+                g.old_freq_hz / 1e6
+            ));
+            self.emit_qsy(QsyPhaseEvent::new(
+                "rolled_back",
+                g.qid,
+                g.peer,
+                g.old_freq_hz,
+                g.target_freq_hz,
+                g.target_narrow,
+                g.fallback_sec,
+                false,
+                g.advisory,
+                Some("peer did not confirm commit on target frequency".into()),
+            ));
+            self.emit_status();
+        }
+        let action = {
+            let mut st = self.state.lock().unwrap();
+            if st.link_state != LinkState::Connected {
+                return;
+            }
+            match st.qsy_state.clone() {
+                QsyState::Idle => TimerAction::None,
+                QsyState::TuningAfterAccept {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    accept_ctrl_id,
+                    deadline,
+                    ..
+                } => {
+                    if now >= deadline {
+                        st.pending_control_tx.retain(|c| c.id != accept_ctrl_id);
+                        st.qsy_state = QsyState::Idle;
+                        TimerAction::Emit(
+                            QsyPhaseEvent::new(
+                                "failed",
+                                qid,
+                                peer,
+                                old_freq_hz,
+                                target_freq_hz,
+                                target_narrow,
+                                fallback_sec,
+                                false,
+                                advisory,
+                                Some("QSY_ACK accept was never transmitted".into()),
+                            ),
+                            format!(
+                                "[QSY] Accept for qid={qid} was not transmitted within {QSY_ACCEPT_TX_TIMEOUT_SEC:.0}s — staying on {:.4} MHz",
+                                old_freq_hz / 1e6
+                            ),
+                        )
+                    } else {
+                        TimerAction::None
+                    }
+                }
+                QsyState::Proposing {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason,
+                    advisory,
+                    next_retry_at,
+                    retries_sent,
+                    deadline,
+                } => {
+                    if now >= deadline {
+                        st.pending_control_tx
+                            .retain(|c| c.frame.ftype != FrameType::QsyReq);
+                        st.qsy_state = QsyState::Idle;
+                        TimerAction::Emit(
+                            QsyPhaseEvent::new(
+                                "failed",
+                                qid,
+                                peer,
+                                old_freq_hz,
+                                target_freq_hz,
+                                target_narrow,
+                                fallback_sec,
+                                false,
+                                advisory,
+                                Some("peer did not respond to QSY_REQ".into()),
+                            ),
+                            format!("[QSY] Proposal qid={qid} timed out — staying on {:.4} MHz", old_freq_hz / 1e6),
+                        )
+                    } else if now >= next_retry_at && retries_sent < 2 {
+                        if let Some(peer_addr) = st.peer_addr.clone() {
+                            let seq = st.alloc_seq();
+                            let mut frame =
+                                L2Frame::new(FrameType::QsyReq, st.session_local_addr(), peer_addr);
+                            frame.seq = seq;
+                            frame.session_id = st.session_id;
+                            frame.meta = pack_qsy_req_meta(&QsyReqPayload {
+                                qid,
+                                freq_hz: target_freq_hz as u64,
+                                fallback_sec,
+                                narrow: target_narrow,
+                                reason: reason.clone(),
+                            });
+                            let ctrl_g = st.control_gear;
+                            let c_hz = st.session_carrier_hz;
+                            st.queue_control_tx_with_reply_locked(
+                                frame,
+                                ctrl_g,
+                                c_hz,
+                                true,
+                                false,
+                                Some(old_freq_hz),
+                            );
+                        }
+                        st.qsy_state = QsyState::Proposing {
+                            qid,
+                            peer,
+                            old_freq_hz,
+                            target_freq_hz,
+                            old_narrow,
+                            target_narrow,
+                            is_cross_band,
+                            fallback_sec,
+                            reason,
+                            advisory,
+                            next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                            retries_sent: retries_sent + 1,
+                            deadline,
+                        };
+                        TimerAction::None
+                    } else {
+                        TimerAction::None
+                    }
+                }
+                QsyState::AwaitingApproval {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    deadline,
+                    ..
+                } => {
+                    if now >= deadline {
+                        if let Some(peer_addr) = st.peer_addr.clone() {
+                            let seq = st.alloc_seq();
+                            let mut frame =
+                                L2Frame::new(FrameType::QsyAck, st.session_local_addr(), peer_addr);
+                            frame.seq = seq;
+                            frame.session_id = st.session_id;
+                            frame.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                                qid,
+                                ok: false,
+                                stage: QsyAckStage::Reject,
+                                freq_hz: target_freq_hz as u64,
+                                reason: "approval_timeout".into(),
+                            });
+                            let ctrl_g = st.control_gear;
+                            let c_hz = st.session_carrier_hz;
+                            st.queue_control_tx_with_reply_locked(
+                                frame,
+                                ctrl_g,
+                                c_hz,
+                                true,
+                                false,
+                                Some(old_freq_hz),
+                            );
+                        }
+                        st.qsy_state = QsyState::Idle;
+                        TimerAction::Emit(
+                            QsyPhaseEvent::new(
+                                "rejected",
+                                qid,
+                                peer,
+                                old_freq_hz,
+                                target_freq_hz,
+                                target_narrow,
+                                fallback_sec,
+                                false,
+                                advisory,
+                                Some("approval_timeout".into()),
+                            ),
+                            format!("[QSY] Incoming request qid={qid} timed out without operator confirmation"),
+                        )
+                    } else {
+                        TimerAction::None
+                    }
+                }
+                QsyState::Probing {
+                    role,
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason,
+                    advisory,
+                    next_probe_at,
+                    probes_sent,
+                    deadline,
+                } => {
+                    if now >= deadline {
+                        TimerAction::Rollback("no contact on target frequency within fallback_sec")
+                    } else if role == QsyRole::Initiator
+                        && probes_sent < 2
+                        && next_probe_at.is_some_and(|t| now >= t)
+                    {
+                        if let Some(peer_addr) = st.peer_addr.clone() {
+                            let seq = st.alloc_seq();
+                            let mut frame =
+                                L2Frame::new(FrameType::QsyAck, st.session_local_addr(), peer_addr);
+                            frame.seq = seq;
+                            frame.session_id = st.session_id;
+                            frame.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                                qid,
+                                ok: true,
+                                stage: QsyAckStage::Confirm,
+                                freq_hz: target_freq_hz as u64,
+                                reason: String::new(),
+                            });
+                            let ctrl_g = st.control_gear;
+                            let c_hz = st.session_carrier_hz;
+                            // LBT-gated (`session_bound = false`) so we never key on top of a busy target slot.
+                            st.queue_control_tx_with_reply_locked(
+                                frame,
+                                ctrl_g,
+                                c_hz,
+                                false,
+                                false,
+                                Some(target_freq_hz),
+                            );
+                        }
+                        let new_sent = probes_sent + 1;
+                        let next_t = if new_sent < 2 {
+                            let retry_gap = (fallback_sec as f64 * 0.45).max(2.0);
+                            Some(now + Duration::from_secs_f64(retry_gap))
+                        } else {
+                            None
+                        };
+                        st.qsy_state = QsyState::Probing {
+                            role,
+                            qid,
+                            peer,
+                            old_freq_hz,
+                            target_freq_hz,
+                            old_narrow,
+                            target_narrow,
+                            is_cross_band,
+                            fallback_sec,
+                            reason,
+                            advisory,
+                            next_probe_at: next_t,
+                            probes_sent: new_sent,
+                            deadline,
+                        };
+                        TimerAction::None
+                    } else {
+                        TimerAction::None
+                    }
+                }
+            }
+        };
+
+        match action {
+            TimerAction::None => {}
+            TimerAction::Emit(ev, msg) => {
+                self.trace(&msg);
+                self.emit_qsy(ev);
+                self.emit_status();
+            }
+            TimerAction::Rollback(reason) => {
+                self.rollback_qsy_to_old_freq(now, reason);
+            }
+        }
+    }
+
+    fn maybe_commit_qsy_from_peer_frame(&self) {
+        let now = self.clock.now();
+        let mut cleared_guard: Option<QsyCommitGuard> = None;
+        let ev = {
+            let mut st = self.state.lock().unwrap();
+            match st.qsy_state.clone() {
+                QsyState::Probing {
+                    role,
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                } => {
+                    st.last_committed_qsy = Some((role, qid));
+                    st.last_peer_rx_mono = Some(now);
+                    st.qsy_state = QsyState::Idle;
+                    if role == QsyRole::Initiator {
+                        // Let the responder end its post-commit guard.
+                        st.queue_qsy_ack_locked(
+                            qid,
+                            QsyAckStage::Commit,
+                            true,
+                            target_freq_hz as u64,
+                            "",
+                            true,
+                            Some(target_freq_hz),
+                        );
+                    }
+                    Some(QsyPhaseEvent::new(
+                        "committed",
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        target_narrow,
+                        fallback_sec,
+                        false,
+                        advisory,
+                        None,
+                    ))
+                }
+                _ => {
+                    // Session traffic from the initiator on the target ends our guard.
+                    cleared_guard = st.qsy_guard.take();
+                    None
+                }
+            }
+        };
+        if let Some(g) = cleared_guard {
+            self.trace(&format!(
+                "[QSY] Guard cleared qid={}: peer traffic heard on {:.4} MHz",
+                g.qid,
+                g.target_freq_hz / 1e6
+            ));
+        }
+        if let Some(ev) = ev {
+            self.trace(&format!(
+                "[QSY] COMMITTED qid={} on {:.4} MHz (peer session traffic verified)",
+                ev.qid,
+                ev.to_hz / 1e6
+            ));
+            self.emit_qsy(ev);
+            self.emit_status();
+        }
+    }
+
+    fn handle_qsy_req(&self, frame: &L2Frame) {
+        let req = match unpack_qsy_req_meta(&frame.meta) {
+            Ok(r) => r,
+            Err(e) => {
+                self.trace(&format!("[QSY] Ignoring malformed QSY_REQ: {e}"));
+                return;
+            }
+        };
+        let has_live_cat = self.backend.has_live_cat_freq();
+        let old_freq_opt = self.backend.get_dial_freq_hz();
+        let now = self.clock.now();
+
+        let (ev_opt, trace_msg) = 'decide: {
+            let mut st = self.state.lock().unwrap();
+            if st.link_state != LinkState::Connected
+                || st.session_id == 0
+                || frame.session_id != st.session_id
+                || st.peer_addr.as_ref() != Some(&frame.src)
+            {
+                return;
+            }
+            let peer_str = frame.src.format_call();
+            let target_hz = req.freq_hz as f64;
+
+            // Duplicate QSY_REQ for a peer-originated transaction that is active or already
+            // committed. Our own qids are a separate namespace and never match here.
+            if st.qsy_state.responder_qid() == Some(req.qid) {
+                return;
+            }
+            if st.last_committed_qsy == Some((QsyRole::Responder, req.qid)) {
+                return;
+            }
+
+            let send_reject = |st: &mut EngineState, code: &str, dial_ctx: Option<f64>| {
+                let seq = st.alloc_seq();
+                let mut f = L2Frame::new(FrameType::QsyAck, st.session_local_addr(), frame.src.clone());
+                f.seq = seq;
+                f.session_id = st.session_id;
+                f.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                    qid: req.qid,
+                    ok: false,
+                    stage: QsyAckStage::Reject,
+                    freq_hz: req.freq_hz,
+                    reason: code.to_owned(),
+                });
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                st.queue_control_tx_with_reply_locked(f, ctrl_g, c_hz, true, false, dial_ctx);
+            };
+
+            if !st.qsy_state.is_idle() {
+                send_reject(&mut st, "qsy_busy", old_freq_opt);
+                return;
+            }
+            // Receiving a fresh QSY_REQ from the peer proves it already committed any prior
+            // QSY on this frequency, so clear an armed post-commit guard before starting anew.
+            st.qsy_guard = None;
+            if !has_live_cat || old_freq_opt.is_none() {
+                send_reject(&mut st, "no_cat", old_freq_opt);
+                let ev = QsyPhaseEvent::new(
+                    "rejected",
+                    req.qid,
+                    peer_str.clone(),
+                    old_freq_opt.unwrap_or(0.0),
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    false,
+                    None,
+                    Some("no_cat".into()),
+                );
+                break 'decide (
+                    Some(ev),
+                    format!("[QSY] Rejected QSY_REQ from {peer_str} (qid={}): no live CAT", req.qid),
+                );
+            }
+            let old_hz = old_freq_opt.unwrap();
+            if st.narrow_locked && !req.narrow {
+                st.regulatory_blocks += 1;
+                send_reject(&mut st, "narrow_locked", Some(old_hz));
+                let ev = QsyPhaseEvent::new(
+                    "rejected",
+                    req.qid,
+                    peer_str.clone(),
+                    old_hz,
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    false,
+                    None,
+                    Some("narrow_locked".into()),
+                );
+                break 'decide (
+                    Some(ev),
+                    format!("[QSY] Rejected wide QSY_REQ from {peer_str}: --narrow-only locked"),
+                );
+            }
+
+            let probe_gear = if req.narrow { GearId::N1 } else { GearId::G1 };
+            let probe_carrier_hz = if req.narrow {
+                st.session_carrier_hz
+            } else {
+                USB_CARRIER_HZ as f64
+            };
+            let dec = evaluate_tx_policy_with_profile(
+                &st.profile,
+                st.enforce_bandplan,
+                TxPolicyInput {
+                    unattended: st.unattended,
+                    narrow_locked: st.narrow_locked,
+                    dial_hz: Some(target_hz),
+                    has_live_cat: true,
+                    gear: probe_gear,
+                    carrier_hz: probe_carrier_hz,
+                    tx_kind: "data",
+                    stream_id: Some(StreamId::Chat as u8),
+                    is_interrogation_reply: st.connect_originator == "remote",
+                },
+            );
+            if !dec.allowed {
+                st.regulatory_blocks += 1;
+                send_reject(&mut st, "bandplan_blocked", Some(old_hz));
+                let ev = QsyPhaseEvent::new(
+                    "rejected",
+                    req.qid,
+                    peer_str.clone(),
+                    old_hz,
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    false,
+                    Some(dec.reason.clone()),
+                    Some("bandplan_blocked".into()),
+                );
+                break 'decide (
+                    Some(ev),
+                    format!(
+                        "[QSY] Rejected QSY_REQ from {peer_str} to {:.4} MHz: {}",
+                        target_hz / 1e6,
+                        dec.reason
+                    ),
+                );
+            }
+
+            let advisory = evaluate_bandplan_advisory(
+                &st.profile,
+                Some(target_hz),
+                probe_carrier_hz,
+                req.narrow,
+            )
+            .map(|a| a.message);
+            let old_band = freq_to_band_name(old_hz);
+            let new_band = freq_to_band_name(target_hz);
+            let is_cross_band = old_band != new_band || old_band.is_none();
+            let delta_hz = (target_hz - old_hz).abs();
+            let same_band_auto =
+                !is_cross_band && delta_hz <= QSY_SAME_BAND_AUTO_MAX_DELTA_HZ && st.qsy_config.auto_accept_same_band;
+            let cross_band_auto = is_cross_band && st.qsy_config.band_is_whitelisted(new_band);
+
+            if advisory.is_none() && (same_band_auto || cross_band_auto) {
+                let seq = st.alloc_seq();
+                let mut f = L2Frame::new(FrameType::QsyAck, st.session_local_addr(), frame.src.clone());
+                f.seq = seq;
+                f.session_id = st.session_id;
+                f.meta = pack_qsy_ack_meta(&QsyAckPayload {
+                    qid: req.qid,
+                    ok: true,
+                    stage: QsyAckStage::Accept,
+                    freq_hz: req.freq_hz,
+                    reason: String::new(),
+                });
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                let accept_ctrl_id =
+                    st.queue_control_tx_with_reply_locked(f, ctrl_g, c_hz, true, false, Some(old_hz));
+                let old_narrow = st.narrow_only;
+                st.qsy_state = QsyState::TuningAfterAccept {
+                    qid: req.qid,
+                    peer: peer_str.clone(),
+                    old_freq_hz: old_hz,
+                    target_freq_hz: target_hz,
+                    old_narrow,
+                    target_narrow: req.narrow,
+                    is_cross_band,
+                    fallback_sec: req.fallback_sec,
+                    reason: req.reason.clone(),
+                    advisory: None,
+                    accept_ctrl_id,
+                    deadline: now + Duration::from_secs_f64(QSY_ACCEPT_TX_TIMEOUT_SEC),
+                };
+                let ev = QsyPhaseEvent::new(
+                    "accepted",
+                    req.qid,
+                    peer_str.clone(),
+                    old_hz,
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    false,
+                    None,
+                    if req.reason.is_empty() { None } else { Some(req.reason) },
+                );
+                (
+                    Some(ev),
+                    format!(
+                        "[QSY] Auto-accepted QSY_REQ from {peer_str} qid={}: {:.4} -> {:.4} MHz",
+                        req.qid,
+                        old_hz / 1e6,
+                        target_hz / 1e6
+                    ),
+                )
+            } else if st.unattended {
+                let code = if advisory.is_some() {
+                    "bandplan_advisory"
+                } else if is_cross_band {
+                    "cross_band_denied"
+                } else {
+                    "manual_confirm_required"
+                };
+                send_reject(&mut st, code, Some(old_hz));
+                let ev = QsyPhaseEvent::new(
+                    "rejected",
+                    req.qid,
+                    peer_str.clone(),
+                    old_hz,
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    false,
+                    advisory,
+                    Some(code.into()),
+                );
+                (
+                    Some(ev),
+                    format!(
+                        "[QSY] Unattended rejected QSY_REQ from {peer_str} qid={} ({:.4} MHz): {code}",
+                        req.qid,
+                        target_hz / 1e6
+                    ),
+                )
+            } else {
+                let old_narrow = st.narrow_only;
+                st.qsy_state = QsyState::AwaitingApproval {
+                    qid: req.qid,
+                    peer: peer_str.clone(),
+                    old_freq_hz: old_hz,
+                    target_freq_hz: target_hz,
+                    old_narrow,
+                    target_narrow: req.narrow,
+                    is_cross_band,
+                    fallback_sec: req.fallback_sec,
+                    reason: req.reason.clone(),
+                    advisory: advisory.clone(),
+                    deadline: now + Duration::from_secs_f64(QSY_APPROVAL_TIMEOUT_SEC),
+                };
+                let ev = QsyPhaseEvent::new(
+                    "incoming_request",
+                    req.qid,
+                    peer_str.clone(),
+                    old_hz,
+                    target_hz,
+                    req.narrow,
+                    req.fallback_sec,
+                    true,
+                    advisory,
+                    if req.reason.is_empty() { None } else { Some(req.reason) },
+                );
+                (
+                    Some(ev),
+                    format!(
+                        "[QSY] Incoming QSY_REQ from {peer_str} qid={}: {:.4} -> {:.4} MHz (awaiting operator approval)",
+                        req.qid,
+                        old_hz / 1e6,
+                        target_hz / 1e6
+                    ),
+                )
+            }
+        };
+
+        if !trace_msg.is_empty() {
+            self.trace(&trace_msg);
+        }
+        if let Some(ev) = ev_opt {
+            self.emit_qsy(ev);
+        }
+        self.emit_status();
+    }
+
+    fn handle_qsy_ack(&self, frame: &L2Frame) {
+        let ack = match unpack_qsy_ack_meta(&frame.meta) {
+            Ok(a) => a,
+            Err(e) => {
+                self.trace(&format!("[QSY] Ignoring malformed QSY_ACK: {e}"));
+                return;
+            }
+        };
+        let now = self.clock.now();
+
+        enum AckOutcome {
+            None,
+            TuneInitiator {
+                qid: u16,
+                peer: String,
+                old_hz: f64,
+                target_hz: f64,
+                old_narrow: bool,
+                target_narrow: bool,
+                is_cross_band: bool,
+                fallback_sec: u16,
+                reason: String,
+                advisory: Option<String>,
+            },
+            Emit(QsyPhaseEvent, String),
+            Trace(String),
+            Rollback,
+        }
+
+        let outcome = {
+            let mut st = self.state.lock().unwrap();
+            if st.link_state != LinkState::Connected
+                || st.session_id == 0
+                || frame.session_id != st.session_id
+                || st.peer_addr.as_ref() != Some(&frame.src)
+            {
+                return;
+            }
+
+            match ack.stage {
+                QsyAckStage::Accept if ack.ok => match st.qsy_state.clone() {
+                    QsyState::Proposing {
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        old_narrow,
+                        target_narrow,
+                        is_cross_band,
+                        fallback_sec,
+                        reason,
+                        advisory,
+                        ..
+                    } if qid == ack.qid => {
+                        st.pending_control_tx
+                            .retain(|c| c.frame.ftype != FrameType::QsyReq);
+                        AckOutcome::TuneInitiator {
+                            qid,
+                            peer,
+                            old_hz: old_freq_hz,
+                            target_hz: target_freq_hz,
+                            old_narrow,
+                            target_narrow,
+                            is_cross_band,
+                            fallback_sec,
+                            reason,
+                            advisory,
+                        }
+                    }
+                    _ => AckOutcome::None,
+                },
+                QsyAckStage::Confirm if ack.ok => match st.qsy_state.clone() {
+                    QsyState::Probing {
+                        role,
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        old_narrow,
+                        target_narrow,
+                        fallback_sec,
+                        advisory,
+                        ..
+                    } if qid == ack.qid => {
+                        if role == QsyRole::Responder {
+                            // Heard the initiator on the target: reply, commit, and guard
+                            // until the initiator shows it committed too.
+                            st.queue_qsy_ack_locked(
+                                qid,
+                                QsyAckStage::Confirm,
+                                true,
+                                target_freq_hz as u64,
+                                "",
+                                true,
+                                Some(target_freq_hz),
+                            );
+                            let gap = (fallback_sec as f64 * 0.3).max(2.0);
+                            st.qsy_guard = Some(QsyCommitGuard {
+                                qid,
+                                peer: peer.clone(),
+                                old_freq_hz,
+                                target_freq_hz,
+                                old_narrow,
+                                target_narrow,
+                                fallback_sec,
+                                advisory: advisory.clone(),
+                                next_probe_at: Some(now + Duration::from_secs_f64(gap)),
+                                probes_sent: 0,
+                                deadline: now + Duration::from_secs(fallback_sec as u64),
+                            });
+                        } else {
+                            // Heard the responder's reply: it has committed. Tell it we did too.
+                            st.queue_qsy_ack_locked(
+                                qid,
+                                QsyAckStage::Commit,
+                                true,
+                                target_freq_hz as u64,
+                                "",
+                                true,
+                                Some(target_freq_hz),
+                            );
+                        }
+                        st.last_committed_qsy = Some((role, qid));
+                        st.last_peer_rx_mono = Some(now);
+                        st.qsy_state = QsyState::Idle;
+                        AckOutcome::Emit(
+                            QsyPhaseEvent::new(
+                                "committed",
+                                qid,
+                                peer,
+                                old_freq_hz,
+                                target_freq_hz,
+                                target_narrow,
+                                fallback_sec,
+                                false,
+                                advisory,
+                                None,
+                            ),
+                            format!(
+                                "[QSY] COMMITTED qid={qid}: {:.4} -> {:.4} MHz",
+                                old_freq_hz / 1e6,
+                                target_freq_hz / 1e6
+                            ),
+                        )
+                    }
+                    QsyState::Idle => {
+                        // A repeat probe for a transaction we already committed: the peer missed
+                        // our reply. The responder answers `confirm`, the initiator `commit`.
+                        let dial_ctx = self.backend.cached_dial_freq_hz();
+                        match st.last_committed_qsy {
+                            Some((QsyRole::Responder, q)) if q == ack.qid => {
+                                st.queue_qsy_ack_locked(
+                                    q,
+                                    QsyAckStage::Confirm,
+                                    true,
+                                    ack.freq_hz,
+                                    "",
+                                    true,
+                                    dial_ctx,
+                                );
+                            }
+                            Some((QsyRole::Initiator, q)) if q == ack.qid => {
+                                st.queue_qsy_ack_locked(
+                                    q,
+                                    QsyAckStage::Commit,
+                                    true,
+                                    ack.freq_hz,
+                                    "",
+                                    true,
+                                    dial_ctx,
+                                );
+                            }
+                            _ => {}
+                        }
+                        AckOutcome::None
+                    }
+                    _ => AckOutcome::None,
+                },
+                QsyAckStage::Commit if ack.ok => {
+                    if st.qsy_guard.as_ref().is_some_and(|g| g.qid == ack.qid)
+                        && st.last_committed_qsy == Some((QsyRole::Responder, ack.qid))
+                    {
+                        st.qsy_guard = None;
+                        AckOutcome::Trace(format!(
+                            "[QSY] Peer confirmed commit qid={} — guard cleared",
+                            ack.qid
+                        ))
+                    } else {
+                        AckOutcome::None
+                    }
+                }
+                QsyAckStage::Reject if st.qsy_state.responder_qid() == Some(ack.qid) => {
+                    // The initiator cancelled a transaction we are responding to.
+                    match st.qsy_state.clone() {
+                        QsyState::Probing { .. } => AckOutcome::Rollback,
+                        QsyState::AwaitingApproval {
+                            qid,
+                            peer,
+                            old_freq_hz,
+                            target_freq_hz,
+                            target_narrow,
+                            fallback_sec,
+                            advisory,
+                            ..
+                        }
+                        | QsyState::TuningAfterAccept {
+                            qid,
+                            peer,
+                            old_freq_hz,
+                            target_freq_hz,
+                            target_narrow,
+                            fallback_sec,
+                            advisory,
+                            ..
+                        } => {
+                            st.pending_control_tx
+                                .retain(|c| c.frame.ftype != FrameType::QsyAck);
+                            st.qsy_state = QsyState::Idle;
+                            AckOutcome::Emit(
+                                QsyPhaseEvent::new(
+                                    "cancelled",
+                                    qid,
+                                    peer.clone(),
+                                    old_freq_hz,
+                                    target_freq_hz,
+                                    target_narrow,
+                                    fallback_sec,
+                                    false,
+                                    advisory,
+                                    Some("peer_cancelled".into()),
+                                ),
+                                format!("[QSY] Peer {peer} cancelled QSY qid={qid}"),
+                            )
+                        }
+                        _ => AckOutcome::None,
+                    }
+                }
+                QsyAckStage::Reject
+                | QsyAckStage::Accept
+                | QsyAckStage::Confirm
+                | QsyAckStage::Commit => {
+                    match st.qsy_state.clone() {
+                        QsyState::Proposing {
+                            qid,
+                            peer,
+                            old_freq_hz,
+                            target_freq_hz,
+                            target_narrow,
+                            fallback_sec,
+                            advisory,
+                            ..
+                        } if qid == ack.qid => {
+                            st.pending_control_tx
+                                .retain(|c| c.frame.ftype != FrameType::QsyReq);
+                            st.qsy_state = QsyState::Idle;
+                            let why = if ack.reason.is_empty() {
+                                "peer_rejected".to_owned()
+                            } else {
+                                ack.reason.clone()
+                            };
+                            AckOutcome::Emit(
+                                QsyPhaseEvent::new(
+                                    "rejected",
+                                    qid,
+                                    peer.clone(),
+                                    old_freq_hz,
+                                    target_freq_hz,
+                                    target_narrow,
+                                    fallback_sec,
+                                    false,
+                                    advisory,
+                                    Some(why.clone()),
+                                ),
+                                format!("[QSY] Peer {peer} rejected QSY qid={qid}: {why}"),
+                            )
+                        }
+                        _ => AckOutcome::None,
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            AckOutcome::None => {}
+            AckOutcome::Trace(msg) => self.trace(&msg),
+            AckOutcome::Rollback => self.rollback_qsy_to_old_freq(now, "peer_cancelled"),
+            AckOutcome::Emit(ev, msg) => {
+                self.trace(&msg);
+                self.emit_qsy(ev);
+                self.emit_status();
+            }
+            AckOutcome::TuneInitiator {
+                qid,
+                peer,
+                old_hz,
+                target_hz,
+                old_narrow,
+                target_narrow,
+                is_cross_band,
+                fallback_sec,
+                reason,
+                advisory,
+            } => {
+                let (ok, detail) = self.backend.set_dial_freq_hz(target_hz);
+                if !ok {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if matches!(&st.qsy_state, QsyState::Proposing { qid: q, .. } if *q == qid) {
+                            st.qsy_state = QsyState::Idle;
+                        }
+                    }
+                    self.trace(&format!(
+                        "[QSY] Initiator CAT tune failed qid={qid} ({:.4} MHz): {detail}",
+                        target_hz / 1e6
+                    ));
+                    self.emit_qsy(QsyPhaseEvent::new(
+                        "failed",
+                        qid,
+                        peer,
+                        old_hz,
+                        target_hz,
+                        target_narrow,
+                        fallback_sec,
+                        false,
+                        advisory,
+                        Some(format!("CAT tune failed: {detail}")),
+                    ));
+                    self.emit_status();
+                    return;
+                }
+                let still_active = {
+                    let mut st = self.state.lock().unwrap();
+                    let valid = st.link_state == LinkState::Connected
+                        && matches!(&st.qsy_state, QsyState::Proposing { qid: q, .. } if *q == qid);
+                    if valid {
+                        st.apply_qsy_narrow_locked(target_narrow);
+                        st.qsy_state = QsyState::Probing {
+                            role: QsyRole::Initiator,
+                            qid,
+                            peer: peer.clone(),
+                            old_freq_hz: old_hz,
+                            target_freq_hz: target_hz,
+                            old_narrow,
+                            target_narrow,
+                            is_cross_band,
+                            fallback_sec,
+                            reason: reason.clone(),
+                            advisory: advisory.clone(),
+                            next_probe_at: Some(now + Duration::from_secs_f64(QSY_SETTLE_DELAY_SEC)),
+                            probes_sent: 0,
+                            deadline: now + Duration::from_secs(fallback_sec as u64),
+                        };
+                    }
+                    valid
+                };
+                if !still_active {
+                    let _ = self.backend.set_dial_freq_hz(old_hz);
+                    self.check_busy_context();
+                    self.trace(&format!(
+                        "[QSY] Initiator QSY qid={qid} was cancelled/ended during CAT tune — restored {:.4} MHz",
+                        old_hz / 1e6
+                    ));
+                    return;
+                }
+                self.check_busy_context();
+                self.trace(&format!(
+                    "[QSY] Initiator tuned to {:.4} MHz (qid={qid}), probing peer within {}s",
+                    target_hz / 1e6,
+                    fallback_sec
+                ));
+                self.emit_qsy(QsyPhaseEvent::new(
+                    "probing",
+                    qid,
+                    peer,
+                    old_hz,
+                    target_hz,
+                    target_narrow,
+                    fallback_sec,
+                    false,
+                    advisory,
+                    if reason.is_empty() { None } else { Some(reason) },
+                ));
+                self.emit_status();
+            }
         }
     }
 
@@ -7907,6 +9964,31 @@ fn port_name(stream_id: u8) -> String {
     }
 }
 
+/// Error from [`OpenHFLinkEngine::propose_qsy_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QsyProposeError {
+    pub message: String,
+    /// Resending with `confirmed = true` would pass (cross-band or bandplan advisory).
+    pub needs_confirm: bool,
+}
+
+/// Peer frames that prove the peer is on the target frequency *and* has finished its own QSY
+/// handshake. QSY control frames are handled by the handshake itself; ID/connect-setup frames
+/// can be sent regardless of QSY state (periodic § 97.119 ID, a peer re-dialing after a reset),
+/// so they are not evidence.
+fn is_qsy_commit_evidence(ft: FrameType) -> bool {
+    !matches!(
+        ft,
+        FrameType::QsyReq
+            | FrameType::QsyAck
+            | FrameType::Disconnect
+            | FrameType::IdFrame
+            | FrameType::Connect
+            | FrameType::ConnAck
+            | FrameType::ConnBusy
+    )
+}
+
 fn ftype_name(ft: FrameType) -> &'static str {
     match ft {
         FrameType::Connect => "CONNECT",
@@ -7919,6 +10001,8 @@ fn ftype_name(ft: FrameType) -> &'static str {
         FrameType::Disconnect => "DISCONNECT",
         FrameType::ConnBusy => "CONN_BUSY",
         FrameType::DataBurst => "DATA_BURST",
+        FrameType::QsyReq => "QSY_REQ",
+        FrameType::QsyAck => "QSY_ACK",
     }
 }
 
@@ -8766,6 +10850,25 @@ mod tests {
                 resp_min - caller_max >= 1.0,
                 "responder retry timeout ({resp_min:.2}s) must separate cleanly from caller ({caller_max:.2}s)"
             );
+        }
+    }
+
+    #[test]
+    fn qsy_commit_evidence_excludes_id_and_connect_setup_frames() {
+        // Frames a peer may send regardless of its QSY state must not commit a probe.
+        for ft in [
+            FrameType::IdFrame,
+            FrameType::Connect,
+            FrameType::ConnAck,
+            FrameType::ConnBusy,
+            FrameType::Disconnect,
+            FrameType::QsyReq,
+            FrameType::QsyAck,
+        ] {
+            assert!(!is_qsy_commit_evidence(ft), "{ft:?} must not count as QSY evidence");
+        }
+        for ft in [FrameType::Data, FrameType::DataBurst, FrameType::Sack] {
+            assert!(is_qsy_commit_evidence(ft), "{ft:?} is session traffic");
         }
     }
 }

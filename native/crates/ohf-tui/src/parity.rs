@@ -32,10 +32,10 @@ impl FrontendParity for TuiParity {
                 FeatureSupport::Supported("Tab 2 selectable Heard table (Enter=Connect, C=Clear)")
             }
             UiFeature::WinlinkTncMonitor => {
-                FeatureSupport::Supported("Tab 3 Winlink/Pat & KISS live status + buffer bytes")
+                FeatureSupport::Supported("Tab 4 Winlink/Pat & KISS live status + buffer bytes")
             }
             UiFeature::CatQsyAndBandPresets => {
-                FeatureSupport::Supported("/qsy <freq|band|+kHz> + Tab 3 calling band presets")
+                FeatureSupport::Supported("/qsy <freq|band|+kHz> + Tab 4 calling band presets")
             }
             UiFeature::RfSpectrumAndMeters => {
                 FeatureSupport::Adapted("F2 compact 0-3.6 kHz sparkline spectrum + RX/TX dBFS meters")
@@ -50,10 +50,10 @@ impl FrontendParity for TuiParity {
                 FeatureSupport::Supported("/beacon, /id, F9 immediate CW ID")
             }
             UiFeature::PendingTxQueueControl => {
-                FeatureSupport::Supported("Tab 3 pending/recent TX table (x=Cancel, X=Cancel All, /cancel)")
+                FeatureSupport::Supported("Tab 4 pending/recent TX table (x=Cancel, X=Cancel All, /cancel)")
             }
             UiFeature::SetupAndRigConfig => {
-                FeatureSupport::Supported("Tab 4 profile/rig/audio/BUSY editor (Enter=Edit, S=Save, R=Probe, T=PTT)")
+                FeatureSupport::Supported("Tab 5 profile/rig/audio/BUSY editor (Enter=Edit, S=Save, R=Probe, T=PTT)")
             }
             UiFeature::AdifQsoLogging => {
                 FeatureSupport::Supported("/log <CALL> ... and Tab 2 hotkey l (appends ADIF 3.1.4)")
@@ -62,19 +62,22 @@ impl FrontendParity for TuiParity {
                 FeatureSupport::GuiOnly("PNG card visual preview requires GUI; ADIF logging supported in TUI")
             }
             UiFeature::DiagnosticsBundleExport => {
-                FeatureSupport::Supported("/diag [summary] and Tab 4 hotkey D (exports privacy-safe .zip)")
+                FeatureSupport::Supported("/diag [summary] and Tab 5 hotkey D (exports privacy-safe .zip)")
             }
             UiFeature::AutoUpdater => {
-                FeatureSupport::Supported("/update, /update-install, Tab 4 hotkey U, header update banner")
+                FeatureSupport::Supported("/update, /update-install, Tab 5 hotkey U, header update banner")
             }
             UiFeature::SafetyHotkeysAbortHoldId => {
                 FeatureSupport::Supported("Global F10/Ctrl+A Abort, F8/Ctrl+T TX Hold, F9 ID Now, Ctrl+Q Quit")
             }
             UiFeature::BandplanProfiles => {
-                FeatureSupport::Supported("/profile [id|sync|import|duplicate|enforce], /narrow on|off, Tab 4 profile/enforce fields, header coaching badge")
+                FeatureSupport::Supported("/profile [id|sync|import|duplicate|enforce], /narrow on|off, Tab 5 profile/enforce fields, header coaching badge")
             }
             UiFeature::RoundtableAndBulletins => {
-                FeatureSupport::Supported("Tab 6 Roundtable/Bulletins, header NAV/CSMA badges, /join, /leave, /groups, /say, /relay, /bulletin")
+                FeatureSupport::Supported("Tab 3 Roundtable/Bulletins, header NAV/CSMA badges, /join, /leave, /groups, /say, /relay, /bulletin")
+            }
+            UiFeature::CoordinatedCatQsy => {
+                FeatureSupport::Supported("/qsy-peer, /qsy-accept, /qsy-decline, /qsy-cancel, header QSY badge, Tab 5 QSY auto-same-band & auto_bands whitelist")
             }
         }
     }

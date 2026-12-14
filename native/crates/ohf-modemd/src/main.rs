@@ -183,6 +183,10 @@ struct Cli {
     talkgroups: Vec<String>,
     #[arg(long)]
     relay: bool,
+    #[arg(long = "auto-bands", value_delimiter = ',')]
+    auto_bands: Vec<String>,
+    #[arg(long = "no-qsy-auto-same-band")]
+    no_qsy_auto_same_band: bool,
     #[arg(long, default_value_t = 0.0)]
     freq_hz: f64,
     #[arg(long, default_value = "")]
@@ -862,8 +866,20 @@ fn main() -> ExitCode {
     ecfg.cw_id_enabled = cw_id_enabled;
     ecfg.cw_id_wpm = cli.cw_id_wpm;
     ecfg.cw_id_tone_hz = cli.cw_id_tone_hz;
+    let norm_auto_bands = match ohf_l2::normalize_auto_bands(&cli.auto_bands) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[ohf-modemd] Invalid --auto-bands: {e}");
+            if let Some(m) = managed_rigctld {
+                m.stop();
+            }
+            return ExitCode::from(2);
+        }
+    };
     ecfg.bandplan_profile = bandplan_profile;
     ecfg.enforce_bandplan = cli.enforce_bandplan;
+    ecfg.qsy_config.auto_accept_same_band = !cli.no_qsy_auto_same_band;
+    ecfg.qsy_config.auto_bands = norm_auto_bands;
 
     let engine = match OpenHFLinkEngine::new(ecfg, Arc::clone(&backend), None, logger.clone()) {
         Ok(e) => Arc::new(e),

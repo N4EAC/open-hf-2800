@@ -1,4 +1,4 @@
-# United Kingdom (Ofcom Amateur Radio Licence & RSGB HF Band Plan — IARU Region 1)
+# United Kingdom (Ofcom Amateur Radio Licence & RSGB 2026 Band Plan — IARU Region 1)
 schema_version = 1
 id = "uk-rsgb"
 name = "United Kingdom (Ofcom / RSGB)"
@@ -9,11 +9,11 @@ callsign_prefixes = [
   "GM", "GW", "GI", "GD", "GU", "GJ",
   "MM", "MW", "MI", "MD", "MU", "MJ",
 ]
-authority = "Ofcom Amateur Radio Licence & RSGB HF Band Plan"
-source_url = "https://rsgb.org/main/operating/band-plans/"
-effective_date = "2026-01-01"
-revision = "2026-12-13"
-summary = "UK Ofcom licence + RSGB Region 1 bandplan (2.7 kHz wide & 500 Hz narrow segments, UK 60m bandlets, 4m, 15-min ID)."
+authority = "Ofcom Amateur Radio Licence & RSGB 2026 Band Plan"
+source_url = "https://rsgb.services/public/bandplans/html/260125_rsgb_band_plan_2026.htm"
+effective_date = "2026-01-25"
+revision = "2026-12-14"
+summary = "UK Ofcom licence + RSGB 2026 bandplan (2.7 kHz wide & 500/200 Hz narrow segments, UK 60m bandlets, 6m/4m, 15-min ID)."
 
 [rules]
 id_interval_sec = 900
@@ -26,7 +26,7 @@ mains_hz = 50
 [[bands]]
 band = "160m"
 edges_hz = [1810000, 2000000]
-power_note = "1.810–1.850 MHz primary (Full 1000 W / Int 100 W / Fnd 25 W); 1.850–2.000 MHz secondary (32 W max)"
+power_note = "1.810–1.850 MHz primary (1.810–1.830 non-interference outside UK); 1.850–2.000 MHz secondary (32 W / 15 dBW max)"
 
   [[bands.segments]]
   lo_hz = 1810000
@@ -35,16 +35,16 @@ power_note = "1.810–1.850 MHz primary (Full 1000 W / Int 100 W / Fnd 25 W); 1.
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW only (1.810–1.838 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (1.810–1.838 MHz)"
 
   [[bands.segments]]
   lo_hz = 1838000
   hi_hz = 1840000
   max_bw_hz = 500
   modes = ["data"]
-  unattended = "narrow_interrogation"
+  unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (1.838–1.840 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (1.838–1.840 MHz)"
 
   [[bands.segments]]
   lo_hz = 1840000
@@ -53,7 +53,7 @@ power_note = "1.810–1.850 MHz primary (Full 1000 W / Int 100 W / Fnd 25 W); 1.
   modes = ["data", "voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all-mode digimodes ≤2.7 kHz (1.840–1.843 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz (1.840–1.843 MHz)"
 
   [[bands.segments]]
   lo_hz = 1843000
@@ -62,7 +62,7 @@ power_note = "1.810–1.850 MHz primary (Full 1000 W / Int 100 W / Fnd 25 W); 1.
   modes = ["data", "voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all modes ≤2.7 kHz (1.843–2.000 MHz)"
+  note = "RSGB bandplan: telephony & telegraphy ≤2.7 kHz (1.843–2.000 MHz)"
 
   [[bands.calling]]
   label = "160m Wide"
@@ -73,7 +73,7 @@ power_note = "1.810–1.850 MHz primary (Full 1000 W / Int 100 W / Fnd 25 W); 1.
 [[bands]]
 band = "80m"
 edges_hz = [3500000, 3800000]
-power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (3.500–3.800 MHz)"
+power_note = "Primary (shared); Full 1000 W / Intermediate 100 W / Foundation 25 W (3.500–3.800 MHz)"
 
   [[bands.segments]]
   lo_hz = 3500000
@@ -82,25 +82,43 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (3.500–3.800 
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (3.500–3.570 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (3.500–3.570 MHz)"
 
   [[bands.segments]]
   lo_hz = 3570000
+  hi_hz = 3580000
+  max_bw_hz = 200
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤200 Hz (3.570–3.580 MHz); QSY to 3.581 MHz (500 Hz) or 3.605 MHz (wide)"
+
+  [[bands.segments]]
+  lo_hz = 3580000
+  hi_hz = 3590000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (3.580–3.590 MHz); switch to 500 Hz Narrow or QSY to 3.605 MHz for wide"
+
+  [[bands.segments]]
+  lo_hz = 3590000
   hi_hz = 3600000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "narrow_interrogation"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (3.570–3.600 MHz); switch to 500 Hz Narrow or QSY to 3.605 MHz for wide"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (3.590–3.600 MHz)"
 
   [[bands.segments]]
   lo_hz = 3600000
   hi_hz = 3620000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
-  unattended = "none"
+  unattended = "wide"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all-mode digimodes ≤2.7 kHz (3.600–3.620 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (3.600–3.620 MHz)"
 
   [[bands.segments]]
   lo_hz = 3620000
@@ -127,75 +145,75 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (3.500–3.800 
 band = "60m"
 edges_hz = [5258500, 5406500]
 secondary = true
-power_note = "UK Full Licence only; 100 W TX / 200 W EIRP max; secondary inside Ofcom bandlets"
+power_note = "UK Full Licence only; 100 W max; secondary inside Ofcom 5 MHz bandlets (keep strictly inside allocation)"
 channel_enforcement = "legal"
-channel_note = "UK 5 MHz TX must remain wholly inside an authorized Ofcom 60m bandlet (Full Licence only)"
+channel_note = "UK 5 MHz TX must remain wholly inside an authorized Ofcom 60m bandlet (Full Licence only; e.g. never exceed 5358.0 kHz)"
 
   [[bands.channels]]
   name = "5258.5–5264.0"
   lo_hz = 5258500
   hi_hz = 5264000
-  note = "UK Bandlet A (CW/narrow preferred)"
+  note = "UK Bandlet A (5.5 kHz; 5262 kHz CW QRP CoA)"
 
   [[bands.channels]]
   name = "5276.0–5284.0"
   lo_hz = 5276000
   hi_hz = 5284000
-  note = "UK Bandlet B"
+  note = "UK Bandlet B (8 kHz; 5278.5 kHz UK emergency comms)"
 
   [[bands.channels]]
   name = "5288.5–5292.0"
   lo_hz = 5288500
   hi_hz = 5292000
-  note = "UK Bandlet C"
+  note = "UK Bandlet C (3.5 kHz; beacons on 5290 kHz)"
 
   [[bands.channels]]
   name = "5298.0–5307.0"
   lo_hz = 5298000
   hi_hz = 5307000
-  note = "UK Bandlet D"
+  note = "UK Bandlet D (9 kHz)"
 
   [[bands.channels]]
   name = "5313.0–5323.0"
   lo_hz = 5313000
   hi_hz = 5323000
-  note = "UK Bandlet E"
+  note = "UK Bandlet E (10 kHz)"
 
   [[bands.channels]]
   name = "5333.0–5338.0"
   lo_hz = 5333000
   hi_hz = 5338000
-  note = "UK Bandlet F"
+  note = "UK Bandlet F (5 kHz)"
 
   [[bands.channels]]
   name = "5354.0–5358.0"
   lo_hz = 5354000
   hi_hz = 5358000
-  note = "UK Bandlet G (WRC-15 overlap)"
+  note = "UK Bandlet G (4 kHz; within WRC-15 — Note 2: never TX above 5358.0 kHz)"
 
   [[bands.channels]]
   name = "5362.0–5374.5"
   lo_hz = 5362000
   hi_hz = 5374500
-  note = "UK Bandlet H (all modes / transatlantic)"
+  note = "UK Bandlet H (12.5 kHz; partly WRC-15 up to 5366.5 kHz)"
 
   [[bands.channels]]
   name = "5378.0–5382.0"
   lo_hz = 5378000
   hi_hz = 5382000
-  note = "UK Bandlet I"
+  note = "UK Bandlet I (4 kHz)"
 
   [[bands.channels]]
   name = "5395.0–5401.5"
   lo_hz = 5395000
   hi_hz = 5401500
-  note = "UK Bandlet J"
+  note = "UK Bandlet J (6.5 kHz)"
 
   [[bands.channels]]
   name = "5403.5–5406.5"
   lo_hz = 5403500
   hi_hz = 5406500
-  note = "UK Bandlet K (US Ch 5 interop)"
+  note = "UK Bandlet K (3 kHz; US Ch 5 interop)"
 
   [[bands.segments]]
   lo_hz = 5258500
@@ -204,13 +222,13 @@ channel_note = "UK 5 MHz TX must remain wholly inside an authorized Ofcom 60m ba
   modes = ["data", "voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "UK 60m Ofcom bandlets (secondary, USB)"
+  note = "UK 60m Ofcom bandlets (secondary, USB; UK domestic contacts should avoid WRC-15 5351.5–5366.5 kHz)"
 
   [[bands.calling]]
   label = "60m Wide"
-  dial_hz = 5366000
+  dial_hz = 5367000
   mode = "wide"
-  note = "UK 5362–5374.5"
+  note = "UK 5362–5374.5 (above WRC-15)"
 
   [[bands.calling]]
   label = "60m US/UK"
@@ -222,12 +240,12 @@ channel_note = "UK 5 MHz TX must remain wholly inside an authorized Ofcom 60m ba
   label = "60m N"
   dial_hz = 5354000
   mode = "narrow"
-  note = "500 Hz WRC-15"
+  note = "500 Hz WRC-15 (<=5358)"
 
 [[bands]]
 band = "40m"
 edges_hz = [7000000, 7200000]
-power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (7.000–7.200 MHz)"
+power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W (7.000–7.200 MHz)"
 
   [[bands.segments]]
   lo_hz = 7000000
@@ -236,25 +254,43 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (7.000–7.200 
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW preferred (7.000–7.040 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (7.000–7.040 MHz)"
 
   [[bands.segments]]
   lo_hz = 7040000
+  hi_hz = 7047000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (7.040–7.047 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7047000
   hi_hz = 7050000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "narrow_interrogation"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (7.040–7.050 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (7.047–7.050 MHz)"
 
   [[bands.segments]]
   lo_hz = 7050000
-  hi_hz = 7060000
+  hi_hz = 7053000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "wide"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all-mode digimodes ≤2.7 kHz (7.050–7.060 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (7.050–7.053 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 7053000
+  hi_hz = 7060000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: all modes / digimodes ≤2.7 kHz (7.053–7.060 MHz)"
 
   [[bands.segments]]
   lo_hz = 7060000
@@ -281,7 +317,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W (7.000–7.200 
 band = "30m"
 edges_hz = [10100000, 10150000]
 secondary = true
-power_note = "Secondary WARC band (no contests, no telephony, ≤500 Hz)"
+power_note = "Secondary WARC band (no contests, no bulletins, no unattended data, ≤500 Hz)"
 
   [[bands.segments]]
   lo_hz = 10100000
@@ -290,16 +326,16 @@ power_note = "Secondary WARC band (no contests, no telephony, ≤500 Hz)"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW only (10.100–10.130 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (10.100–10.130 MHz)"
 
   [[bands.segments]]
   lo_hz = 10130000
   hi_hz = 10150000
   max_bw_hz = 500
   modes = ["data"]
-  unattended = "narrow_interrogation"
+  unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (10.130–10.150 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (10.130–10.150 MHz; unattended data should avoid 10 MHz)"
 
   [[bands.calling]]
   label = "30m N"
@@ -310,7 +346,7 @@ power_note = "Secondary WARC band (no contests, no telephony, ≤500 Hz)"
 [[bands]]
 band = "20m"
 edges_hz = [14000000, 14350000]
-power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
+power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
 
   [[bands.segments]]
   lo_hz = 14000000
@@ -319,16 +355,25 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (14.000–14.070 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (14.000–14.070 MHz)"
 
   [[bands.segments]]
   lo_hz = 14070000
-  hi_hz = 14099000
+  hi_hz = 14089000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (14.070–14.099 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (14.070–14.089 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 14089000
+  hi_hz = 14099000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (14.089–14.099 MHz)"
 
   [[bands.segments]]
   lo_hz = 14099000
@@ -346,10 +391,19 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["data", "voice", "image"]
   unattended = "wide"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all-mode digimodes / store-and-forward ≤2.7 kHz (14.101–14.112 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (14.101–14.112 MHz)"
 
   [[bands.segments]]
   lo_hz = 14112000
+  hi_hz = 14125000
+  max_bw_hz = 2700
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: 14.112–14.125 MHz is all modes excluding digimodes (use 14.101–14.112 MHz, e.g. 14.105 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 14125000
   hi_hz = 14350000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
@@ -372,7 +426,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
 [[bands]]
 band = "17m"
 edges_hz = [18068000, 18168000]
-power_note = "WARC band (no contests)"
+power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.segments]]
   lo_hz = 18068000
@@ -381,16 +435,25 @@ power_note = "WARC band (no contests)"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (18.068–18.095 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (18.068–18.095 MHz)"
 
   [[bands.segments]]
   lo_hz = 18095000
+  hi_hz = 18105000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (18.095–18.105 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 18105000
   hi_hz = 18109000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "narrow_interrogation"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (18.095–18.109 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (18.105–18.109 MHz)"
 
   [[bands.segments]]
   lo_hz = 18109000
@@ -403,12 +466,21 @@ power_note = "WARC band (no contests)"
 
   [[bands.segments]]
   lo_hz = 18111000
+  hi_hz = 18120000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (18.111–18.120 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 18120000
   hi_hz = 18168000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all modes ≤2.7 kHz (18.111–18.168 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz (18.120–18.168 MHz)"
 
   [[bands.calling]]
   label = "17m Wide"
@@ -425,7 +497,7 @@ power_note = "WARC band (no contests)"
 [[bands]]
 band = "15m"
 edges_hz = [21000000, 21450000]
-power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
+power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
 
   [[bands.segments]]
   lo_hz = 21000000
@@ -434,16 +506,25 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (21.000–21.070 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (21.000–21.070 MHz)"
 
   [[bands.segments]]
   lo_hz = 21070000
-  hi_hz = 21110000
+  hi_hz = 21090000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (21.070–21.110 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (21.070–21.090 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 21090000
+  hi_hz = 21110000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (21.090–21.110 MHz)"
 
   [[bands.segments]]
   lo_hz = 21110000
@@ -452,7 +533,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["data"]
   unattended = "wide"
   enforcement = "bandplan"
-  note = "RSGB bandplan: wide digimodes / automated data ≤2.7 kHz (21.110–21.120 MHz)"
+  note = "RSGB bandplan: all modes excl. SSB / unattended data ≤2.7 kHz (21.110–21.120 MHz)"
 
   [[bands.segments]]
   lo_hz = 21120000
@@ -461,7 +542,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["data"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (21.120–21.149 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (21.120–21.149 MHz)"
 
   [[bands.segments]]
   lo_hz = 21149000
@@ -496,7 +577,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
 [[bands]]
 band = "12m"
 edges_hz = [24890000, 24990000]
-power_note = "WARC band (no contests)"
+power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.segments]]
   lo_hz = 24890000
@@ -505,16 +586,25 @@ power_note = "WARC band (no contests)"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (24.890–24.915 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (24.890–24.915 MHz)"
 
   [[bands.segments]]
   lo_hz = 24915000
+  hi_hz = 24925000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (24.915–24.925 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 24925000
   hi_hz = 24929000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "narrow_interrogation"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (24.915–24.929 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (24.925–24.929 MHz)"
 
   [[bands.segments]]
   lo_hz = 24929000
@@ -527,12 +617,21 @@ power_note = "WARC band (no contests)"
 
   [[bands.segments]]
   lo_hz = 24931000
+  hi_hz = 24940000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (24.931–24.940 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 24940000
   hi_hz = 24990000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all modes ≤2.7 kHz (24.931–24.990 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz (24.940–24.990 MHz)"
 
   [[bands.calling]]
   label = "12m Wide"
@@ -549,7 +648,7 @@ power_note = "WARC band (no contests)"
 [[bands]]
 band = "10m"
 edges_hz = [28000000, 29700000]
-power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
+power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W (note Waddington 50 km conditions)"
 
   [[bands.segments]]
   lo_hz = 28000000
@@ -558,16 +657,34 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["cw"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW segment (28.000–28.070 MHz)"
+  note = "RSGB bandplan: Telegraphy CW ≤200 Hz (28.000–28.070 MHz)"
 
   [[bands.segments]]
   lo_hz = 28070000
-  hi_hz = 28190000
+  hi_hz = 28120000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (28.070–28.120 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 28120000
+  hi_hz = 28150000
   max_bw_hz = 500
   modes = ["data"]
   unattended = "narrow_interrogation"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband digimodes ≤500 Hz (28.070–28.190 MHz)"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz incl. unattended data (28.120–28.150 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 28150000
+  hi_hz = 28190000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (28.150–28.190 MHz)"
 
   [[bands.segments]]
   lo_hz = 28190000
@@ -576,26 +693,62 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["beacon"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "IARU Region 1 IBP / regional beacon segment (28.190–28.225 MHz) — keep clear"
+  note = "IARU Region 1 IBP / continuous-duty beacon segment (28.190–28.225 MHz) — keep clear"
 
   [[bands.segments]]
   lo_hz = 28225000
   hi_hz = 28300000
-  max_bw_hz = 500
-  modes = ["data", "beacon"]
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image", "beacon"]
   unattended = "narrow_interrogation"
   auto_beacon = true
   enforcement = "bandplan"
-  note = "RSGB bandplan: beacons (28.225–28.300 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz & beacons (28.225–28.300 MHz)"
 
   [[bands.segments]]
   lo_hz = 28300000
-  hi_hz = 29700000
+  hi_hz = 28320000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "wide"
   enforcement = "bandplan"
-  note = "RSGB bandplan: all modes ≤2.7 kHz (28.300–29.700 MHz)"
+  note = "RSGB bandplan: all modes ≤2.7 kHz incl. unattended data (28.300–28.320 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 28320000
+  hi_hz = 29200000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: all modes (28.320–29.200 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 29200000
+  hi_hz = 29300000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: all modes incl. unattended data (29.200–29.300 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 29300000
+  hi_hz = 29520000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: satellite links & guard channel (29.300–29.520 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 29520000
+  hi_hz = 29700000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: FM repeaters & calling (29.520–29.700 MHz)"
 
   [[bands.calling]]
   label = "10m Wide"
@@ -612,7 +765,7 @@ power_note = "Full 1000 W / Intermediate 100 W / Foundation 25 W"
 [[bands]]
 band = "6m"
 edges_hz = [50000000, 52000000]
-power_note = "50.0–51.0 MHz primary (Full 400 W); 51.0–52.0 MHz secondary"
+power_note = "50.0–51.0 MHz primary; 51.0–52.0 MHz secondary (100 W / 20 dBW max)"
 
   [[bands.segments]]
   lo_hz = 50000000
@@ -621,47 +774,74 @@ power_note = "50.0–51.0 MHz primary (Full 400 W); 51.0–52.0 MHz secondary"
   modes = ["cw", "beacon"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: CW / beacons (50.000–50.100 MHz)"
+  note = "RSGB 2026 bandplan: Telegraphy only & Synchronised Beacon Project (50.000–50.100 MHz)"
 
   [[bands.segments]]
   lo_hz = 50100000
+  hi_hz = 50400000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB 2026 bandplan: SSB/CW (50.1–50.3) & MGM/narrowband (50.3–50.4 MHz) ≤2.7 kHz"
+
+  [[bands.segments]]
+  lo_hz = 50400000
+  hi_hz = 50500000
+  max_bw_hz = 0
+  modes = ["beacon"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB 2026 bandplan: Propagation Beacons only (50.400–50.500 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 50500000
   hi_hz = 52000000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "wide"
   auto_beacon = true
   enforcement = "bandplan"
-  note = "UK 6m all-mode segment (50.100–52.000 MHz)"
+  note = "RSGB 2026 bandplan: all modes (50.6–50.7 MHz digital comms; 51.0–52.0 MHz secondary 100 W max)"
 
   [[bands.calling]]
   label = "6m"
   dial_hz = 50320000
   mode = "wide"
-  note = "6m digital calling"
+  note = "6m MGM digital"
 
 [[bands]]
 band = "4m"
 edges_hz = [70000000, 70500000]
 secondary = true
-power_note = "UK 4m allocation (70.0–70.5 MHz, secondary)"
+power_note = "UK 4m secondary allocation (70.0–70.5 MHz, 160 W / 22 dBW max; 70.5–71.5 MHz Full Licence NoV)"
 
   [[bands.segments]]
   lo_hz = 70000000
   hi_hz = 70100000
   max_bw_hz = 0
-  modes = ["cw", "beacon"]
+  modes = ["beacon"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: 4m beacons / CW (70.000–70.100 MHz)"
+  note = "RSGB bandplan: 4m propagation & personal beacons only (70.000–70.100 MHz)"
 
   [[bands.segments]]
   lo_hz = 70100000
+  hi_hz = 70250000
+  max_bw_hz = 2700
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  note = "RSGB bandplan: 4m narrowband modes ≤2.7 kHz (70.100–70.250 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 70250000
   hi_hz = 70500000
   max_bw_hz = 2700
   modes = ["data", "voice", "image"]
   unattended = "wide"
   enforcement = "bandplan"
-  note = "UK 4m all-mode segment (70.100–70.500 MHz)"
+  note = "RSGB bandplan: 4m all modes (70.270 MHz MGM CoA; 70.294–70.500 channelised 12.5 kHz)"
 
   [[bands.calling]]
   label = "4m"

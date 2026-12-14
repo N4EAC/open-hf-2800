@@ -95,6 +95,7 @@ pub fn nav_reservation_for_overheard(
         Some(FrameType::Data | FrameType::DataBurst) => (if narrow { 3.5 } else { 2.0 }, "DATA"),
         Some(FrameType::Dgram) if ack_req => (if narrow { 3.5 } else { 2.0 }, "DGRAM+ACK"),
         Some(FrameType::Sack) => (if narrow { 2.5 } else { 1.5 }, "SACK"),
+        Some(FrameType::QsyReq | FrameType::QsyAck) => (if narrow { 3.0 } else { 2.0 }, "QSY"),
         None => (if narrow { 3.0 } else { 2.0 }, "HDR"),
         _ => return None,
     };

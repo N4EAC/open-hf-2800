@@ -153,10 +153,10 @@ Clean linear audio is essential for high-order APSK gears (`G5`–`G7`) and keep
 4. **Calibrate TX drive into a dummy load:**
    - Start with **Digital TX Gain** at **`0.50`** in `ohf-gui`.
    - Click **Test PTT (0.5 s)** to confirm clean key-up and release.
-   - Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your transceiver's power and ALC meters settle. You can choose **G4 OFDM** (realistic PAPR) or **1500 Hz Tone**.
+   - Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your transceiver's power and ALC meters settle. You can choose **G4 Burst** (realistic single-carrier APSK PAPR) or **1500 Hz Tone**.
    - Adjust your **radio's USB MOD / DAX TX / RF POWER** control — or drag the **Live Digital TX Gain** slider right in Step 4 in real time (then click **Save Gain**) — so ALC stays at **zero or barely tickling the first bar**. Only trim **Digital TX Gain** in `ohf-gui` if the radio's own input gain cannot be lowered enough.
 
-See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI tour (Chat, Resumable Files, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, Winlink/Pat & KISS bridges, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
+See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)** for the full GUI & TUI tour (Bandplan Profiles, Chat & Resumable Files, Coordinated CAT QSY, Auto-CQ timer, QSL Studio, 4-Slot Rapid QSO, `#TALKGROUP` Roundtable & FLAMP Bulletins, Winlink/Pat & KISS bridges, and `tx_check` EVM verification) and **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)** for custom ASCII QSL card templates.
 
 ### Using `open-hf-2800` as a Standalone / Headless TNC (Pat, Winlink Express, BPQ32, VarAC, KISS)
 
@@ -187,6 +187,8 @@ This guide is operational documentation, not legal advice. Always listen before 
 | :--- | :--- |
 | **Configuration (`client.toml`)** | `%APPDATA%\open-hf-2800\open-hf-2800\config\` |
 | **Received files (Inbox)** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\inbox\` |
+| **Received FLAMP bulletins** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\inbox\bulletins\` |
+| **Custom / synced bandplan profiles** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\profiles\` |
 | **Session JSONL logs & failed WAVs** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\logs\` |
 | **ADIF QSO log** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\ohf_qso_log.adi` |
 | **Custom QSL templates & AI guide** | `%LOCALAPPDATA%\open-hf-2800\open-hf-2800\data\qsl_templates\` |
@@ -221,7 +223,7 @@ Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)
   channel clears, even minutes later. That suits long transmissions. If you would rather have stale messages
   dropped, type a number of seconds (for example `120`). A message held that long is dropped with the notice
   "TX canceled: channel stayed busy 120 s", and the Pending TX list shows a countdown. Blank or `0` means never
-  expire; text and negative numbers are rejected. The setting applies after **Save & Start / Restart Modem**, and the
+  expire; text and negative numbers are rejected. The setting applies live to a running modem (and persists on Save), and the
   session log (`tx_item`, `tx_busy_hold` and `startup` events) records the value in use (`expire_sec` is `null` for
   never). Because nothing times out by default, use **Cancel**, **Cancel All** or **TX Hold** to get rid of a message
   you no longer want sent.

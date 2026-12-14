@@ -119,12 +119,18 @@ def _build_ptt(args: argparse.Namespace) -> BasePttDriver:
     return VoxPtt()
 
 
-def roundtable_arg_warnings(talkgroups: list[str], relay: bool) -> list[str]:
-    """Warnings for `--talkgroup` / `--relay`, which the Python reference accepts but ignores.
+def roundtable_arg_warnings(
+    talkgroups: list[str],
+    relay: bool,
+    auto_bands: list[str] | None = None,
+    no_qsy_auto_same_band: bool = False,
+) -> list[str]:
+    """Warnings for Rust-only CLI flags accepted for ohf-modemd supervisor parity.
 
     Deliberate Rust-only difference (recorded in GEMINI.md): `#TALKGROUP` roundtable, 1-hop relay
-    (StreamID.RELAY) and multicast bulletins (StreamID.BULLETIN) exist only in ohf-modemd. The GUI
-    supervisor passes `--talkgroup` for `default_talkgroups`, so the flag must not crash this daemon.
+    (StreamID.RELAY), multicast bulletins (StreamID.BULLETIN), and coordinated CAT QSY
+    (FrameType.QSY_REQ/QSY_ACK) exist only in ohf-modemd. The GUI supervisor passes `--talkgroup`,
+    `--auto-bands`, and `--no-qsy-auto-same-band`, so those flags must not crash this daemon.
     """
     out: list[str] = []
     groups = [g.strip() for g in talkgroups or [] if g and g.strip()]
@@ -135,6 +141,12 @@ def roundtable_arg_warnings(talkgroups: list[str], relay: bool) -> list[str]:
         )
     if relay:
         out.append("--relay ignored: 1-hop skip-zone relay is not supported by the Python reference modem.")
+    bands = [b.strip() for b in (auto_bands or []) if b and b.strip()]
+    if bands or no_qsy_auto_same_band:
+        out.append(
+            "--auto-bands / --no-qsy-auto-same-band ignored: coordinated CAT QSY (QSY_REQ/QSY_ACK) "
+            "is not supported by the Python reference modem (use ohf-modemd)."
+        )
     return out
 
 
@@ -252,6 +264,18 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "--relay",
         action="store_true",
         help="Attended 1-hop skip-zone relay (accepted for ohf-modemd CLI parity; Rust-only, refused with --unattended)",
+    )
+    p.add_argument(
+        "--auto-bands",
+        dest="auto_bands",
+        action="append",
+        default=[],
+        help="Coordinated QSY antenna band whitelist (accepted for ohf-modemd CLI parity; Rust-only)",
+    )
+    p.add_argument(
+        "--no-qsy-auto-same-band",
+        action="store_true",
+        help="Require operator approval for same-band coordinated QSY (accepted for ohf-modemd CLI parity; Rust-only)",
     )
     p.add_argument(
         "--unattended",
@@ -374,7 +398,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         # Same refusal (and exit code) as ohf-modemd.
         print("[ohf-daemon] REFUSED: --relay (1-hop skip-zone relay) is attended-only and cannot run with --unattended.", flush=True)
         return 2
-    for warning in roundtable_arg_warnings(args.talkgroups, args.relay):
+    for warning in roundtable_arg_warnings(
+        args.talkgroups, args.relay, args.auto_bands, args.no_qsy_auto_same_band
+    ):
         print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
     if args.ignore_busy and args.unattended:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)

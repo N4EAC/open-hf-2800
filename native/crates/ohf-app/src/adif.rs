@@ -28,22 +28,8 @@ fn adif_field(name: &str, val: &str) -> String {
 }
 
 pub fn freq_to_band(freq_hz: f64) -> &'static str {
-    let mhz = freq_hz / 1e6;
-    match mhz {
-        f if (1.8..=2.0).contains(&f) => "160m",
-        f if (3.5..=4.0).contains(&f) => "80m",
-        f if (5.25..=5.45).contains(&f) => "60m",
-        f if (7.0..=7.3).contains(&f) => "40m",
-        f if (10.1..=10.15).contains(&f) => "30m",
-        f if (14.0..=14.35).contains(&f) => "20m",
-        f if (18.068..=18.168).contains(&f) => "17m",
-        f if (21.0..=21.45).contains(&f) => "15m",
-        f if (24.89..=24.99).contains(&f) => "12m",
-        f if (28.0..=29.7).contains(&f) => "10m",
-        f if (50.0..=54.0).contains(&f) => "6m",
-        f if (70.0..=70.5).contains(&f) => "4m",
-        _ => "",
-    }
+    // Shared with the ohf-l2 QSY engine so cross-band decisions agree everywhere.
+    ohf_proto::amateur_band_for_freq_hz(freq_hz).unwrap_or("")
 }
 
 /// Primary calling-frequency quick presets shared by `ohf-gui` and `ohf-tui`.

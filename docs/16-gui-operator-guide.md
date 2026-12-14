@@ -1,6 +1,6 @@
 # `open-hf-2800` Desktop GUI Operator Guide (`ohf-gui`)
 
-`ohf-gui` is the native Rust (`egui` + `wgpu`) desktop client for `open-hf-2800`. It gives everyday ham operators a snappy, zero-terminal interface with a **30–144 Hz GPU-accelerated waterfall and spectrum scope**, live equalized **constellation**, **`tx_check` cleanliness HUD**, **Chat & Resumable Files**, **4-Slot Rapid QSO / POTA / SOTA** workflow, and a built-in **Winlink / Pat P2P** bridge.
+`ohf-gui` is the native Rust (`egui` + `wgpu`) desktop client for `open-hf-2800`. It gives everyday ham operators a snappy, zero-terminal interface with a **30–144 Hz GPU-accelerated waterfall and spectrum scope**, live equalized **constellation**, **`tx_check` cleanliness HUD**, **regional bandplan profiles**, **Chat & Resumable Files** with **fail-safe coordinated CAT QSY**, **4-Slot Rapid QSO / POTA / SOTA**, **`#TALKGROUP` Roundtable & FLAMP-style multicast bulletins**, and a built-in **Winlink / Pat P2P** bridge.
 
 > **Hybrid Daemon Model:** By default, `ohf-gui` automatically launches and supervises the native modem daemon `ohf-modemd` behind the scenes (with a fail-safe dead-man's switch so closing or crashing the GUI immediately unkeys PTT and exits the daemon cleanly). You can also switch to **Remote Daemon** mode to control a headless Raspberry Pi or shack server running `ohf-modemd` over your LAN or Tailscale.
 
@@ -80,6 +80,14 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
   - **4-Slot 500 Hz RX:** Simultaneously decodes all four 500 Hz slots (`600 / 1150 / 1700 / 2250 Hz`) inside your 2.8 kHz passband. Unchecked by default to keep CPU light on older shack laptops; enable it for 4-slot POTA/SOTA/contest monitoring.
   - **Monitor All QSOs:** Forwards overheard `DGRAM` exchanges into the Rapid QSO feed and Heard List so you can follow POTA/SOTA activations and tail-end cleanly.
   - **CW ID (EOT / 10m):** Sends a clean raised-cosine audio CW ID (`DE <CALL>`, ≤ 20 WPM) on disconnect/EOT and at the 10-minute § 97.119 interval (enabled by default).
+- **Bandplan Profile (Country & Region):**
+  - Pick your active bandplan & regulatory profile (**`us-fcc`**, **`uk-rsgb`**, **`iaru-r1`**, **`iaru-r2`**, **`iaru-r3`**, or **`unrestricted`**). The profile drives the Top HUD's Wide/Narrow calling presets, automatic ID interval, statutory **legal** transmit guards, and voluntary **bandplan** advisories (e.g., RSGB's 500 Hz segment on 80 m `3.570–3.600 MHz`).
+  - Toggle **Enforce bandplan bandwidth limits (strict)** (`--enforce-bandplan`) if you want advisory segments to hard-block Wide TX instead of showing a warning pill.
+  - Use **Import (.toml)…**, **Duplicate & Customize…**, or **Check Verified Profiles** (SHA-256 verified against the repository's `profiles/manifest.json`) to add or customize regional profiles.
+- **Auto-Join Talkgroups:** Comma-separated `#GROUP` names (up to 8, e.g. `#OREGON, #POTA, #ARES`) that `ohf-modemd` joins automatically whenever the modem starts so you never miss local net traffic.
+- **Coordinated CAT QSY Policy:**
+  - **Auto-accept clean same-band QSY (<= 25 kHz):** Enabled by default; lets a connected peer smoothly shift you ±3 to ±25 kHz off a calling channel when CAT is live and no bandplan advisory applies.
+  - **Auto-QSY Antenna Bands (`auto_bands`):** Leave blank (default) to always require explicit operator confirmation before any **cross-band** QSY. Only list bands (e.g., `40m, 20m`) if your antenna/ATU switches between them automatically without manual tuning. Both QSY settings push live to a running daemon immediately.
 
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
@@ -127,7 +135,9 @@ Choose your PTT driver:
   - **`Report` button & `Logs` toggle (far right):** **Report** opens the 1-click Diagnostics & Feedback dialog (exports a privacy-safe `ohf-report-*.zip` bundle containing `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional failed-burst WAVs, with buttons to open a pre-filled GitHub Issue, open your email client, or copy a plain-text summary). **Logs** toggles the live bottom daemon diagnostics drawer.
 - **Row 2 — Live RF & Link Telemetry:**
   - **RF State pill:** **`RX`** (green, clear), **`BUSY`** (amber, non-protocol signal or burst detected on channel), or **`TX`** (red, transmitting).
-  - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped. Always listen first! Disabled in `--unattended` mode.
+  - **Shared-Channel MAC pills (`NAV` & `CSMA`):** On shared calling and roundtable channels, **`NAV X.Xs`** (Virtual Carrier Sense / Network Allocation Vector from overheard third-party bursts) and **`CSMA X.Xs`** (slotted random contention backoff) show why a queued datagram is politely holding off rather than colliding with another QSO.
+  - **`QSY <PHASE>` pill & `Cancel QSY`:** Appears whenever a coordinated CAT QSY handshake is active (`PROPOSING`, `AWAITING_APPROVAL`, `TUNING`, or `PROBING` with fallback countdown). Click **`Cancel QSY`** anytime to abort the move (and immediately roll CAT back to the original frequency if already probing).
+  - **`Override BUSY` checkbox:** Attended-operator override if heavy local noise (S9+ QRN/plasma RFI) keeps the busy detector tripped (also bypasses NAV/CSMA backoff). Always listen first! Disabled in `--unattended` mode.
   - **`TX Hold` & `Abort` buttons:** **`TX Hold`** pauses all transmissions immediately (halting any in-progress burst and holding queued items until released); red **`Abort`** cancels any active TX, connect, or retry loop right away.
   - **Active Link pill & Global `CONNECTED` Session Banner:** Shows `IDLE · G2 (1800 bps)` when idle, or turns bright green (`CONNECTED · <PEER> · G4 (5400 bps)`) alongside an always-visible full-width green **`CONNECTED`** banner across every tab (with peer callsign, live gear/bps, RX SNR, quick **`Open Chat`** jump when on another tab, **`Disconnect`**, and **`Abort`**).
   - **`ID XXs` button:** Counts down to the next automatic **FCC § 97.119** 10-minute station ID; click anytime to transmit an explicit ID frame on demand.
@@ -171,6 +181,10 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
   - **One-Click CQ Connect:** Incoming `CQ` / datagram rows in the Chat pane include an inline **`Connect <CALL>`** button when `IDLE` so you can answer a CQ in one click without re-typing the callsign.
   - **`CQ` box + `Send CQ` button:** Transmits a single-shot FEC-protected `CQ` datagram on the active slot (`Stream #0`, zero ARQ turnaround).
   - **`🔁 Auto-CQ` + `⏱ 45s / 30m` Timer Settings:** Periodically calls CQ at your chosen interval (`15–600 s`, presets `30/45/60/90/120 s`) with an automatic **safety timeout** (`1–240 min`, presets `10/15/30/60/120 m`) so you can drum up activity without ever leaving your rig calling indefinitely. Defers automatically if the channel is busy/RX-synced, displays a live countdown strip (and a clickable `⏹ AUTO-CQ MM:SS` stop badge in the Top HUD across all tabs), and **automatically stops** the moment a peer connects or sends a reply addressed to your callsign.
+- **Coordinated CAT QSY Strip (shown when `CONNECTED` with live CAT — Rust `ohf-modemd` only):**
+  - Move an active 1-to-1 session off a busy calling channel—or across bands as propagation shifts—without dropping the session: click **`+5 kHz`** / **`-5 kHz`**, or enter any relative offset (`+10`), frequency (`14.120`), or band (`40m`) with an optional **`500 Hz`** narrow toggle and click **`QSY Peer`**.
+  - **Fail-safe 2-phase handshake & atomic rollback:** The peer acknowledges `accept` on the old frequency before either rig retunes, then both sides perform LBT-gated `confirm` probes on the target frequency (followed by an initiator `commit` notice and a responder post-commit guard). If the target slot is busy or dead and bidirectional contact isn't verified within `fallback_sec` (default `15 s`), or if the session drops mid-probe, both radios **atomically roll back** to the original dial frequency and Wide/Narrow mode.
+  - **Bandplan & Cross-Band Safety:** Statutory `legal` restrictions block unsafe targets automatically. Voluntary bandplan advisories and **cross-band** moves (for bands not listed in Setup's `auto_bands`) pop up an explicit **Confirm Coordinated QSY** modal on the initiator and an **Incoming Coordinated CAT QSY Request** (`Accept QSY` / `Decline`) modal on the responder so no station ever transmits into the wrong antenna.
 - **Left Pane — Interactive Chat (`URGENT` Stream `#1`):**
   - Full 8-bit clean **UTF-8 & emoji** support.
   - Press **Enter** or click **Send** to transmit. Because chat uses `URGENT` Stream `#1`, your typed messages immediately preempt any background file transfer mid-stream!
@@ -198,7 +212,21 @@ Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-b
 - **Live 4-Slot Activity (right feed):**
   - Real-time stream of all overheard QSOs and beacons across all four 500 Hz slots and Wide mode. **Double-click** any `SRC -> DST` callsign here to populate `Work:` and `Peer:` too.
 
-### Tab 3 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
+### Tab 3 — `Roundtable` (`#TALKGROUP` Nets, 1-Hop Skip-Zone Relay & Multicast Bulletins)
+Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared channel using `open-hf-2800`'s Virtual Carrier Sense (`NAV`) and slotted `CSMA/CA` backoff *(Rust `ohf-modemd` only)*:
+
+![Roundtable tab with #TALKGROUP chat, 1-hop skip-zone relay, and FLAMP multicast bulletins](images/gui_05_roundtable.png)
+
+- **Left Pane — `#TALKGROUP` Roundtable Chat & 1-Hop Skip-Zone Relay:**
+  - **Active Talkgroups:** Type a group name (e.g., `#OREGON`, `#POTA`, `#ARES` — leading `#` added automatically) and click **`Join`**. Joined groups appear as clickable pills; click **`×`** to leave a group, or save persistent groups in **Setup → Auto-Join Talkgroups**.
+  - **Group Chat Feed:** Talkgroup messages stay cleanly separated from 1-to-1 **Chat & Files** and **Rapid QSO**. Select a joined `#GROUP`, type a message, and press **Enter** or click **`Send`** to broadcast an FEC-protected talkgroup datagram.
+  - **Attended 1-Hop Skip-Zone Relay (`StreamId::Relay = 14`):** Toggle **`1-Hop Auto-Relay (Attended)`** to automatically re-broadcast heard `#TALKGROUP` messages once (TTL = 1 hop, duplicate-suppressed, randomized backoff with overhear suppression so only one relay station keys up), or click **`Relay Last`** to manually repeat the latest heard message to help stations in each other's skip zone. Relayed messages display a **`via <CALL>`** badge. *Safety:* Relay TX is **attended-only** and hard-refused in `--unattended` mode.
+- **Right Pane — FLAMP-Style Multicast Bulletins (`StreamId::Bulletin = 13`):**
+  - **Send a Bulletin:** Pick a destination (`#GROUP` or `QST`), enter a title, and either type short text and click **`Send Text Bulletin`**, or choose any file up to **64 KiB** via **`Browse…`** and click **`Send File`** (`zstd`-compressed, split into numbered blocks with a SHA-256 digest).
+  - **Passive Receive & Missing-Block Fills:** All listening stations passively assemble incoming bulletin blocks (shown as live `[have/total]` progress cards keyed by `(origin, bid)`). When every block arrives and verifies **`SHA OK`** (SHA-256), the bulletin saves automatically to your inbox with an **`Open`** button.
+  - **`Request Fills` / `Send Fills` / `Rebroadcast All`:** If fading knocked out a few blocks, click **`Request Fills`** on the incomplete card to transmit a compact missing-block list. Either the original sender or **any third station** holding the complete bulletin can click **`Send Fills`** to transmit only the missing blocks (or **`Rebroadcast All`** to resend the entire bulletin). *Safety:* All bulletin TX (send, request fills, send fills) is **attended-only** and disabled/refused in `--unattended` mode; passive bulletin reception remains active.
+
+### Tab 4 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
 
 ![Winlink, Pat, and KISS TNC Bridges tab annotated walkthrough](images/gui_03_winlink.png)
 
@@ -255,6 +283,20 @@ You can test every feature end-to-end on your bench with two transceivers connec
    ```
 3. Configure each window's callsign+SSID, USB audio codec, and CI-V port in **Setup & Calibration**, click **Save & Start / Restart Modem** in both, verify **Test PTT**, and run live RF chat, file transfers, micro-beacons, and 4-slot QSOs side-by-side!
 
+### Playbook F — Running a `#TALKGROUP` Net, 1-Hop Relay & Multicast Bulletin
+1. Tune all net stations to the same calling/net frequency (respecting your active **Bandplan Profile**; switch to **500 Hz Narrow** if your region's bandplan calls for ≤ 500 Hz there).
+2. Open the **`Roundtable`** tab (or **`3`** in `ohf-tui`), join your net's group (e.g., `#ARES` or `/join #ARES`), and optionally add it to **Setup → Auto-Join Talkgroups**.
+3. Check in and exchange messages in the **Roundtable** chat box. Because every station runs Virtual Carrier Sense (`NAV`) and slotted `CSMA/CA` backoff, stations defer politely when they hear other bursts on channel instead of doubling.
+4. If two stations cannot copy each other directly across a skip zone, one mid-path attended station can enable **`1-Hop Relay`** (or click **`Relay Last`** / `/relay last`). Relayed lines appear with a `via <CALL>` badge and never loop.
+5. To distribute a net schedule, ICS-213 form, or weather advisory (≤ 64 KiB) to everyone at once, send it from the **Multicast Bulletins** pane (or `/bulletin file #ARES advisory.txt`). Any station missing blocks clicks **`Request Fills`**, and Net Control (or any station with 100% copy) clicks **`Send Fills`** until every station shows **`SHA OK`**.
+
+### Playbook G — Fail-Safe Coordinated CAT QSY Off a Calling Channel
+1. Connect 1-to-1 on a shared calling frequency (e.g., `14.115 MHz`) with live CAT active on both rigs (`FLRIG`, `rigctld`, CI-V, or Kenwood).
+2. In **`Chat & Files`**, look at the **Coord QSY** strip below the session bar and click **`+5 kHz`** (or type a clear offset/frequency and click **`QSY Peer`**; in `ohf-tui`, run `/qsy-peer +5`).
+3. If the move is same-band (≤ 25 kHz) with no bandplan advisory and the peer has **Auto-accept clean same-band QSY** enabled, the peer replies `accept`, both rigs retune to `14.120 MHz`, verify the slot via LBT-gated `confirm`/`commit` probes, and seamlessly continue the existing L2 session without reconnecting.
+4. If `14.120 MHz` turns out to be busy or dead (or you click **`Cancel QSY`**), both rigs automatically roll back to `14.115 MHz` within `fallback_sec` (default 15 s) with your session still intact.
+5. For a **cross-band QSY** (e.g., moving from `20m` to `40m` at dusk), both operators get an explicit confirmation prompt to verify antennas/ATUs first (unless the target band is already listed in **Setup → Auto-QSY Antenna Bands**).
+
 ---
 
 ## 5a. Native Terminal UI (`ohf-tui`) for SSH, Headless & Modest PCs
@@ -302,26 +344,35 @@ Press **`2`** in `[NORMAL]` mode to switch to **Rapid QSO**, designed for fast o
 3. **Answer a heard station:** Use **`↑`/`↓`** (or `j`/`k`) to highlight any row in **Heard Stations** (cyan bar), then press **`Enter`** to connect directly on **their exact carrier frequency** (e.g., `K7POTA` on `600 Hz`) — or press `/` → `/cq K7POTA DE NT7S-1 +14 CN85` for a zero-handshake QSO burst.
 4. **Log to ADIF 3.1.4:** Press **`l`** for an instant one-key ADIF entry using the highlighted station's callsign, frequency, `OHF500`/`OHF2800` submode, SNR, and grid — or press `/` → `/log K7POTA +14 +12 CN85 POTA US-3182` to include both RST reports and a park/summit note. Press **`C`** (`Shift+C`) to clear the heard table.
 
+### Roundtable, Bulletins & Coordinated CAT QSY in `ohf-tui` (Tab `3` & Slash Commands)
+
+![ohf-tui Roundtable Tab 3 with #TALKGROUP chat, 1-hop relay, and FLAMP bulletins](images/tui_03_roundtable.png)
+
+Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGROUP` pills, live talkgroup feed with `via` relay tags, and FLAMP bulletin progress cards):
+- **Talkgroups & Relay:** `/join #OREGON`, `/say #OREGON Good evening net`, `/leave #OREGON`, `/relay on|off`, `/relay last`.
+- **Multicast Bulletins:** `/bulletin list`, `/bulletin send #OREGON Net Check | 0200Z net open`, `/bulletin file #OREGON form.txt`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`.
+- **Coordinated CAT QSY (when `CONNECTED` with live CAT):** `/qsy-peer +5` (or `/qsy-peer 40m --confirm` for cross-band / bandplan-advisory confirmation). When a peer proposes a QSY that requires approval, the header bar highlights the pending request — respond with `/qsy-accept` or `/qsy-decline`, or abort an active move with `/qsy-cancel`.
+
 ### Global Safety Hotkeys, Slash Commands & Setup Tab
 - **Always-Active Global Safety Hotkeys:**
   - **`F10` / `Ctrl+A`:** Immediate **Abort TX & Auto-CQ** (works from any tab or `[INPUT]` mode).
   - **`F8` / `Ctrl+T`:** Toggle **TX Hold** (halts in-flight TX and pauses queued items).
   - **`F9`:** Send explicit § 97.119 **CW / Station ID** now.
   - **`F2`:** Collapse/expand the live **RF Spectrum & RX/TX Audio Meter Deck**.
-  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Queue**, **`4` Setup**, **`5` Help**, **`6` Roundtable**).
+  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Roundtable**, **`4` Queue**, **`5` Setup**, **`6` Help**).
   - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
 - **Command-Bar Slash Commands (press `/` from any tab):**
   - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
   - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
   - Roundtable & Bulletins: `/join <#GROUP>`, `/leave <#GROUP>`, `/groups`, `/say <#GROUP> <message>`, `/relay [on|off|last [#GROUP]]`, `/bulletin list`, `/bulletin send <#GROUP|QST> <title> | <text>`, `/bulletin file <#GROUP|QST> <path>`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`
   - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
-  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 80m`, `/qsy 80m n`, `/qsy +5`), `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 80m`, `/qsy 80m n`, `/qsy +5`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
   - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`
   - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
   - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)
   - Updates: `/update` (check GitHub Releases), `/update-install` (install a release found by `/update`)
   - `/help` (`/?`), `/quit` (`/q`, `/exit`)
-- **Setup Tab (`4`):** Full keyboard configuration of callsign, grid, audio devices, CAT/PTT driver, BUSY sensitivity and mode toggles. Keys that key the radio or interrupt operation ask for a second press within 3 s: **Test PTT (`t`)**, **Install update (`u`**, when one is available; stops the modem and exits `ohf-tui`), and **Save & reconnect (`s`)** while a link is up. `D` exports a diagnostics bundle.
+- **Setup Tab (`5`):** Full keyboard configuration of callsign, grid, active Bandplan Profile, Auto-Join Talkgroups, QSY auto-accept & `auto_bands` whitelist (pushed live to an attached daemon), audio devices, CAT/PTT driver, BUSY sensitivity and mode toggles. Keys that key the radio or interrupt operation ask for a second press within 3 s: **Test PTT (`t`)**, **Install update (`u`**, when one is available; stops the modem and exits `ohf-tui`), and **Save & reconnect (`s`)** while a link is up. `D` exports a diagnostics bundle.
 
 ---
 

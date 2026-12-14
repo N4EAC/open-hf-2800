@@ -345,6 +345,8 @@ impl SimEndpoint {
 
 struct SimHubInner {
     endpoints: BTreeMap<String, Arc<SimEndpoint>>,
+    dial_freqs: BTreeMap<String, Option<f64>>,
+    freq_selective: bool,
     impairment: Option<SimImpairmentFn>,
     use_usb_audio: bool,
     carrier_hz: f64,
@@ -368,6 +370,8 @@ impl SimChannelHub {
         Self {
             inner: Arc::new(Mutex::new(SimHubInner {
                 endpoints: BTreeMap::new(),
+                dial_freqs: BTreeMap::new(),
+                freq_selective: false,
                 impairment: None,
                 use_usb_audio: false,
                 carrier_hz: USB_CARRIER_HZ as f64,
@@ -392,14 +396,28 @@ impl SimChannelHub {
         self.inner.lock().unwrap().mode_hint = mode;
     }
 
-    /// Create and register a station backend on this hub.
-    pub fn attach(&self, name: &str) -> Arc<SimRigBackend> {
-        let ep = Arc::new(SimEndpoint::new());
+    /// When enabled, `broadcast` delivers bursts only to receivers tuned within 500 Hz of the
+    /// sender's current `dial_freq_hz` (used to verify real CAT QSY & rollback in integration tests).
+    pub fn set_freq_selective(&self, enabled: bool) {
+        self.inner.lock().unwrap().freq_selective = enabled;
+    }
+
+    fn update_dial_freq(&self, name: &str, dial_hz: Option<f64>) {
         self.inner
             .lock()
             .unwrap()
-            .endpoints
-            .insert(name.to_owned(), Arc::clone(&ep));
+            .dial_freqs
+            .insert(name.to_owned(), dial_hz);
+    }
+
+    /// Create and register a station backend on this hub.
+    pub fn attach(&self, name: &str) -> Arc<SimRigBackend> {
+        let ep = Arc::new(SimEndpoint::new());
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.endpoints.insert(name.to_owned(), Arc::clone(&ep));
+            g.dial_freqs.insert(name.to_owned(), Some(14_105_000.0));
+        }
         Arc::new(SimRigBackend {
             name: name.to_owned(),
             hub: self.clone(),
@@ -433,10 +451,21 @@ impl SimChannelHub {
     fn broadcast(&self, sender: &str, baseband_iq: &[Complex64], usb_audio: &[f64]) {
         let (targets, impairment, use_usb_audio, carrier_hz, mode_hint) = {
             let g = self.inner.lock().unwrap();
+            let sender_freq = g.dial_freqs.get(sender).copied().flatten();
             let targets: Vec<(String, Arc<SimEndpoint>)> = g
                 .endpoints
                 .iter()
                 .filter(|(k, _)| k.as_str() != sender)
+                .filter(|(k, _)| {
+                    if !g.freq_selective {
+                        return true;
+                    }
+                    let rx_freq = g.dial_freqs.get(k.as_str()).copied().flatten();
+                    match (sender_freq, rx_freq) {
+                        (Some(sf), Some(rf)) => (sf - rf).abs() < 500.0,
+                        _ => false,
+                    }
+                })
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
                 .collect();
             (
@@ -520,6 +549,8 @@ impl SimRigBackend {
         let mut st = self.state.lock().unwrap();
         st.dial_freq_hz = dial_hz;
         st.live_cat = live_cat;
+        drop(st);
+        self.hub.update_dial_freq(&self.name, dial_hz);
     }
 
     pub fn set_tx_delay(&self, delay: Duration) {
@@ -729,6 +760,8 @@ impl L2RigBackend for SimRigBackend {
         let mut st = self.state.lock().unwrap();
         st.dial_freq_hz = Some(freq_hz);
         let detail = if st.live_cat { "cat" } else { "manual" };
+        drop(st);
+        self.hub.update_dial_freq(&self.name, Some(freq_hz));
         (true, detail.to_owned())
     }
 

@@ -176,6 +176,12 @@ pub struct ClientConfig {
     /// Talkgroups (`#PNWNET`, etc.) to auto-join when starting the managed daemon.
     #[serde(default)]
     pub default_talkgroups: Vec<String>,
+    /// Allow auto-accepting clean same-band coordinated CAT QSY shifts (<= 25 kHz) during 1-to-1 sessions.
+    #[serde(default = "default_true")]
+    pub qsy_auto_same_band: bool,
+    /// Antenna/ATU band whitelist (e.g. `["40m", "20m"]`) allowed to auto-accept cross-band coordinated QSY.
+    #[serde(default)]
+    pub qsy_auto_bands: Vec<String>,
 
     // Winlink / KISS / Inbox / Logs
     pub winlink_enabled: bool,
@@ -273,6 +279,8 @@ impl Default for ClientConfig {
             enforce_bandplan: false,
             auto_narrow_on_preset: true,
             default_talkgroups: Vec::new(),
+            qsy_auto_same_band: true,
+            qsy_auto_bands: Vec::new(),
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
@@ -421,6 +429,36 @@ pub fn parse_default_talkgroups_input(raw: &str) -> Result<Vec<String>, String> 
 /// Format saved `default_talkgroups` for the Setup input field.
 pub fn format_default_talkgroups(groups: &[String]) -> String {
     groups.join(", ")
+}
+
+pub const VALID_QSY_AUTO_BANDS: [&str; 12] = [
+    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "4m",
+];
+
+/// Parse a comma- or whitespace-separated `auto_bands` antenna/ATU whitelist for Setup.
+pub fn parse_auto_bands_input(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let low = tok.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        if !VALID_QSY_AUTO_BANDS.contains(&low.as_str()) {
+            return Err(format!(
+                "Invalid band {tok:?} (valid: {}).",
+                VALID_QSY_AUTO_BANDS.join(", ")
+            ));
+        }
+        if !out.contains(&low) {
+            out.push(low);
+        }
+    }
+    Ok(out)
+}
+
+/// Format saved `qsy_auto_bands` for Setup.
+pub fn format_auto_bands(bands: &[String]) -> String {
+    bands.join(", ")
 }
 
 /// Text for the Setup field: empty for "never expire", else the seconds without a trailing `.0`.
@@ -646,5 +684,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_default_talkgroups_input(&too_many).is_err());
+    }
+
+    #[test]
+    fn auto_bands_parse_normalizes_dedups_and_rejects_invalid() {
+        assert_eq!(parse_auto_bands_input("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_auto_bands_input("40M, 20m  40m 15m").unwrap(),
+            vec!["40m".to_owned(), "20m".to_owned(), "15m".to_owned()]
+        );
+        assert_eq!(format_auto_bands(&["40m".into(), "20m".into()]), "40m, 20m");
+        assert!(parse_auto_bands_input("2m").is_err());
+        assert!(parse_auto_bands_input("70cm").is_err());
     }
 }

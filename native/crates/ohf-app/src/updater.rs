@@ -764,6 +764,8 @@ fn curl_get_bytes_with_accept(
         "10",
         "--max-time",
         &timeout_sec.to_string(),
+        "--max-filesize",
+        "2097152",
     ]);
     if let Some(a) = accept {
         cmd.args(["-H", &format!("Accept: {a}")]);

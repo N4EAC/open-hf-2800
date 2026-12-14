@@ -109,6 +109,15 @@ pub struct OhfGuiApp {
     // Setup: "Auto-Join Talkgroups" comma-separated list and validation message (None = valid).
     default_talkgroups_input: String,
     default_talkgroups_err: Option<String>,
+    // Setup & session: Coordinated CAT QSY inputs, antenna whitelist, and cross-band confirm modal.
+    qsy_peer_input: String,
+    qsy_peer_narrow: bool,
+    /// Outgoing QSY awaiting the operator's confirm (cross-band or bandplan advisory).
+    qsy_confirm_modal: Option<ohf_app::PendingQsyConfirm>,
+    /// Setup changed the QSY auto-accept policy; pushed live once the state lock is released.
+    pending_qsy_cfg_push: Option<(Option<bool>, Option<Vec<String>>)>,
+    qsy_auto_bands_input: String,
+    qsy_auto_bands_err: Option<String>,
     // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
     cal_mode: CalibrateMode,
     cal_hold_active: bool,
@@ -149,6 +158,7 @@ impl OhfGuiApp {
             auto_check_updates,
             tx_expire_text,
             default_tg_text,
+            auto_bands_text,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -163,6 +173,7 @@ impl OhfGuiApp {
                 st.config.auto_check_updates,
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
+                ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -242,6 +253,12 @@ impl OhfGuiApp {
             tx_expire_err: None,
             default_talkgroups_input: default_tg_text,
             default_talkgroups_err: None,
+            qsy_peer_input: "+5".into(),
+            qsy_peer_narrow: false,
+            qsy_confirm_modal: None,
+            pending_qsy_cfg_push: None,
+            qsy_auto_bands_input: auto_bands_text,
+            qsy_auto_bands_err: None,
             cal_mode: CalibrateMode::BurstG4,
             cal_hold_active: false,
             cal_started_at: None,
@@ -668,6 +685,30 @@ impl OhfGuiApp {
                             Color32::from_rgb(185, 230, 255),
                         )
                         .on_hover_text("Slotted CSMA/CA random contention backoff before shared-channel TX.");
+                    }
+                    if !st.qsy_state.is_empty() && st.qsy_state != "idle" {
+                        let tgt = st
+                            .qsy_target_hz
+                            .map(|f| format!("{:.4} MHz", f / 1e6))
+                            .unwrap_or_default();
+                        let rem = if st.qsy_remaining_sec > 0.05 {
+                            format!(" ({:.0}s)", st.qsy_remaining_sec)
+                        } else {
+                            String::new()
+                        };
+                        let lbl = format!("QSY {} {tgt}{rem}", st.qsy_state.to_ascii_uppercase());
+                        pill(
+                            ui,
+                            &lbl,
+                            Color32::from_rgb(120, 62, 145),
+                            Color32::from_rgb(245, 225, 255),
+                        )
+                        .on_hover_text(
+                            "Active coordinated CAT QSY handshake. If bidirectional contact is not verified before fallback expires, both radios roll back atomically.",
+                        );
+                        if ui.small_button("Cancel QSY").clicked() {
+                            self.ctrl.cancel_qsy();
+                        }
                     }
 
                     let mut hold = st.tx_hold;
@@ -1195,6 +1236,112 @@ impl OhfGuiApp {
                 );
             });
         });
+
+        // Coordinated CAT QSY strip (shown when CONNECTED with live CAT)
+        if is_connected {
+            if let Some(ref ls) = link_status_for_chat {
+                if ls.cat_live == Some(true) {
+                    if let Some(dial_hz) = ls.dial_freq_hz {
+                        let qsy_busy = !ls.qsy_state.is_empty() && ls.qsy_state != "idle";
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Coord QSY:")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(185, 215, 255)),
+                            );
+                            if ui
+                                .add_enabled(!qsy_busy, egui::Button::new("-5 kHz").small())
+                                .on_hover_text("Propose same-band coordinated QSY -5 kHz off calling channel")
+                                .clicked()
+                            {
+                                self.ctrl.propose_qsy(
+                                    dial_hz - 5_000.0,
+                                    None,
+                                    None,
+                                    Some("off-calling".into()),
+                                    false,
+                                );
+                            }
+                            if ui
+                                .add_enabled(!qsy_busy, egui::Button::new("+5 kHz").small())
+                                .on_hover_text("Propose same-band coordinated QSY +5 kHz off calling channel")
+                                .clicked()
+                            {
+                                self.ctrl.propose_qsy(
+                                    dial_hz + 5_000.0,
+                                    None,
+                                    None,
+                                    Some("off-calling".into()),
+                                    false,
+                                );
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.qsy_peer_input)
+                                    .hint_text("+5 / 14.120 / 40m")
+                                    .desired_width(110.0),
+                            );
+                            ui.checkbox(&mut self.qsy_peer_narrow, "500 Hz")
+                                .on_hover_text("Request 500 Hz Narrow mode on the target frequency.");
+                            if ui
+                                .add_enabled(!qsy_busy, egui::Button::new("QSY Peer").small())
+                                .on_hover_text(
+                                    "Propose fail-safe coordinated CAT QSY (rolls back automatically if the new slot is noisy or dead).",
+                                )
+                                .clicked()
+                            {
+                                let raw = self.qsy_peer_input.trim();
+                                let resolved: Option<(f64, bool)> = if raw.starts_with('+') || raw.starts_with('-') {
+                                    raw.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|khz| (dial_hz + khz * 1_000.0, false))
+                                } else {
+                                    let prof = self.ctrl.state.lock().unwrap().active_bandplan().profile.clone();
+                                    ohf_app::parse_qsy_input_for_profile(raw, &prof)
+                                        .map(|(f, mode)| (f, mode == Some(ohf_proto::CallingMode::Narrow)))
+                                };
+                                if let Some((target_hz, preset_narrow)) = resolved {
+                                    let req_narrow = preset_narrow || self.qsy_peer_narrow;
+                                    let old_b = ohf_app::freq_to_band(dial_hz);
+                                    let new_b = ohf_app::freq_to_band(target_hz);
+                                    let is_xb = old_b != new_b || old_b.is_empty();
+                                    let whitelisted = ls
+                                        .qsy_auto_bands
+                                        .iter()
+                                        .any(|b| b.eq_ignore_ascii_case(new_b));
+                                    if is_xb && !whitelisted {
+                                        self.qsy_confirm_modal = Some(ohf_app::PendingQsyConfirm {
+                                            freq_hz: target_hz,
+                                            fallback_sec: None,
+                                            narrow: Some(req_narrow),
+                                            reason: None,
+                                            message: format!(
+                                                "Cross-band QSY ({old_b} -> {new_b}, {:.4} MHz): confirm your antenna/ATU is ready for {new_b} (or add '{new_b}' to Setup auto_bands).",
+                                                target_hz / 1e6
+                                            ),
+                                        });
+                                    } else {
+                                        self.ctrl.propose_qsy(
+                                            target_hz,
+                                            None,
+                                            Some(req_narrow),
+                                            None,
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                        "Could not parse QSY target {raw:?} (use e.g. +5, 14.120, or 40m)."
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
 
         // Live Auto-CQ status strip
         if auto_cq.active {
@@ -2181,11 +2328,12 @@ impl OhfGuiApp {
                             .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None);
                         self.bul_body_input.clear();
                     }
-                    ui.separator();
+                });
+                ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.bul_file_input)
-                            .hint_text("File path (<= 64 KiB)")
-                            .desired_width((ui.available_width() - 120.0).max(80.0)),
+                            .hint_text("Or file path (<= 64 KiB)")
+                            .desired_width((ui.available_width() - 165.0).max(120.0)),
                     );
                     if ui.small_button("Browse…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_file() {
@@ -2226,6 +2374,7 @@ impl OhfGuiApp {
                         egui::Frame::group(ui.style())
                             .fill(Color32::from_rgb(18, 22, 32))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!("[#{}]", b.bid))
@@ -2239,6 +2388,8 @@ impl OhfGuiApp {
                                         b.title.as_str()
                                     };
                                     ui.label(RichText::new(title).strong());
+                                });
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!("{} -> {}", b.orig, b.dst))
                                             .small()
@@ -2298,10 +2449,14 @@ impl OhfGuiApp {
                                                 .on_disabled_hover_text("Bulletin fill requests are attended-only (--unattended mode).")
                                                 .clicked()
                                         {
-                                            let dst = if b.dst.is_empty() {
-                                                "#PNWNET".to_owned()
+                                            let dst = if !b.dst.trim().is_empty() {
+                                                b.dst.trim().to_owned()
+                                            } else if !self.tg_active_target.trim().is_empty() {
+                                                self.tg_active_target.trim().to_owned()
+                                            } else if !self.bul_dst_input.trim().is_empty() {
+                                                self.bul_dst_input.trim().to_owned()
                                             } else {
-                                                b.dst.clone()
+                                                "QST".to_owned()
                                             };
                                             self.ctrl.request_bulletin_fills(
                                                 &b.orig, b.bid, &dst, None, None,
@@ -2351,11 +2506,16 @@ impl OhfGuiApp {
                                 }
 
                                 if let Some(ref p) = b.saved_path {
-                                    ui.label(
-                                        RichText::new(format!("Saved: {p}"))
-                                            .small()
-                                            .color(Color32::from_rgb(135, 225, 175)),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Saved: {p}"))
+                                                .small()
+                                                .color(Color32::from_rgb(135, 225, 175)),
+                                        );
+                                        if ui.small_button("Open").clicked() {
+                                            open_in_file_manager(p);
+                                        }
+                                    });
                                 }
                                 if let Some(ref prev) = b.preview_text {
                                     ui.label(
@@ -2556,24 +2716,6 @@ impl OhfGuiApp {
         let mut reload_profiles_clicked = false;
         let mut open_customizer_for: Option<BandplanProfile> = None;
 
-        // Drain any background local-file profile import result
-        if let Ok(mut slot) = self.profile_import_result.lock() {
-            if let Some(res) = slot.take() {
-                match res {
-                    ProfileImportOutcome::Imported(msg) => {
-                        self.ctrl.state.lock().unwrap().last_notice = Some(msg);
-                    }
-                    ProfileImportOutcome::ConfirmOverwrite { id, src } => {
-                        self.pending_profile_overwrite = Some((id, src));
-                    }
-                    ProfileImportOutcome::Error(err) => {
-                        self.ctrl.state.lock().unwrap().last_notice =
-                            Some(format!("Profile import failed: {err}"));
-                    }
-                }
-            }
-        }
-
         if first_run {
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgb(20, 46, 68))
@@ -2675,20 +2817,24 @@ impl OhfGuiApp {
                     }
 
                     ui.label("Mode Options:");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
-                            .on_hover_text(
-                                "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
-                                 Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
-                                 for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
-                            );
-                        ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
-                        ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
-                            .on_hover_text(
-                                "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
-                                 after QSO disconnect and when the periodic station ID timer expires.",
-                            );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
+                            ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                                .on_hover_text(
+                                    "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
+                                     Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
+                                     for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                                );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
+                            ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
+                                .on_hover_text(
+                                    "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
+                                     after QSO disconnect and when the periodic station ID timer expires.",
+                                );
+                        });
                     });
                     ui.end_row();
 
@@ -2715,6 +2861,58 @@ impl OhfGuiApp {
                             }
                         }
                         if let Some(err) = &self.default_talkgroups_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(255, 130, 120)),
+                            );
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Coordinated CAT QSY:");
+                    ui.vertical(|ui| {
+                        let same_resp = ui.checkbox(
+                            &mut cfg.qsy_auto_same_band,
+                            "Auto-accept clean same-band QSY (<= 25 kHz)",
+                        );
+                        if same_resp.changed() {
+                            let bands = self.pending_qsy_cfg_push.take().and_then(|(_, b)| b);
+                            self.pending_qsy_cfg_push = Some((Some(cfg.qsy_auto_same_band), bands));
+                        }
+                        same_resp.on_hover_text(
+                            "Automatically accept peer QSY_REQ moves within 25 kHz on the same band when CAT is live and no bandplan advisory applies.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Auto-QSY Antenna Bands:");
+                            let resp = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.qsy_auto_bands_input)
+                                        .desired_width(180.0)
+                                        .hint_text("e.g. 40m, 20m (blank = always confirm)"),
+                                )
+                                .on_hover_text(
+                                    "Pre-configured antenna/ATU band whitelist allowed to auto-accept cross-band QSY requests without prompting.",
+                                );
+                            if resp.changed() || self.qsy_auto_bands_err.is_some() {
+                                match ohf_app::config::parse_auto_bands_input(
+                                    &self.qsy_auto_bands_input,
+                                ) {
+                                    Ok(bands) => {
+                                        if resp.changed() && cfg.qsy_auto_bands != bands {
+                                            let same =
+                                                self.pending_qsy_cfg_push.take().and_then(|(a, _)| a);
+                                            self.pending_qsy_cfg_push =
+                                                Some((same, Some(bands.clone())));
+                                        }
+                                        cfg.qsy_auto_bands = bands;
+                                        self.qsy_auto_bands_err = None;
+                                    }
+                                    Err(e) => self.qsy_auto_bands_err = Some(e),
+                                }
+                            }
+                        });
+                        if let Some(err) = &self.qsy_auto_bands_err {
                             ui.label(
                                 RichText::new(err)
                                     .small()
@@ -3243,6 +3441,9 @@ impl OhfGuiApp {
             if let Some(expire) = live_expire_update {
                 self.ctrl.set_tx_expire_live(expire);
             }
+            if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
+                self.ctrl.set_qsy_config_live(same, bands);
+            }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
             }
@@ -3261,6 +3462,7 @@ impl OhfGuiApp {
             if import_profile_clicked {
                 let ctrl_c = Arc::clone(&self.ctrl);
                 let out_slot = Arc::clone(&self.profile_import_result);
+                let ctx_c = ui.ctx().clone();
                 std::thread::spawn(move || {
                     if let Some(src) = rfd::FileDialog::new()
                         .set_title("Import Bandplan Profile (.toml)")
@@ -3282,6 +3484,7 @@ impl OhfGuiApp {
                         if let Ok(mut s) = out_slot.lock() {
                             *s = Some(outcome);
                         }
+                        ctx_c.request_repaint();
                     }
                 });
             }
@@ -3311,7 +3514,9 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
-                let setup_valid = self.tx_expire_err.is_none() && self.default_talkgroups_err.is_none();
+                let setup_valid = self.tx_expire_err.is_none()
+                    && self.default_talkgroups_err.is_none()
+                    && self.qsy_auto_bands_err.is_none();
                 if ui
                     .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
                     .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
@@ -3327,7 +3532,7 @@ impl OhfGuiApp {
                 }
                 if ui
                     .add_enabled(setup_valid, egui::Button::new("Save Only"))
-                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
                     self.ctrl.save_config();
@@ -3704,11 +3909,12 @@ impl eframe::App for OhfGuiApp {
         }
         // Automated docs screenshot capture state machine (`--capture-docs <dir>`)
         if let Some(dir) = self.capture_dir.clone() {
-            const STEPS: [(ActiveTab, &str); 4] = [
+            const STEPS: [(ActiveTab, &str); 5] = [
                 (ActiveTab::ChatFiles, "01_chat_files"),
                 (ActiveTab::RapidQso, "02_rapid_qso"),
                 (ActiveTab::Winlink, "03_winlink"),
                 (ActiveTab::Setup, "04_setup"),
+                (ActiveTab::Roundtable, "05_roundtable"),
             ];
             let shot = self.capture_shot.lock().unwrap().take();
             if let Some(img) = shot {
@@ -3851,11 +4057,54 @@ impl eframe::App for OhfGuiApp {
             if self.show_update_modal {
                 self.show_update_dialog(ctx);
             }
+            // Drain any background local-file profile import result regardless of active tab
+            if let Ok(mut slot) = self.profile_import_result.lock() {
+                if let Some(res) = slot.take() {
+                    match res {
+                        ProfileImportOutcome::Imported(msg) => {
+                            self.ctrl.state.lock().unwrap().last_notice = Some(msg);
+                        }
+                        ProfileImportOutcome::ConfirmOverwrite { id, src } => {
+                            self.pending_profile_overwrite = Some((id, src));
+                        }
+                        ProfileImportOutcome::Error(err) => {
+                            self.ctrl.state.lock().unwrap().last_notice =
+                                Some(format!("Profile import failed: {err}"));
+                        }
+                    }
+                }
+            }
             if self.show_profile_modal {
                 self.show_profile_customizer_dialog(ctx);
             }
             if self.pending_profile_overwrite.is_some() {
                 self.show_profile_overwrite_confirm(ctx);
+            }
+            self.show_incoming_qsy_dialog(ctx);
+            if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
+                self.ctrl.set_qsy_config_live(same, bands);
+            }
+            let session_connected_now = {
+                let st = self.ctrl.state.lock().unwrap();
+                matches!(st.conn_state, ConnectionState::Connected { .. })
+                    && st
+                        .link_status
+                        .as_ref()
+                        .is_some_and(|ls| ls.state == "CONNECTED")
+            };
+            if !session_connected_now {
+                self.qsy_confirm_modal = None;
+            }
+            if self.qsy_confirm_modal.is_none() && session_connected_now {
+                // The daemon refused a proposal that only needs the operator's confirmation
+                // (cross-band or bandplan advisory): ask, instead of leaving a dead-end error.
+                let pending = self.ctrl.state.lock().unwrap().pending_qsy_confirm.take();
+                if let Some(p) = pending {
+                    self.qsy_confirm_modal = Some(p);
+                }
+            }
+            if self.qsy_confirm_modal.is_some() {
+                self.show_outbound_qsy_confirm_dialog(ctx);
             }
 
             // Tab Bar
@@ -4803,6 +5052,108 @@ impl OhfGuiApp {
         self.show_profile_modal = open && !save_and_close;
     }
 
+    fn show_incoming_qsy_dialog(&mut self, ctx: &egui::Context) {
+        let prompt = self.ctrl.state.lock().unwrap().pending_qsy.clone();
+        let Some(p) = prompt else {
+            return;
+        };
+        let mut decided = false;
+        egui::Window::new("Incoming Coordinated CAT QSY Request")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let fb = p.from_band.as_deref().unwrap_or("?");
+                let tb = p.to_band.as_deref().unwrap_or("?");
+                ui.label(
+                    RichText::new(format!(
+                        "{} proposes coordinated QSY: {:.4} MHz ({fb}) -> {:.4} MHz ({tb})",
+                        p.peer,
+                        p.from_hz / 1e6,
+                        p.to_hz / 1e6
+                    ))
+                    .strong(),
+                );
+                ui.label(format!(
+                    "Mode: {}  |  Atomic fallback rollback: {} s",
+                    if p.narrow { "500 Hz Narrow" } else { "Wide" },
+                    p.fallback_sec
+                ));
+                if let Some(ref r) = p.reason {
+                    if !r.is_empty() {
+                        ui.label(format!("Reason: {r}"));
+                    }
+                }
+                if p.is_cross_band {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 200, 90),
+                        format!(
+                            "Cross-band QSY ({fb} -> {tb}): verify your antenna/ATU supports {tb} before accepting."
+                        ),
+                    );
+                }
+                if let Some(ref adv) = p.advisory {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 165, 95),
+                        format!("Bandplan advisory: {adv}"),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Accept QSY").strong().color(Color32::from_rgb(120, 240, 160)))
+                        .clicked()
+                    {
+                        self.ctrl.respond_qsy(true, Some(p.qid));
+                        decided = true;
+                    }
+                    if ui.button("Decline").clicked() {
+                        self.ctrl.respond_qsy(false, Some(p.qid));
+                        decided = true;
+                    }
+                });
+            });
+        if decided {
+            self.ctrl.state.lock().unwrap().pending_qsy = None;
+        }
+    }
+
+    fn show_outbound_qsy_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.qsy_confirm_modal.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new("Confirm Cross-Band / Advisory Coordinated QSY")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&p.message).color(Color32::from_rgb(255, 210, 110)));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Confirm & Propose QSY").strong())
+                        .clicked()
+                    {
+                        self.ctrl.propose_qsy(
+                            p.freq_hz,
+                            p.fallback_sec,
+                            p.narrow,
+                            p.reason.clone(),
+                            true,
+                        );
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.qsy_confirm_modal = None;
+        }
+    }
+
     fn show_profile_overwrite_confirm(&mut self, ctx: &egui::Context) {
         let Some((id, src)) = self.pending_profile_overwrite.clone() else {
             return;
@@ -5522,6 +5873,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::RoundtableAndBulletins => FeatureSupport::Supported(
                 "Roundtable tab (#TALKGROUP join/chat, attended 1-hop relay, FLAMP multicast bulletins & fills) + HUD NAV/CSMA pills",
+            ),
+            UiFeature::CoordinatedCatQsy => FeatureSupport::Supported(
+                "Chat & Files Coord QSY bar (+5/-5/target + cross-band confirm modal), incoming QSY approval dialog, HUD QSY pill, and Setup auto_bands whitelist",
             ),
         }
     }

@@ -258,14 +258,17 @@ def test_roundtable_flags_accepted_like_modemd() -> None:
     `--relay --unattended` exactly like ohf-modemd (exit code 2)."""
     from open_hf_l2.cli import build_daemon_parser, cli_daemon, roundtable_arg_warnings
 
-    args = build_daemon_parser().parse_args(["--talkgroup", "#PNWNET", "--talkgroup", "#EMCOMM", "--relay"])
+    args = build_daemon_parser().parse_args(
+        ["--talkgroup", "#PNWNET", "--talkgroup", "#EMCOMM", "--relay", "--auto-bands", "40m,20m", "--no-qsy-auto-same-band"]
+    )
     assert args.talkgroups == ["#PNWNET", "#EMCOMM"] and args.relay is True
+    assert args.auto_bands == ["40m,20m"] and args.no_qsy_auto_same_band is True
     assert build_daemon_parser().parse_args([]).talkgroups == []
     assert roundtable_arg_warnings([], False) == []
-    warns = roundtable_arg_warnings(["#PNWNET"], True)
-    assert len(warns) == 2 and "#PNWNET" in warns[0]
+    warns = roundtable_arg_warnings(["#PNWNET"], True, ["40m"], True)
+    assert len(warns) == 3 and "#PNWNET" in warns[0] and "--auto-bands" in warns[2]
     assert cli_daemon(["--relay", "--unattended"]) == 2
-    print("[PASS] --talkgroup/--relay accepted; --relay --unattended refused like ohf-modemd")
+    print("[PASS] --talkgroup/--relay/--auto-bands accepted; --relay --unattended refused like ohf-modemd")
 
 
 def test_stream_ids_match_rust_registry() -> None:
@@ -273,7 +276,7 @@ def test_stream_ids_match_rust_registry() -> None:
     (13 BULLETIN / 14 RELAY are registered for wire compatibility even though they are Rust-only)."""
     import re
     from pathlib import Path
-    from open_hf_l2.frames import StreamID
+    from open_hf_l2.frames import FrameType, StreamID
 
     src = (Path(__file__).resolve().parents[2] / "native" / "crates" / "ohf-proto" / "src" / "constants.rs").read_text()
     body = src[src.index("pub enum StreamId {"):]
@@ -283,7 +286,19 @@ def test_stream_ids_match_rust_registry() -> None:
     py = {m.name: int(m.value) for m in StreamID}
     missing = {k: v for k, v in rust.items() if py.get(k) != v}
     assert not missing, f"Python StreamID out of sync with Rust: {missing}"
-    print("[PASS] Python StreamID matches the Rust StreamId registry")
+
+    fsrc = (Path(__file__).resolve().parents[2] / "native" / "crates" / "ohf-l2" / "src" / "frames.rs").read_text()
+    fbody = fsrc[fsrc.index("pub enum FrameType {"):]
+    fbody = fbody[: fbody.index("}")]
+    rust_ft = {
+        re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper(): int(val, 0)
+        for name, val in re.findall(r"^\s*(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+),", fbody, re.M)
+    }
+    assert rust_ft["QSY_REQ"] == 0x0B and rust_ft["QSY_ACK"] == 0x0C, rust_ft
+    py_ft = {m.name: int(m.value) for m in FrameType}
+    missing_ft = {k: v for k, v in rust_ft.items() if py_ft.get(k) != v}
+    assert not missing_ft, f"Python FrameType out of sync with Rust: {missing_ft}"
+    print("[PASS] Python StreamID and FrameType match the Rust registries")
 
 
 def test_link_status_reports_profile_keys() -> None:

@@ -8,7 +8,7 @@ callsign_prefixes = ["K", "N", "W", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "A
 authority = "FCC 47 CFR Part 97 & ARRL HF Band Plan"
 source_url = "https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97"
 effective_date = "2024-01-08"
-revision = "2026-12-13"
+revision = "2026-12-14"
 summary = "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
 
 [rules]
@@ -520,7 +520,7 @@ power_note = "Technician 200 W PEP (28.0–28.3 MHz data); General/Extra 1500 W 
   max_bw_hz = 0
   modes = ["data"]
   unattended = "narrow_interrogation"
-  auto_beacon = true
+  auto_beacon = false
   enforcement = "bandplan"
   mode_enforcement = "legal"
   note = "NCDXF/IARU International Beacon Project (28.200 MHz) — keep clear"

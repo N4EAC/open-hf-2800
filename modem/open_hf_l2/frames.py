@@ -77,6 +77,8 @@ class FrameType(IntEnum):
     DISCONNECT = 0x08
     CONN_BUSY = 0x09
     DATA_BURST = 0x0A
+    QSY_REQ = 0x0B   # Rust ohf-modemd only (coordinated CAT QSY proposal)
+    QSY_ACK = 0x0C   # Rust ohf-modemd only (coordinated CAT QSY accept/confirm/reject)
 
 
 class StreamID(IntEnum):
