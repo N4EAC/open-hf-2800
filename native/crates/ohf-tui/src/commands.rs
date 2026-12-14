@@ -117,7 +117,7 @@ pub fn execute_input_line(
     let rest: Vec<&str> = parts.collect();
 
     match cmd.as_str() {
-        "/help" | "/?" => CommandOutcome::SwitchTab(4),
+        "/help" | "/?" => CommandOutcome::SwitchTab(5),
         "/quit" | "/q" | "/exit" => CommandOutcome::Quit,
 
         "/connect" | "/c" => {
@@ -1013,7 +1013,7 @@ mod tests {
         let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
         assert_eq!(
             execute_input_line("/help", &ctrl, 1500.0),
-            CommandOutcome::SwitchTab(4)
+            CommandOutcome::SwitchTab(5)
         );
         assert_eq!(
             execute_input_line("/quit", &ctrl, 1500.0),

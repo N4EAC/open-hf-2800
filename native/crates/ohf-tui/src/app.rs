@@ -23,30 +23,30 @@ pub const SLOT_PRESETS_HZ: [f32; 5] = [600.0, 1150.0, 1500.0, 1700.0, 2250.0];
 pub enum TuiTab {
     ChatFiles = 0,
     RapidQso = 1,
-    QueueLogs = 2,
-    Setup = 3,
-    Help = 4,
-    Roundtable = 5,
+    Roundtable = 2,
+    QueueLogs = 3,
+    Setup = 4,
+    Help = 5,
 }
 
 impl TuiTab {
     pub const ALL: [Self; 6] = [
         Self::ChatFiles,
         Self::RapidQso,
+        Self::Roundtable,
         Self::QueueLogs,
         Self::Setup,
         Self::Help,
-        Self::Roundtable,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::ChatFiles => "1:Chat",
             Self::RapidQso => "2:Rapid QSO",
-            Self::QueueLogs => "3:Queue",
-            Self::Setup => "4:Setup",
-            Self::Help => "5:Help",
-            Self::Roundtable => "6:Roundtable",
+            Self::Roundtable => "3:Roundtable",
+            Self::QueueLogs => "4:Queue",
+            Self::Setup => "5:Setup",
+            Self::Help => "6:Help",
         }
     }
 
@@ -54,10 +54,10 @@ impl TuiTab {
         match idx % 6 {
             0 => Self::ChatFiles,
             1 => Self::RapidQso,
-            2 => Self::QueueLogs,
-            3 => Self::Setup,
-            4 => Self::Help,
-            _ => Self::Roundtable,
+            2 => Self::Roundtable,
+            3 => Self::QueueLogs,
+            4 => Self::Setup,
+            _ => Self::Help,
         }
     }
 
@@ -77,11 +77,11 @@ pub enum InputMode {
     Normal,
     /// Typing chat text or `/slash` commands in the bottom input line.
     Command,
-    /// Editing the selected field in Tab 4 (`Setup & Rig`).
+    /// Editing the selected field in Tab 5 (`Setup & Rig`).
     SetupEdit,
 }
 
-/// Editable fields exposed on Tab 4 (`Setup & Rig`).
+/// Editable fields exposed on Tab 5 (`Setup & Rig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupField {
     Callsign,
@@ -661,19 +661,19 @@ impl TuiApp {
                 return true;
             }
             KeyCode::Char('3') => {
-                self.active_tab = TuiTab::QueueLogs;
+                self.active_tab = TuiTab::Roundtable;
                 return true;
             }
             KeyCode::Char('4') => {
+                self.active_tab = TuiTab::QueueLogs;
+                return true;
+            }
+            KeyCode::Char('5') => {
                 self.active_tab = TuiTab::Setup;
                 return true;
             }
-            KeyCode::Char('5') | KeyCode::Char('?') => {
+            KeyCode::Char('6') | KeyCode::Char('?') => {
                 self.active_tab = TuiTab::Help;
-                return true;
-            }
-            KeyCode::Char('6') => {
-                self.active_tab = TuiTab::Roundtable;
                 return true;
             }
             KeyCode::Tab => {
@@ -1740,7 +1740,7 @@ mod tests {
     fn setup_tab_edits_and_validates_fields() {
         let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
         let mut app = TuiApp::new(Arc::clone(&ctrl), false);
-        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
         assert_eq!(app.active_tab, TuiTab::Setup);
 
         // First field is Callsign -> Enter edits it

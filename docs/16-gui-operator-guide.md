@@ -215,6 +215,8 @@ Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-b
 ### Tab 3 — `Roundtable` (`#TALKGROUP` Nets, 1-Hop Skip-Zone Relay & Multicast Bulletins)
 Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared channel using `open-hf-2800`'s Virtual Carrier Sense (`NAV`) and slotted `CSMA/CA` backoff *(Rust `ohf-modemd` only)*:
 
+![Roundtable tab with #TALKGROUP chat, 1-hop skip-zone relay, and FLAMP multicast bulletins](images/gui_05_roundtable.png)
+
 - **Left Pane — `#TALKGROUP` Roundtable Chat & 1-Hop Skip-Zone Relay:**
   - **Active Talkgroups:** Type a group name (e.g., `#OREGON`, `#POTA`, `#ARES` — leading `#` added automatically) and click **`Join`**. Joined groups appear as clickable pills; click **`×`** to leave a group, or save persistent groups in **Setup → Auto-Join Talkgroups**.
   - **Group Chat Feed:** Talkgroup messages stay cleanly separated from 1-to-1 **Chat & Files** and **Rapid QSO**. Select a joined `#GROUP`, type a message, and press **Enter** or click **`Send`** to broadcast an FEC-protected talkgroup datagram.
@@ -283,7 +285,7 @@ You can test every feature end-to-end on your bench with two transceivers connec
 
 ### Playbook F — Running a `#TALKGROUP` Net, 1-Hop Relay & Multicast Bulletin
 1. Tune all net stations to the same calling/net frequency (respecting your active **Bandplan Profile**; switch to **500 Hz Narrow** if your region's bandplan calls for ≤ 500 Hz there).
-2. Open the **`Roundtable`** tab (or **`6`** in `ohf-tui`), join your net's group (e.g., `#ARES` or `/join #ARES`), and optionally add it to **Setup → Auto-Join Talkgroups**.
+2. Open the **`Roundtable`** tab (or **`3`** in `ohf-tui`), join your net's group (e.g., `#ARES` or `/join #ARES`), and optionally add it to **Setup → Auto-Join Talkgroups**.
 3. Check in and exchange messages in the **Roundtable** chat box. Because every station runs Virtual Carrier Sense (`NAV`) and slotted `CSMA/CA` backoff, stations defer politely when they hear other bursts on channel instead of doubling.
 4. If two stations cannot copy each other directly across a skip zone, one mid-path attended station can enable **`1-Hop Relay`** (or click **`Relay Last`** / `/relay last`). Relayed lines appear with a `via <CALL>` badge and never loop.
 5. To distribute a net schedule, ICS-213 form, or weather advisory (≤ 64 KiB) to everyone at once, send it from the **Multicast Bulletins** pane (or `/bulletin file #ARES advisory.txt`). Any station missing blocks clicks **`Request Fills`**, and Net Control (or any station with 100% copy) clicks **`Send Fills`** until every station shows **`SHA-256 PASS`**.
@@ -342,8 +344,11 @@ Press **`2`** in `[NORMAL]` mode to switch to **Rapid QSO**, designed for fast o
 3. **Answer a heard station:** Use **`↑`/`↓`** (or `j`/`k`) to highlight any row in **Heard Stations** (cyan bar), then press **`Enter`** to connect directly on **their exact carrier frequency** (e.g., `K7POTA` on `600 Hz`) — or press `/` → `/cq K7POTA DE NT7S-1 +14 CN85` for a zero-handshake QSO burst.
 4. **Log to ADIF 3.1.4:** Press **`l`** for an instant one-key ADIF entry using the highlighted station's callsign, frequency, `OHF500`/`OHF2800` submode, SNR, and grid — or press `/` → `/log K7POTA +14 +12 CN85 POTA US-3182` to include both RST reports and a park/summit note. Press **`C`** (`Shift+C`) to clear the heard table.
 
-### Roundtable, Bulletins & Coordinated CAT QSY in `ohf-tui` (Tab `6` & Slash Commands)
-Press **`6`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGROUP` pills, live talkgroup feed with `via` relay tags, and FLAMP bulletin progress cards):
+### Roundtable, Bulletins & Coordinated CAT QSY in `ohf-tui` (Tab `3` & Slash Commands)
+
+![ohf-tui Roundtable Tab 3 with #TALKGROUP chat, 1-hop relay, and FLAMP bulletins](images/tui_03_roundtable.png)
+
+Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGROUP` pills, live talkgroup feed with `via` relay tags, and FLAMP bulletin progress cards):
 - **Talkgroups & Relay:** `/join #OREGON`, `/say #OREGON Good evening net`, `/leave #OREGON`, `/relay on|off`, `/relay last`.
 - **Multicast Bulletins:** `/bulletin list`, `/bulletin send #OREGON Net Check | 0200Z net open`, `/bulletin file #OREGON form.txt`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`.
 - **Coordinated CAT QSY (when `CONNECTED` with live CAT):** `/qsy-peer +5` (or `/qsy-peer 40m --confirm` for cross-band / bandplan-advisory confirmation). When a peer proposes a QSY that requires approval, the header bar highlights the pending request — respond with `/qsy-accept` or `/qsy-decline`, or abort an active move with `/qsy-cancel`.
@@ -354,7 +359,7 @@ Press **`6`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - **`F8` / `Ctrl+T`:** Toggle **TX Hold** (halts in-flight TX and pauses queued items).
   - **`F9`:** Send explicit § 97.119 **CW / Station ID** now.
   - **`F2`:** Collapse/expand the live **RF Spectrum & RX/TX Audio Meter Deck**.
-  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Queue**, **`4` Setup**, **`5` Help**, **`6` Roundtable**).
+  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Roundtable**, **`4` Queue**, **`5` Setup**, **`6` Help**).
   - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
 - **Command-Bar Slash Commands (press `/` from any tab):**
   - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
@@ -367,7 +372,7 @@ Press **`6`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)
   - Updates: `/update` (check GitHub Releases), `/update-install` (install a release found by `/update`)
   - `/help` (`/?`), `/quit` (`/q`, `/exit`)
-- **Setup Tab (`4`):** Full keyboard configuration of callsign, grid, active Bandplan Profile, Auto-Join Talkgroups, QSY auto-accept & `auto_bands` whitelist (pushed live to an attached daemon), audio devices, CAT/PTT driver, BUSY sensitivity and mode toggles. Keys that key the radio or interrupt operation ask for a second press within 3 s: **Test PTT (`t`)**, **Install update (`u`**, when one is available; stops the modem and exits `ohf-tui`), and **Save & reconnect (`s`)** while a link is up. `D` exports a diagnostics bundle.
+- **Setup Tab (`5`):** Full keyboard configuration of callsign, grid, active Bandplan Profile, Auto-Join Talkgroups, QSY auto-accept & `auto_bands` whitelist (pushed live to an attached daemon), audio devices, CAT/PTT driver, BUSY sensitivity and mode toggles. Keys that key the radio or interrupt operation ask for a second press within 3 s: **Test PTT (`t`)**, **Install update (`u`**, when one is available; stops the modem and exits `ohf-tui`), and **Save & reconnect (`s`)** while a link is up. `D` exports a diagnostics bundle.
 
 ---
 

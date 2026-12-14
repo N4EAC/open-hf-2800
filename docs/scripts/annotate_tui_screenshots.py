@@ -302,8 +302,8 @@ def main() -> None:
             {
                 "box": cell_box(0, 0, 139, 1, pad=2),
                 "badge": cell_pt(136, 1.0),
-                "heading": "Top Status Bar & Tabs (1–5)",
-                "desc": "Callsign, REMOTE/LOCAL mode, CAT MHz, active gear/SNR/EVM, ID timer & 1–5 tab switcher.",
+                "heading": "Top Status Bar & Tabs (1–6)",
+                "desc": "Callsign, REMOTE/LOCAL mode, CAT MHz, active gear/SNR/EVM, ID timer & 1–6 tab switcher.",
             },
             {
                 "box": cell_box(0, 2, 139, 6, pad=2),
@@ -327,7 +327,7 @@ def main() -> None:
                 "box": cell_box(0, 23, 139, 24, pad=2),
                 "badge": cell_pt(136, 23.85),
                 "heading": "Modal Chat & Slash-Command Bar (i / Enter / /)",
-                "desc": "Press i or Enter to type chat, / for commands (/connect, /cq, /qsy, /file, /diag), Esc for Normal mode.",
+                "desc": "Press i/Enter to chat, / for commands (/connect, /qsy-peer, /join, /bulletin, /file, /diag), Esc for Normal.",
             },
             {
                 "box": cell_box(0, 25, 139, 25, pad=2),
@@ -368,6 +368,40 @@ def main() -> None:
                 "badge": cell_pt(136, 24.0),
                 "heading": "Slash Commands for Custom QSOs & ADIF Logging",
                 "desc": "Press / anytime for /cq <msg>, /beacon, /qsy 40m, or /log CALL RST_S RST_R GRID NOTE (shown active).",
+            },
+        ],
+    )
+
+    # 3. TUI Roundtable & Multicast Bulletins (Tab 3, 140x26)
+    annotate_tui(
+        "03_tui_roundtable.json",
+        "tui_03_roundtable.png",
+        win_title="ssh pi@shack-pi — ohf-tui (140×26)",
+        title="ohf-tui Tab 3: Roundtable — #TALKGROUP Nets, 1-Hop Skip-Zone Relay & FLAMP Bulletins",
+        callouts=[
+            {
+                "box": cell_box(0, 7, 139, 9, pad=2),
+                "badge": cell_pt(136, 8.5),
+                "heading": "Joined Talkgroups, 1-Hop Relay & Shared-Channel MAC",
+                "desc": "Active #GROUP subscriptions, attended 1-Hop Relay state & live NAV / CSMA backoff status.",
+            },
+            {
+                "box": cell_box(0, 10, 76, 22, pad=2),
+                "badge": cell_pt(73, 20.5),
+                "heading": "#TALKGROUP Roundtable Feed & Skip-Zone Relay",
+                "desc": "Group messages separated from 1-to-1 chat; 1-hop relayed traffic shows (via <CALL>) badges.",
+            },
+            {
+                "box": cell_box(77, 10, 139, 22, pad=2),
+                "badge": cell_pt(136, 20.5),
+                "heading": "FLAMP-Style Multicast Bulletins (<= 64 KiB, SHA-256)",
+                "desc": "Tracks [have/total] blocks, missing-block fill requests, and auto-saved [SHA OK] bulletins.",
+            },
+            {
+                "box": cell_box(0, 23, 139, 24, pad=2),
+                "badge": cell_pt(136, 24.0),
+                "heading": "Roundtable, Bulletin & Coordinated QSY Commands",
+                "desc": "Run /join, /say, /relay, /bulletin req|fill|send|file (shown active) or /qsy-peer +5.",
             },
         ],
     )

@@ -1301,7 +1301,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         ))
     } else {
         Line::from(Span::styled(
-            "F10/Ctrl+A Abort | F8/Ctrl+T Hold | F9 ID | F2 RF Deck | 1-5 Tabs | F1 Help | Ctrl+Q Quit",
+            "F10/Ctrl+A Abort | F8/Ctrl+T Hold | F9 ID | F2 RF Deck | 1-6 Tabs | F1 Help | Ctrl+Q Quit",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -1583,7 +1583,10 @@ mod tests {
         let qso_screen = render_to_string(&app, 100, 30);
         assert!(qso_screen.contains("W7AW"));
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.active_tab, TuiTab::Roundtable);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
         assert_eq!(app.active_tab, TuiTab::Help);
         let help_screen = render_to_string(&app, 120, 35);
         assert!(help_screen.contains("Parity Contract"));
@@ -1669,7 +1672,7 @@ mod tests {
     #[ignore]
     fn capture_tui_doc_buffers() {
         use chrono::Duration as ChronoDuration;
-        use ohf_app::{FileTransferItem, QsoFeedItem, TransferDir};
+        use ohf_app::{BulletinItem, FileTransferItem, QsoFeedItem, TalkgroupMessage, TransferDir};
 
         let cfg = ClientConfig {
             callsign: "NT7S-1".into(),
@@ -1687,7 +1690,7 @@ mod tests {
             };
             st.link_status = Some(
                 serde_json::from_str(
-                    r#"{
+                    r##"{
                         "callsign": "NT7S-1",
                         "state": "CONNECTED",
                         "peer": "W7AW",
@@ -1739,8 +1742,15 @@ mod tests {
                         "bytes_tx_app": 14200,
                         "bytes_rx_app": 18800,
                         "bytes_tx_wire": 16400,
-                        "id_due_in_sec": 482.0
-                    }"#,
+                        "id_due_in_sec": 482.0,
+                        "profile_id": "us-fcc",
+                        "profile_name": "United States (FCC Part 97)",
+                        "joined_talkgroups": ["#PNWNET", "#ARES"],
+                        "relay_enabled": true,
+                        "relay_tx_count": 2,
+                        "qsy_auto_same_band": true,
+                        "qsy_auto_bands": ["40m", "20m"]
+                    }"##,
                 )
                 .unwrap(),
             );
@@ -1861,6 +1871,69 @@ mod tests {
                     addressed_to_us: to_us,
                 });
             }
+            for (age_s, group, orig, via, hop, seq, gear, snr, outgoing, text) in [
+                (95, "#PNWNET", "W7AW", None, 0, 101, "G2", Some(18.6), false, "PNW Roundtable open on 14.115 MHz — check-ins welcome!"),
+                (72, "#PNWNET", "NT7S-1", None, 0, 102, "G2", None, true, "NT7S-1 checking in from Amity OR (CN85kc), 1-hop relay enabled."),
+                (44, "#PNWNET", "K7BOI", Some("W7AW"), 1, 103, "G2", Some(16.8), false, "K7BOI in Boise ID — skip zone to OR, thanks W7AW for 1-hop relay!"),
+                (18, "#ARES", "K7ARES", None, 0, 104, "G2", Some(13.4), false, "Sending ICS-213 Yamhill County WX advisory; request fills if needed."),
+            ] {
+                st.talkgroup_feed.push_back(TalkgroupMessage {
+                    ts: now - ChronoDuration::seconds(age_s),
+                    group: group.into(),
+                    orig: orig.into(),
+                    via: via.map(String::from),
+                    hop,
+                    seq,
+                    gear: gear.into(),
+                    snr_db: snr,
+                    outgoing,
+                    text: text.into(),
+                });
+            }
+            st.bulletins.push(BulletinItem {
+                bid: 1,
+                orig: "W7AW".into(),
+                dst: "#PNWNET".into(),
+                title: "PNW Net Schedule & Frequencies".into(),
+                outgoing: false,
+                phase: "complete".into(),
+                total_blocks: 3,
+                received_blocks: 3,
+                missing_blocks: vec![],
+                want_header: false,
+                total_bytes: 1_420,
+                sha256_hex: Some("8a4d2c91f0b17e6a".into()),
+                sha_ok: Some(true),
+                saved_path: Some("/home/pi/.local/share/open-hf-2800/inbox/bulletin_W7AW_1.txt".into()),
+                preview_text: Some("PNW Net Tue/Thu 0300Z 7.088 & 14.115 MHz".into()),
+                pending_fill_requesters: vec![],
+                pending_fill_blocks: vec![],
+                snr_db: Some(18.9),
+                error: None,
+                updated_at: now - ChronoDuration::seconds(80),
+            });
+            st.bulletins.push(BulletinItem {
+                bid: 2,
+                orig: "K7ARES".into(),
+                dst: "#ARES".into(),
+                title: "ICS-213 Yamhill County WX Advisory".into(),
+                outgoing: false,
+                phase: "receiving".into(),
+                total_blocks: 6,
+                received_blocks: 4,
+                missing_blocks: vec![2, 5],
+                want_header: false,
+                total_bytes: 2_840,
+                sha256_hex: None,
+                sha_ok: None,
+                saved_path: None,
+                preview_text: None,
+                pending_fill_requesters: vec!["VE7DX".into()],
+                pending_fill_blocks: vec![2],
+                snr_db: Some(13.4),
+                error: None,
+                updated_at: now - ChronoDuration::seconds(14),
+            });
         }
 
         let out_dir = std::path::Path::new("/tmp/ohf_tui_doc_shots");
@@ -1878,5 +1951,11 @@ mod tests {
         app.input = "/log K7POTA +14 +12 CN85 POTA US-3182".into();
         app.input_cursor = app.input.len();
         dump_buffer_json(&app, 140, 26, &out_dir.join("02_tui_rapid_qso.json"));
+
+        app.active_tab = TuiTab::Roundtable;
+        app.input_mode = InputMode::Command;
+        app.input = "/bulletin req K7ARES 2".into();
+        app.input_cursor = app.input.len();
+        dump_buffer_json(&app, 140, 26, &out_dir.join("03_tui_roundtable.json"));
     }
 }

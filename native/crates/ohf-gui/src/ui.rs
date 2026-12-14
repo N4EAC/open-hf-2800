@@ -2325,11 +2325,12 @@ impl OhfGuiApp {
                             .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None);
                         self.bul_body_input.clear();
                     }
-                    ui.separator();
+                });
+                ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.bul_file_input)
-                            .hint_text("File path (<= 64 KiB)")
-                            .desired_width((ui.available_width() - 120.0).max(80.0)),
+                            .hint_text("Or file path (<= 64 KiB)")
+                            .desired_width((ui.available_width() - 165.0).max(120.0)),
                     );
                     if ui.small_button("Browse…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_file() {
@@ -2370,6 +2371,7 @@ impl OhfGuiApp {
                         egui::Frame::group(ui.style())
                             .fill(Color32::from_rgb(18, 22, 32))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!("[#{}]", b.bid))
@@ -2383,6 +2385,8 @@ impl OhfGuiApp {
                                         b.title.as_str()
                                     };
                                     ui.label(RichText::new(title).strong());
+                                });
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!("{} -> {}", b.orig, b.dst))
                                             .small()
@@ -2819,20 +2823,24 @@ impl OhfGuiApp {
                     }
 
                     ui.label("Mode Options:");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                        ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
-                            .on_hover_text(
-                                "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
-                                 Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
-                                 for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
-                            );
-                        ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
-                        ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
-                            .on_hover_text(
-                                "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
-                                 after QSO disconnect and when the periodic station ID timer expires.",
-                            );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
+                            ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                                .on_hover_text(
+                                    "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
+                                     Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
+                                     for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                                );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
+                            ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
+                                .on_hover_text(
+                                    "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
+                                     after QSO disconnect and when the periodic station ID timer expires.",
+                                );
+                        });
                     });
                     ui.end_row();
 
@@ -3902,11 +3910,12 @@ impl eframe::App for OhfGuiApp {
         }
         // Automated docs screenshot capture state machine (`--capture-docs <dir>`)
         if let Some(dir) = self.capture_dir.clone() {
-            const STEPS: [(ActiveTab, &str); 4] = [
+            const STEPS: [(ActiveTab, &str); 5] = [
                 (ActiveTab::ChatFiles, "01_chat_files"),
                 (ActiveTab::RapidQso, "02_rapid_qso"),
                 (ActiveTab::Winlink, "03_winlink"),
                 (ActiveTab::Setup, "04_setup"),
+                (ActiveTab::Roundtable, "05_roundtable"),
             ];
             let shot = self.capture_shot.lock().unwrap().take();
             if let Some(img) = shot {
