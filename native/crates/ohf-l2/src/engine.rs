@@ -1103,7 +1103,9 @@ impl EngineState {
             } else {
                 self.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
                 self.control_gear = GearId::G1;
-                self.session_carrier_hz = USB_CARRIER_HZ as f64;
+                // Keep `session_carrier_hz`: wide TX always runs at 1500 Hz (`transmit_wire`), and
+                // the narrow slot must survive a wide excursion so a QSY rollback (or narrowing
+                // again) lands back on the operator's slot, e.g. 600 Hz at a segment edge.
             }
         }
     }
@@ -2614,7 +2616,7 @@ impl OpenHFLinkEngine {
                     st.session_forced_narrow = false;
                     st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
                     st.control_gear = GearId::G1;
-                    st.session_carrier_hz = USB_CARRIER_HZ as f64;
+                    // Narrow slot kept for when narrow mode is turned back on (wide TX uses 1500 Hz).
                     true
                 }
             } else {
@@ -4584,7 +4586,11 @@ impl EngineCore {
             bandplan_advisory: evaluate_bandplan_advisory(
                 &st.profile,
                 dial_hz,
-                st.session_carrier_hz,
+                if st.narrow_only || st.narrow_locked {
+                    st.session_carrier_hz
+                } else {
+                    USB_CARRIER_HZ as f64
+                },
                 st.narrow_only || st.narrow_locked,
             ),
             nav_remaining_sec: round1(st.mac.nav_remaining_sec(now)) as f32,

@@ -1784,6 +1784,10 @@ struct QsyPair {
 
 impl QsyPair {
     fn connected() -> Self {
+        Self::connected_with(None, None)
+    }
+
+    fn connected_with(gear: Option<GearId>, carrier_hz: Option<f64>) -> Self {
         let hub = SimChannelHub::new();
         hub.set_freq_selective(true);
         let rig_a = hub.attach("NT7S");
@@ -1821,7 +1825,7 @@ impl QsyPair {
             evs_a,
             evs_b,
         };
-        p.eng_a.connect("W7PEER", None, None).unwrap();
+        p.eng_a.connect("W7PEER", gear, carrier_hz).unwrap();
         p.pump(15);
         assert_eq!(p.eng_a.link_state(), LinkState::Connected);
         assert_eq!(p.eng_b.link_state(), LinkState::Connected);
@@ -2204,4 +2208,54 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
     // 5. UK 6m: 50.400-50.500 is Propagation Beacons Only keep-out.
     let bcn_6m = eval(50_450_000.0, GearId::N1, 1500.0, false, false);
     assert_eq!(bcn_6m.advisory.as_ref().map(|a| a.kind), Some(AdvisoryKind::Keepout));
+}
+
+#[test]
+fn wide_qsy_rollback_and_narrow_toggle_keep_the_narrow_carrier_slot() {
+    use ohf_l2::L2RigBackend;
+    // Narrow session on the 600 Hz slot (the slot that keeps e.g. UK 60m 5357 kHz legal).
+    let p = QsyPair::connected_with(Some(GearId::N1), Some(600.0));
+    assert_eq!(p.eng_a.get_status().session_carrier_hz, 600.0);
+    let b_carrier = p.eng_b.get_status().session_carrier_hz;
+
+    // Wide QSY to 14.120 MHz where nothing is heard: both sides widen, probe, then roll back.
+    let rig_a = p.rig_a.clone();
+    p.hub.set_impairment(Some(Arc::new(move |_s, _d, iq| {
+        (rig_a.get_dial_freq_hz() != Some(14_120_000.0)).then(|| iq.to_vec())
+    })));
+    let qid = p
+        .eng_a
+        .propose_qsy(14_120_000.0, Some(8), Some(false), None, true)
+        .unwrap();
+    p.pump(12);
+    assert_eq!(p.eng_a.get_status().qsy_state, "probing");
+    assert!(!p.eng_a.get_status().narrow_only, "the wide probe must actually widen");
+    p.pump(80);
+    assert!(QsyPair::has(&p.evs_a, "rolled_back", qid));
+    for (who, eng, rig, before) in [
+        ("A", &p.eng_a, &p.rig_a, 600.0),
+        ("B", &p.eng_b, &p.rig_b, b_carrier),
+    ] {
+        let st = eng.get_status();
+        assert_eq!(rig.get_dial_freq_hz(), Some(14_115_000.0), "{who} back on the old dial");
+        assert!(st.narrow_only, "{who} back to narrow");
+        assert_eq!(
+            st.session_carrier_hz, before,
+            "{who}: a wide QSY rollback must restore the session's narrow slot, not move it to 1500 Hz"
+        );
+    }
+
+    // Turning narrow off and on locally (the peer is not told) must not move the slot either.
+    assert!(p.eng_a.set_narrow_only(false));
+    // While wide, the status advisory must use the real wide carrier (1500 Hz): at dial
+    // 14.1475 MHz a 2.7 kHz signal there spills past 14.150 into US phone-only, while the
+    // same signal centred on the kept 600 Hz slot would not.
+    p.rig_a.set_dial_freq_hz(14_147_500.0);
+    assert!(
+        p.eng_a.get_status().bandplan_advisory.is_some(),
+        "wide status advisory must be evaluated at 1500 Hz, not the kept narrow slot"
+    );
+    p.rig_a.set_dial_freq_hz(14_115_000.0);
+    assert!(p.eng_a.set_narrow_only(true));
+    assert_eq!(p.eng_a.get_status().session_carrier_hz, 600.0);
 }

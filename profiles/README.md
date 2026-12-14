@@ -31,5 +31,5 @@ At runtime `ohf-gui`, `ohf-tui`, and `ohf-modemd` load profiles from three tiers
 
 1. Copy one of the regional baselines (`iaru-r1.toml`, `iaru-r2.toml`, or `iaru-r3.toml`) to `profiles/<cc>-<authority>.toml` (lowercase `[a-z0-9-]`, e.g. `de-darc.toml`, `ca-ised.toml`, `au-acma.toml`, `jp-jarl.toml`).
 2. Fill in `authority`, `source_url`, `effective_date`, `revision`, `[rules]`, and per-band `[[bands]]` / `[[bands.segments]]` / `[[bands.calling]]` entries.
-3. Update `profiles/manifest.json` with the new entry and its `sha256sum`.
+3. Update `profiles/manifest.json` with the new entry and its `sha256sum`. When you change an existing profile, also bump its `revision` (in the `.toml` and the manifest): sync treats a copy with the same revision as current, so a changed file under an old revision never reaches stations that already have it. Once a revision is on `main`, add it to `PUBLISHED_PROFILE_REVISIONS` in `native/crates/ohf-proto/src/bandplan.rs`.
 4. Run `cargo test -p ohf-proto` (or open a PR so CI runs the automated manifest + schema + preset containment checks). Once reviewed and merged to `main`, users can fetch the verified profile directly in-app without waiting for a binary release.

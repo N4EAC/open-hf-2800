@@ -6,10 +6,10 @@
       "id": "us-fcc",
       "name": "United States (FCC Part 97)",
       "iaru_region": 2,
-      "revision": "2026-12-13",
+      "revision": "2026-12-14",
       "effective_date": "2024-01-08",
       "file": "us-fcc.toml",
-      "sha256": "3ce4513a440a94e17a96f286d7769ea5273f0e94a14c4c0d8f5a369b91aca6ed",
+      "sha256": "839abf06c130a54e2a23ee56ac13d0a8247006c8f105fce6d9d665f9f5a3e6f4",
       "summary": "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
     },
     {

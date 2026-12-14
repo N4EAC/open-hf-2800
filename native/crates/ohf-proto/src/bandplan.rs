@@ -1044,6 +1044,41 @@ mod tests {
         }
     }
 
+    /// Profile sync and the registry decide "already current" by `revision` alone, so a revision
+    /// that has been published on `main` must never be reused for different bytes: stations
+    /// holding the old copy would keep it forever. Append each revision once it reaches `main`.
+    const PUBLISHED_PROFILE_REVISIONS: &[(&str, &str, &str)] = &[
+        ("us-fcc", "2026-12-13", "49ab55cde279e0f3303a3fb5265810c4ff882d0facde30443416be852d707548"),
+        ("uk-rsgb", "2026-12-13", "13c454a55f0af78db72fbae02e9d9098a4651c9bffb7bf5e8d87bf018bc3d0f0"),
+        ("iaru-r1", "2026-12-13", "2c0e9700b3c58432032bcec24429528918bec315ad77a3ceb0a8adc9dbb64cd5"),
+        ("iaru-r2", "2026-12-13", "d60c9eaaa78ea5e56ab906f43be9724c3fa76aab61b58e793925d88d8c0b0d5d"),
+        ("iaru-r3", "2026-12-13", "12fe0b95b9e8c25ea2d3ff343e036f7adba44c23d6edf1e7e4ddfab079a0bfd2"),
+        ("unrestricted", "2026-12-13", "bf4d949ea9b927a84dd3be63d3bc879cafe993f36359aa2b110d7dad61ef0b00"),
+    ];
+
+    #[test]
+    fn changed_profiles_bump_their_published_revision() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../profiles/manifest.json");
+        let manifest: ProfileManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        for entry in &manifest.profiles {
+            for (id, rev, sha) in PUBLISHED_PROFILE_REVISIONS {
+                if entry.id == *id && entry.revision == *rev {
+                    assert!(
+                        entry.sha256.eq_ignore_ascii_case(sha),
+                        "{} changed but still claims published revision {rev}: bump `revision` in the \
+                         .toml and manifest.json so synced copies are replaced",
+                        entry.file
+                    );
+                }
+                if entry.id == *id {
+                    assert!(entry.revision.as_str() >= *rev, "{} revision went backwards", entry.file);
+                }
+            }
+        }
+    }
+
     #[test]
     fn callsign_prefix_suggestions_pick_expected_profiles() {
         let reg = ProfileRegistry::builtin_only();

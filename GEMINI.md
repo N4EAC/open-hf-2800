@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after Claude's review of the v0.5.2 coordinated CAT QSY work (`feat/v0.5.2-coordinated-qsy`: commit `ec604cc` plus the uncommitted `QSY_REQ`/`QSY_ACK` working tree) and the fixes to it.
+Last updated 2026-12-14, after Claude's final v0.5.2 review pass of `feat/v0.5.2-coordinated-qsy` (through `dce3430`) and the two fixes from it.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -379,10 +379,15 @@ Reviewed `ec604cc` (unattended bulletin guard, Auto-Join Talkgroups) plus the un
     - `ohf-l2` (`engine.rs`, `qsy.rs`): included `"QSY_REQ" | "QSY_ACK"` in `transmit_wire`'s `--unattended` interrogation-reply allowlist; blocked live `SET_QSY_CONFIG` mutations in `--unattended` mode; fixed TOCTOU lock-gap races in `cancel_qsy`, `maybe_complete_qsy_tune_after_accept`, and `TuneInitiator`; evaluated Wide QSY checks at 1500 Hz, reset `session_carrier_hz` when widening, and rechunked `in_flight` when narrowing; added UK `4m` (`70.0–71.0 MHz`) QSY support; capped `pending_auto_relays` on initial RX enqueue and pre-validated `send_bulletin_fills`. Tests: `qsy_unattended_narrow_interrogation_responder_completes_qsy_and_blocks_live_config_mutation`, `qsy_wide_from_narrow_slot_evaluates_1500hz_carrier_and_accepts_uk_4m`.
     - `ohf-app` / `ohf-gui` / `ohf-tui` / docs: cleared stale QSY modals and transient HUD fields on disconnect/cancel/session-drop; kept `#TALKGROUP` chat out of `qso_feed`; removed hardcoded `"#PNWNET"` `Request Fills` fallback; added `Open` button on completed GUI bulletins; sanitized `qsy_auto_bands` on daemon launch; fixed stale `Tab 3` parity strings (`Tab 4`), TUI Help `/profile` & `/narrow`, `/qsy-peer 80m n`, `"+5 kHz"` `.trim()`, same-frame `pending_qsy_cfg_push`, and background profile-import UI wakeup; fixed Stream ID `12` (`KISS`) in `docs/06`, `1–6` tabs & v0.5.2 flags in `docs/08`, exact UI labels in `docs/16`, `WINDOWS.md`, and `modemd.env.example`. Test: `disconnect_and_state_drop_clear_stale_qsy_modals_and_sanitize_auto_bands`.
 
+**Final review pass (Claude, through `dce3430`).** Gemini's QSY guard follow-up, the TOCTOU tune/cancel fixes, the regulatory reordering, the profile bounds, the unattended QSY handling, 4m, the frontend cleanup, the TUI tab renumbering (code and docs) and the UK 60m bandlets (all 11 match Ofcom) checked out. The RSGB 2026 plan was not checked line by line (no source document available). Two findings, both fixed:
+
+12. **A wide QSY rollback moved a narrow session off its audio slot (important).** Item 11 made widening reset `session_carrier_hz` to 1500 Hz (in `apply_qsy_narrow_locked` and in `set_narrow_only(false)`), and nothing restored it. A narrow session on the 600 Hz slot that tried a wide QSY and rolled back came back narrow at 1500 Hz. On UK 60m 5357 kHz that RF is outside Bandlet G, so every TX was legal-blocked; elsewhere it could land on another shared-channel QSO's slot. The `set_narrow_only` reset also changed only the local side. Fix: the resets are removed, so the narrow slot survives a wide excursion. Wide TX already runs at 1500 Hz (`transmit_wire`) and the wide QSY checks already use 1500 Hz (`probe_carrier_hz`). The one wide evaluation that read the stored carrier, the status `bandplan_advisory`, now uses 1500 Hz when not narrow. Test: `wide_qsy_rollback_and_narrow_toggle_keep_the_narrow_carrier_slot`. Note: the responder's `session_carrier_hz` comes from the slot it decoded at CONNECT, so the two sides can differ; the test compares each side with its own pre-QSY value.
+13. **`us-fcc.toml` changed without a revision bump (nit).** Item 11 edited the file (28.200 MHz beacon floor) and its manifest SHA but kept revision 2026-12-13, which `main` had already published with different bytes. Sync and the registry compare revisions only, so a station that synced the old copy would keep it. Fix: revision 2026-12-14 in the `.toml` and the manifest. New test `changed_profiles_bump_their_published_revision` (ohf-proto) checks the manifest against `PUBLISHED_PROFILE_REVISIONS`, the revisions already on `main`; add each new revision to that table once it merges. `profiles/README.md` now says to bump the revision when changing a profile.
+
 **Rust-only difference (documented here as the ground rules require):** coordinated QSY (`QSY_REQ`/`QSY_ACK`, including the new `commit` stage) exists only in `ohf-modemd`. Python `FrameType` registers `0x0B`/`0x0C` for wire compatibility, and `cli.py` accepts and warns on `--auto-bands` / `--no-qsy-auto-same-band`. A Python peer ignores QSY frames, so a Rust initiator's proposal simply times out after 12 s.
 
 **Status:**
-- Workspace: 319/319 tests on `random`; clippy clean (`--all-targets -D warnings`, ohf-gui included).
+- Workspace: 322 passed, 0 failed, 1 ignored on `random` after the final pass; clippy clean (`--all-targets -D warnings`, ohf-gui included).
 - Python: the seven ground-rule suites and `test_tx_check.py` pass.
 - Every fix was checked by undoing it and confirming its test fails.
 - Nothing was tested in the real GUI or over RF.
@@ -390,6 +395,8 @@ Reviewed `ec604cc` (unattended bulletin guard, Auto-Join Talkgroups) plus the un
 **Open items:**
 - The two-generals residual in item 4.
 - The new `"commit"` stage is a wire change that older builds of this branch reject as malformed. That is fine before release.
+- The workspace version is still `0.5.1-beta.2`; bump it before tagging v0.5.2.
+- After merge, add the new revisions (us-fcc and uk-rsgb 2026-12-14) to `PUBLISHED_PROFILE_REVISIONS`.
 
 ## Ground rules that apply to all of the above
 
