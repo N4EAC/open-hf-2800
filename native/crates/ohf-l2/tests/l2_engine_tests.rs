@@ -2032,3 +2032,121 @@ fn qsy_commit_guard_blocks_concurrent_propose_and_clears_on_fresh_peer_req() {
     assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_125_000.0));
     assert!(!QsyPair::has(&p.evs_b, "rolled_back", q1));
 }
+
+#[test]
+fn qsy_unattended_narrow_interrogation_responder_completes_qsy_and_blocks_live_config_mutation() {
+    use ohf_l2::L2RigBackend;
+
+    let hub = ohf_l2::SimChannelHub::new();
+    hub.set_freq_selective(true);
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7AUTO");
+    // 14.115 MHz is outside US § 97.221(b) wide ACDS subbands (narrow interrogation-only).
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+    let clock = Arc::new(ohf_l2::SimClock::new());
+
+    let mut cfg_a = EngineConfig::new("NT7S");
+    cfg_a.narrow_only = true;
+    let mut cfg_b = EngineConfig::new("W7AUTO");
+    cfg_b.unattended = true;
+    cfg_b.narrow_only = true;
+
+    let evs_a: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+    let eng_a = OpenHFLinkEngine::new_with_clock(cfg_a, rig_a.clone(), None, None, clock.clone()).unwrap();
+    let eng_b = OpenHFLinkEngine::new_with_clock(cfg_b, rig_b.clone(), None, None, clock.clone()).unwrap();
+    {
+        let ea = Arc::clone(&evs_a);
+        eng_a.set_callbacks(EngineCallbacks {
+            on_qsy_event: Some(Arc::new(move |ev| ea.lock().unwrap().push(ev))),
+            ..Default::default()
+        });
+        let eb = Arc::clone(&evs_b);
+        eng_b.set_callbacks(EngineCallbacks {
+            on_qsy_event: Some(Arc::new(move |ev| eb.lock().unwrap().push(ev))),
+            ..Default::default()
+        });
+    }
+
+    // Live SET_QSY_CONFIG mutation must be refused in --unattended mode (identical no-op allowed).
+    assert!(eng_b.set_qsy_config(Some(true), Some(vec![])).is_ok());
+    assert!(eng_b.set_qsy_config(None, Some(vec!["40m".into()])).is_err());
+
+    let p = QsyPair {
+        hub,
+        rig_a,
+        rig_b,
+        clock,
+        eng_a,
+        eng_b,
+        evs_a,
+        evs_b,
+    };
+    p.eng_a.connect("W7AUTO", Some(GearId::N1), Some(1500.0)).unwrap();
+    p.pump(25);
+    assert_eq!(p.eng_a.link_state(), LinkState::Connected);
+    assert_eq!(p.eng_b.link_state(), LinkState::Connected);
+
+    // Same-band narrow QSY initiated by caller: unattended responder must be allowed to transmit
+    // QSY_ACK(accept) and QSY_ACK(confirm) as interrogation replies and commit cleanly.
+    let qid = p.eng_a.propose_qsy(14_120_000.0, Some(10), Some(true), None, false).unwrap();
+    p.pump(40);
+    assert!(QsyPair::has(&p.evs_a, "committed", qid), "A must commit on 14.120 MHz");
+    assert!(QsyPair::has(&p.evs_b, "committed", qid), "unattended B must commit on 14.120 MHz");
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(14_120_000.0));
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(14_120_000.0));
+}
+
+#[test]
+fn qsy_wide_from_narrow_slot_evaluates_1500hz_carrier_and_accepts_uk_4m() {
+    use ohf_l2::L2RigBackend;
+
+    // 1. Wide QSY from a 600 Hz narrow slot to 14.1480 MHz spills into US 20m phone-only
+    //    (real wide RF 14.1481-14.1509 MHz > 14.150 MHz) and MUST be hard-blocked.
+    let hub = ohf_l2::SimChannelHub::new();
+    hub.set_freq_selective(true);
+    let rig_a = hub.attach("NT7S");
+    let rig_b = hub.attach("W7PEER");
+    rig_a.set_cat_freq(Some(14_115_000.0), true);
+    rig_b.set_cat_freq(Some(14_115_000.0), true);
+    let clock = Arc::new(ohf_l2::SimClock::new());
+    let cfg_a = EngineConfig::new("NT7S");
+    let cfg_b = EngineConfig::new("W7PEER");
+    let evs_a: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+    let evs_b: QsyEvents = Arc::new(Mutex::new(Vec::new()));
+    let eng_a = OpenHFLinkEngine::new_with_clock(cfg_a, rig_a.clone(), None, None, clock.clone()).unwrap();
+    let eng_b = OpenHFLinkEngine::new_with_clock(cfg_b, rig_b.clone(), None, None, clock.clone()).unwrap();
+    let p = QsyPair {
+        hub,
+        rig_a,
+        rig_b,
+        clock,
+        eng_a,
+        eng_b,
+        evs_a,
+        evs_b,
+    };
+    p.eng_a.connect("W7PEER", Some(GearId::N1), Some(600.0)).unwrap();
+    p.pump(25);
+    assert_eq!(p.eng_a.link_state(), LinkState::Connected);
+    let err = p
+        .eng_a
+        .propose_qsy_detailed(14_148_000.0, Some(8), Some(false), None, true)
+        .unwrap_err();
+    assert!(!err.needs_confirm, "14.148 MHz Wide spills into phone-only and must be legal-blocked: {}", err.message);
+
+    // 2. UK 4m (70.0-70.5 MHz) is supported in auto_bands and coordinated QSY.
+    let uk = ohf_proto::builtin_profile("uk-rsgb").unwrap();
+    p.eng_a.set_profile(uk.clone(), None).unwrap();
+    p.eng_b.set_profile(uk, None).unwrap();
+    let cfg = p.eng_a.set_qsy_config(None, Some(vec!["4m".into()])).unwrap();
+    assert_eq!(cfg.auto_bands, vec!["4m".to_owned()]);
+    p.rig_a.set_dial_freq_hz(70_150_000.0);
+    p.rig_b.set_dial_freq_hz(70_150_000.0);
+    let qid = p.eng_a.propose_qsy(70_155_000.0, Some(8), Some(false), None, true).unwrap();
+    p.pump(30);
+    assert_eq!(p.rig_a.get_dial_freq_hz(), Some(70_155_000.0));
+    assert_eq!(p.rig_b.get_dial_freq_hz(), Some(70_155_000.0));
+    assert!(qid >= 1);
+}

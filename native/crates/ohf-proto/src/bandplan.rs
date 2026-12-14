@@ -340,6 +340,13 @@ pub fn is_safe_profile_filename(file: &str) -> bool {
     }
 }
 
+/// Maximum raw TOML size accepted for a single bandplan profile (256 KiB).
+pub const MAX_PROFILE_TOML_BYTES: usize = 256 * 1024;
+const MAX_PROFILE_BANDS: usize = 64;
+const MAX_BAND_SEGMENTS: usize = 256;
+const MAX_BAND_CHANNELS: usize = 256;
+const MAX_BAND_CALLING: usize = 64;
+
 /// Validate a parsed [`BandplanProfile`] for schema, frequency, and preset sanity.
 pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
     if p.schema_version != BANDPLAN_SCHEMA_VERSION {
@@ -390,9 +397,41 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
         }
     }
 
+    if p.bands.len() > MAX_PROFILE_BANDS {
+        return Err(BandplanError::Validation(format!(
+            "profile defines {} bands (max {})",
+            p.bands.len(),
+            MAX_PROFILE_BANDS
+        )));
+    }
+
     for band in &p.bands {
         if band.band.trim().is_empty() {
             return Err(BandplanError::Validation("band name must not be empty".into()));
+        }
+        if band.segments.len() > MAX_BAND_SEGMENTS {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} segments exceeds max {}",
+                band.band,
+                band.segments.len(),
+                MAX_BAND_SEGMENTS
+            )));
+        }
+        if band.channels.len() > MAX_BAND_CHANNELS {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} channels exceeds max {}",
+                band.band,
+                band.channels.len(),
+                MAX_BAND_CHANNELS
+            )));
+        }
+        if band.calling.len() > MAX_BAND_CALLING {
+            return Err(BandplanError::Validation(format!(
+                "band {}: {} calling presets exceeds max {}",
+                band.band,
+                band.calling.len(),
+                MAX_BAND_CALLING
+            )));
         }
         let [b_lo, b_hi] = band.edges_hz;
         if b_lo == 0 || b_lo >= b_hi {
@@ -468,6 +507,7 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
                     )));
                 }
                 if seg.effective_mode_enforcement() == EnforcementTier::Legal
+                    && !seg.modes.is_empty()
                     && !seg.modes.contains(&EmissionMode::Data)
                 {
                     return Err(BandplanError::Validation(format!(
@@ -492,6 +532,13 @@ pub fn validate_profile(p: &BandplanProfile) -> Result<(), BandplanError> {
 
 /// Parse and strictly validate a TOML profile string.
 pub fn parse_and_validate_toml(raw: &str) -> Result<BandplanProfile, BandplanError> {
+    if raw.len() > MAX_PROFILE_TOML_BYTES {
+        return Err(BandplanError::Validation(format!(
+            "profile TOML is {} bytes (max {} bytes)",
+            raw.len(),
+            MAX_PROFILE_TOML_BYTES
+        )));
+    }
     let profile: BandplanProfile = toml::from_str(raw)?;
     validate_profile(&profile)?;
     Ok(profile)
@@ -499,6 +546,15 @@ pub fn parse_and_validate_toml(raw: &str) -> Result<BandplanProfile, BandplanErr
 
 /// Load and validate a profile from a TOML file on disk.
 pub fn load_profile_file(path: &Path) -> Result<BandplanProfile, BandplanError> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_PROFILE_TOML_BYTES as u64 {
+        return Err(BandplanError::Validation(format!(
+            "profile file {} is {} bytes (max {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_PROFILE_TOML_BYTES
+        )));
+    }
     let raw = fs::read_to_string(path)?;
     parse_and_validate_toml(&raw)
 }
@@ -1089,5 +1145,19 @@ mod tests {
         assert_eq!(reg.get("my-custom").unwrap().profile.summary, "Version two");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn profile_parser_enforces_size_and_cardinality_bounds() {
+        let huge = "# ".repeat(MAX_PROFILE_TOML_BYTES / 2 + 10);
+        let err = parse_and_validate_toml(&huge).unwrap_err();
+        assert!(err.to_string().contains("max"), "unexpected error: {err}");
+
+        let mut too_many_bands = builtin_profile("us-fcc").unwrap();
+        let template_band = too_many_bands.bands[0].clone();
+        while too_many_bands.bands.len() <= MAX_PROFILE_BANDS {
+            too_many_bands.bands.push(template_band.clone());
+        }
+        assert!(validate_profile(&too_many_bands).is_err());
     }
 }

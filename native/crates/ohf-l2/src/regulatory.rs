@@ -499,38 +499,9 @@ pub fn evaluate_tx_policy_with_profile(
                     continue;
                 }
 
-                // Keep-out / CW-only segment (`max_bw_hz == 0`)
-                if seg.max_bw_hz == 0 {
-                    let note = if seg.note.is_empty() {
-                        format!(
-                            "{} {:.3}–{:.3} MHz is a CW/beacon keep-out segment ({})",
-                            band.band,
-                            s_lo / 1e6,
-                            s_hi / 1e6,
-                            profile.name
-                        )
-                    } else {
-                        seg.note.clone()
-                    };
-                    let msg = format!(
-                        "Emission ({}) at {:.4} MHz: {}",
-                        inp.tx_kind,
-                        dial / 1e6,
-                        note
-                    );
-                    if should_hard_block(seg.enforcement, enforce_bandplan) {
-                        return TxPolicyDecision::block(msg, false);
-                    }
-                    advisory = Some(BandplanAdvisory {
-                        kind: AdvisoryKind::Keepout,
-                        band: band.band.clone(),
-                        max_bw_hz: 0,
-                        message: note,
-                    });
-                    continue;
-                }
-
-                // Emission mode mismatch (e.g. Data in US phone-only segment, or Voice in data-only segment)
+                // Emission mode mismatch (e.g. Data in US phone-only segment, or Voice in data-only segment).
+                // Checked BEFORE `max_bw_hz == 0` so a voluntary keep-out (`enforcement = "bandplan"`)
+                // can never bypass a statutory `mode_enforcement = "legal"` boundary (e.g. 17m/12m split).
                 if !seg.modes.is_empty() && !segment_allows_mode(seg, req_mode) {
                     let mode_tier = seg.effective_mode_enforcement();
                     let note = if seg.note.is_empty() {
@@ -559,14 +530,49 @@ pub fn evaluate_tx_policy_with_profile(
                     if should_hard_block(mode_tier, enforce_bandplan) {
                         return TxPolicyDecision::block(msg, false);
                     }
-                    if advisory.is_none() {
-                        advisory = Some(BandplanAdvisory {
-                            kind: AdvisoryKind::ModeOrChannel,
-                            band: band.band.clone(),
-                            max_bw_hz: seg.max_bw_hz,
-                            message: note,
-                        });
+                    // When `max_bw_hz == 0` and mode mismatch is only advisory (e.g. voluntary
+                    // CW-only keep-out), fall through so it reports `AdvisoryKind::Keepout`.
+                    if seg.max_bw_hz > 0 {
+                        if advisory.is_none() {
+                            advisory = Some(BandplanAdvisory {
+                                kind: AdvisoryKind::ModeOrChannel,
+                                band: band.band.clone(),
+                                max_bw_hz: seg.max_bw_hz,
+                                message: note,
+                            });
+                        }
+                        continue;
                     }
+                }
+
+                // Keep-out / CW-only segment (`max_bw_hz == 0`)
+                if seg.max_bw_hz == 0 {
+                    let note = if seg.note.is_empty() {
+                        format!(
+                            "{} {:.3}–{:.3} MHz is a CW/beacon keep-out segment ({})",
+                            band.band,
+                            s_lo / 1e6,
+                            s_hi / 1e6,
+                            profile.name
+                        )
+                    } else {
+                        seg.note.clone()
+                    };
+                    let msg = format!(
+                        "Emission ({}) at {:.4} MHz: {}",
+                        inp.tx_kind,
+                        dial / 1e6,
+                        note
+                    );
+                    if should_hard_block(seg.enforcement, enforce_bandplan) {
+                        return TxPolicyDecision::block(msg, false);
+                    }
+                    advisory = Some(BandplanAdvisory {
+                        kind: AdvisoryKind::Keepout,
+                        band: band.band.clone(),
+                        max_bw_hz: 0,
+                        message: note,
+                    });
                     continue;
                 }
 
@@ -693,4 +699,79 @@ pub fn evaluate_tx_policy_with_profile(
 pub fn evaluate_tx_policy(inp: TxPolicyInput<'_>) -> TxPolicyDecision {
     let us = default_profile();
     evaluate_tx_policy_with_profile(&us, false, inp)
+}
+
+#[cfg(test)]
+mod keepout_legal_tests {
+    use super::*;
+
+    #[test]
+    fn keepout_segment_still_enforces_legal_mode_restrictions_and_10m_beacon_floor() {
+        let us = default_profile();
+
+        // US 17m 18.1100-18.1105 MHz is phone-only (mode_enforcement="legal") AND a voluntary
+        // beacon keep-out (max_bw_hz=0, enforcement="bandplan"). Data TX inside it MUST be hard-blocked.
+        let data_in_17m_phone = evaluate_tx_policy_with_profile(
+            &us,
+            false,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked: false,
+                dial_hz: Some(18_108_750.0), // carrier 1500 Hz -> RF 18.11000-18.11050 MHz (N1)
+                has_live_cat: true,
+                gear: GearId::N1,
+                carrier_hz: 1500.0,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: false,
+            },
+        );
+        assert!(
+            !data_in_17m_phone.allowed,
+            "17m phone-only segment must hard-block Data even when max_bw_hz=0: {:?}",
+            data_in_17m_phone
+        );
+
+        // Voice TX inside 20m IBP keep-out (14.0995-14.1005 MHz, data-only legal) MUST be hard-blocked.
+        let voice_in_20m_ibp = evaluate_tx_policy_with_profile(
+            &us,
+            false,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked: false,
+                dial_hz: Some(14_098_500.0), // carrier 1500 Hz -> RF 14.09975-14.10025 MHz (N1)
+                has_live_cat: true,
+                gear: GearId::N1,
+                carrier_hz: 1500.0,
+                tx_kind: "dgram",
+                stream_id: Some(StreamId::Voice as u8),
+                is_interrogation_reply: false,
+            },
+        );
+        assert!(
+            !voice_in_20m_ibp.allowed,
+            "20m data-only IBP segment must hard-block Voice even when max_bw_hz=0"
+        );
+
+        // Unattended beacon below 28.200 MHz (RF 28.1995-28.2000) MUST be hard-blocked (§ 97.203(d)).
+        let beacon_below_28200 = evaluate_tx_policy_with_profile(
+            &us,
+            false,
+            TxPolicyInput {
+                unattended: true,
+                narrow_locked: true,
+                dial_hz: Some(28_198_250.0), // carrier 1500 Hz -> RF 28.19950-28.20000 MHz
+                has_live_cat: true,
+                gear: GearId::G0,
+                carrier_hz: 1500.0,
+                tx_kind: "beacon",
+                stream_id: None,
+                is_interrogation_reply: false,
+            },
+        );
+        assert!(
+            !beacon_below_28200.allowed,
+            "unattended 10m beacon below 28.200 MHz must be hard-blocked"
+        );
+    }
 }

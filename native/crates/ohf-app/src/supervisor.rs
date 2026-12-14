@@ -414,7 +414,7 @@ fn with_resolvable_profile(
     (out, note)
 }
 
-fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
+pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
         "--callsign".into(),
@@ -509,8 +509,19 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
         args.push("--no-qsy-auto-same-band".into());
     }
     if !cfg.qsy_auto_bands.is_empty() {
-        args.push("--auto-bands".into());
-        args.push(cfg.qsy_auto_bands.join(","));
+        let mut clean_bands: Vec<String> = Vec::new();
+        for b in &cfg.qsy_auto_bands {
+            let low = b.trim().to_ascii_lowercase();
+            if crate::config::VALID_QSY_AUTO_BANDS.contains(&low.as_str())
+                && !clean_bands.contains(&low)
+            {
+                clean_bands.push(low);
+            }
+        }
+        if !clean_bands.is_empty() {
+            args.push("--auto-bands".into());
+            args.push(clean_bands.join(","));
+        }
     }
     if cfg.cw_id_enabled {
         args.push("--cw-id".into());

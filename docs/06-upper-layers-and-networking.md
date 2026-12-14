@@ -99,7 +99,7 @@ Every Layer 2 frame carries a **1-byte `stream_id`** (`0..255`), functioning lik
 | `9` | `DTN` | Profile 3 Cleartext Amateur DTN (BPv7 store-and-forward bundles) | Bulk Reliable |
 | `10` | `QSO` | Structured rapid QSO / POTA / SOTA / Contest exchanges (compact CBOR, `TUNEXT` pipelining) | Connectionless `DGRAM` |
 | `11` | `APRS` | Verbatim APRS TNC2 info payloads (zero CBOR tax for HF iGates & KISS bridges) | Connectionless / 1-Shot ACK `DGRAM` |
-| `12` | *(Reserved)* | Reserved for future standard `open-hf-2800` profiles | — |
+| `12` | `KISS` | KISS-over-TCP (`:8100`) AX.25 / APRS / BPQ32 UI frames (FEC-only, automatic § 97.119 ID & LBT) | Connectionless `DGRAM` |
 | `13` | `BULLETIN` | FLAMP-style multicast bulletins (compact CBOR `hdr`/`blk`/`req`, ≤ 64 KiB, optional `zstd`, SHA-256 verification, attended-only fills). **Rust `ohf-modemd` only**; the Python reference registers the ID but does not implement it | Broadcast `DGRAM` |
 | `14` | `RELAY` | Attended-only 1-hop `#TALKGROUP` skip-zone relay (`RelayEnvelope`, `hop=1`, relayer identifies with own callsign per § 97.119). **Rust `ohf-modemd` only** | Broadcast `DGRAM` |
 | `15 – 127` | *(Reserved)* | Future standard `open-hf-2800` profiles | — |

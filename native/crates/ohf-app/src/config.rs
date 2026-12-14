@@ -431,8 +431,8 @@ pub fn format_default_talkgroups(groups: &[String]) -> String {
     groups.join(", ")
 }
 
-pub const VALID_QSY_AUTO_BANDS: [&str; 11] = [
-    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m",
+pub const VALID_QSY_AUTO_BANDS: [&str; 12] = [
+    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "4m",
 ];
 
 /// Parse a comma- or whitespace-separated `auto_bands` antenna/ATU whitelist for Setup.

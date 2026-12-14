@@ -25,8 +25,8 @@ pub const QSY_ACCEPT_TX_TIMEOUT_SEC: f64 = 20.0;
 pub const MAX_QSY_REASON_CHARS: usize = 48;
 
 /// Valid amateur band identifiers for the `auto_bands` antenna/ATU whitelist.
-pub const VALID_AUTO_BANDS: [&str; 11] = [
-    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m",
+pub const VALID_AUTO_BANDS: [&str; 12] = [
+    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "4m",
 ];
 
 /// Map an HF/6m dial frequency (Hz) to its amateur band name. Uses the shared
@@ -160,8 +160,8 @@ pub fn unpack_qsy_req_meta(entries: &[(CborValue, CborValue)]) -> Result<QsyReqP
         .ok_or_else(|| CodecError::CborDecode("QSY_REQ missing valid 'qid'".into()))?;
     let freq_hz = cbor_map_get(entries, "freq_hz")
         .and_then(cbor_as_u64)
-        .filter(|&f| (1_800_000..=54_000_000).contains(&f))
-        .ok_or_else(|| CodecError::CborDecode("QSY_REQ missing valid HF/6m 'freq_hz'".into()))?;
+        .filter(|&f| (1_800_000..=54_000_000).contains(&f) || (70_000_000..=71_000_000).contains(&f))
+        .ok_or_else(|| CodecError::CborDecode("QSY_REQ missing valid HF/6m/4m 'freq_hz'".into()))?;
     let fallback_sec = cbor_map_get(entries, "fallback_sec")
         .and_then(cbor_as_i64)
         .and_then(|n| u16::try_from(n).ok())

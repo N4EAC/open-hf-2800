@@ -212,14 +212,15 @@ mod tests {
         assert!(st.qso_feed.is_empty(), "bulletin/relay frames leaked into the QSO feed");
         assert_eq!(st.chat.len(), chat0);
 
-        // #TALKGROUP chat goes to the Roundtable feed only (via TALKGROUP_RX), not main chat too.
+        // #TALKGROUP chat goes to the Roundtable feed only (via TALKGROUP_RX), not main chat or Rapid QSO.
         st.apply_event(dgram("#PNWNET", StreamId::Chat as u8, b"Hello net"));
         assert_eq!(st.chat.len(), chat0, "group chat duplicated into the main chat");
+        assert!(st.qso_feed.is_empty(), "group chat leaked into the Rapid QSO feed");
 
         // Ordinary directed / CQ chat is unchanged.
         st.apply_event(dgram("NT7S", StreamId::Chat as u8, b"hi there"));
         assert_eq!(st.chat.len(), chat0 + 1);
-        assert_eq!(st.qso_feed.len(), 2);
+        assert_eq!(st.qso_feed.len(), 1);
     }
 
     #[test]
@@ -1126,5 +1127,58 @@ winlink_enabled = true
             .apply_profile_sync_outcome(Ok((vec!["iaru-r3".into()], 1)))
             .is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disconnect_and_state_drop_clear_stale_qsy_modals_and_sanitize_auto_bands() {
+        use ohf_proto::ServerEvent;
+
+        let cfg = ClientConfig {
+            qsy_auto_bands: vec!["40M".into(), "bogus_band".into(), "4m".into(), "40m".into()],
+            ..Default::default()
+        };
+        let args = crate::supervisor::build_daemon_args(&cfg, None);
+        let idx = args.iter().position(|a| a == "--auto-bands").expect("--auto-bands emitted");
+        assert_eq!(args[idx + 1], "40m,4m");
+
+        let mut st = crate::state::AppState::new(cfg, None);
+        st.pending_qsy = Some(PendingQsyPrompt {
+            qid: 3,
+            peer: "W7AW".into(),
+            from_hz: 14_115_000.0,
+            to_hz: 7_088_000.0,
+            from_band: Some("20m".into()),
+            to_band: Some("40m".into()),
+            is_cross_band: true,
+            narrow: false,
+            fallback_sec: 15,
+            advisory: None,
+            reason: None,
+        });
+        st.pending_qsy_confirm = Some(PendingQsyConfirm {
+            freq_hz: 7_088_000.0,
+            fallback_sec: None,
+            narrow: Some(false),
+            reason: None,
+            message: "confirm cross-band".into(),
+        });
+        st.apply_event(ServerEvent::State {
+            state: "IDLE".into(),
+            peer: None,
+        });
+        assert!(st.pending_qsy.is_none());
+        assert!(st.pending_qsy_confirm.is_none());
+
+        // Re-arm and verify on_modem_disconnected clears modals + transient link_status fields.
+        st.pending_qsy_confirm = Some(PendingQsyConfirm {
+            freq_hz: 7_088_000.0,
+            fallback_sec: None,
+            narrow: None,
+            reason: None,
+            message: "confirm".into(),
+        });
+        st.on_modem_disconnected("stopped", false);
+        assert!(st.pending_qsy.is_none());
+        assert!(st.pending_qsy_confirm.is_none());
     }
 }

@@ -579,6 +579,8 @@ impl AppState {
         self.conn_epoch += 1;
         self.stream1_queued_bytes = 0;
         self.waterfall.state_flags = 0;
+        self.pending_qsy = None;
+        self.pending_qsy_confirm = None;
         for m in &mut self.chat {
             let next = match &m.tx_status {
                 Some(ChatTxStatus::Submitting { .. }) => Some(ChatTxStatus::Terminal {
@@ -610,6 +612,15 @@ impl AppState {
             ls.tx_hold = false;
             ls.channel_busy = false;
             ls.tx_waiting_busy = false;
+            ls.qsy_state = "idle".into();
+            ls.qsy_qid = None;
+            ls.qsy_target_hz = None;
+            ls.qsy_old_hz = None;
+            ls.qsy_remaining_sec = 0.0;
+            ls.nav_remaining_sec = 0.0;
+            ls.nav_source = None;
+            ls.csma_backoff_sec = 0.0;
+            ls.bandplan_advisory = None;
         }
     }
 
@@ -758,6 +769,8 @@ impl AppState {
                 self.push_chat("SYSTEM", format!("Link state -> {state} (peer: {p})"), false, true);
                 if state != "CONNECTED" && state != "CONNECTING" {
                     self.stream1_queued_bytes = 0;
+                    self.pending_qsy = None;
+                    self.pending_qsy_confirm = None;
                     for m in &mut self.chat {
                         if matches!(m.tx_status, Some(ChatTxStatus::Stream { .. })) {
                             m.tx_status = Some(ChatTxStatus::Terminal {
@@ -860,7 +873,7 @@ impl AppState {
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
                 }
-                if !shared_channel_only {
+                if !shared_channel_only && !talkgroup_chat {
                     if self.qso_feed.len() >= MAX_QSO_FEED {
                         self.qso_feed.pop_front();
                     }
@@ -3306,6 +3319,7 @@ impl AppController {
         {
             let mut st = self.state.lock().unwrap();
             st.pending_qsy = None;
+            st.pending_qsy_confirm = None;
         }
         (self.wake_ui)();
         self.send_cmd_async(ControlCmd::QsyCancel);

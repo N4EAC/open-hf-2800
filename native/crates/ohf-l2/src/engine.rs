@@ -1097,9 +1097,13 @@ impl EngineState {
             if narrow {
                 self.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
                 self.control_gear = GearId::N1;
+                if self.in_flight.is_some() {
+                    self.rechunk_in_flight_for_current_gear_locked();
+                }
             } else {
                 self.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
                 self.control_gear = GearId::G1;
+                self.session_carrier_hz = USB_CARRIER_HZ as f64;
             }
         }
     }
@@ -2610,6 +2614,7 @@ impl OpenHFLinkEngine {
                     st.session_forced_narrow = false;
                     st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
                     st.control_gear = GearId::G1;
+                    st.session_carrier_hz = USB_CARRIER_HZ as f64;
                     true
                 }
             } else {
@@ -2618,6 +2623,9 @@ impl OpenHFLinkEngine {
                 st.session_forced_narrow = false;
                 st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
                 st.control_gear = GearId::N1;
+                if st.in_flight.is_some() {
+                    st.rechunk_in_flight_for_current_gear_locked();
+                }
                 true
             }
         };
@@ -3194,6 +3202,11 @@ impl OpenHFLinkEngine {
         gear: Option<GearId>,
         carrier_hz: Option<f64>,
     ) -> Result<usize, String> {
+        let clean_dst_override = dst_override.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(d) = clean_dst_override {
+            CallsignAddress::parse(d)
+                .map_err(|e| format!("Invalid bulletin fill destination {d:?}: {e}"))?;
+        }
         let (default_dst, frames) = {
             let mut st = self.core.state.lock().unwrap();
             if st.unattended {
@@ -3203,13 +3216,17 @@ impl OpenHFLinkEngine {
                         .to_owned(),
                 );
             }
+            if st.narrow_locked && gear.is_some_and(|g| !g.is_narrow()) {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Wide gear refused for bulletin fills: --narrow-only ceiling is locked (<= 500 Hz)."
+                        .to_owned(),
+                );
+            }
             st.bulletins
                 .collect_fills(orig, bid, explicit_blocks, include_header)?
         };
-        let target_dst = dst_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_dst);
+        let target_dst = clean_dst_override.unwrap_or(&default_dst);
         let count = frames.len();
         for f in frames {
             self.send_datagram(
@@ -3435,6 +3452,18 @@ impl OpenHFLinkEngine {
         };
         let cfg = {
             let mut st = self.core.state.lock().unwrap();
+            let same_changes = auto_accept_same_band
+                .is_some_and(|a| a != st.qsy_config.auto_accept_same_band);
+            let bands_changes = norm_bands
+                .as_ref()
+                .is_some_and(|b| b != &st.qsy_config.auto_bands);
+            if st.unattended && (same_changes || bands_changes) {
+                st.regulatory_blocks += 1;
+                return Err(
+                    "Changing coordinated QSY auto-accept policy is blocked in --unattended mode."
+                        .to_owned(),
+                );
+            }
             if let Some(a) = auto_accept_same_band {
                 st.qsy_config.auto_accept_same_band = a;
             }
@@ -3507,9 +3536,11 @@ impl OpenHFLinkEngine {
         if self.is_calibrating_tx() || self.core.backend.is_tx_active() {
             return Err("Cannot propose QSY while transmitting or calibrating TX.".to_owned());
         }
-        if !target_freq_hz.is_finite() || !(1_800_000.0..=54_000_000.0).contains(&target_freq_hz) {
+        let valid_band_range = (1_800_000.0..=54_000_000.0).contains(&target_freq_hz)
+            || (70_000_000.0..=71_000_000.0).contains(&target_freq_hz);
+        if !target_freq_hz.is_finite() || !valid_band_range {
             return Err(format!(
-                "Target QSY frequency {:.4} MHz is outside HF/6m (1.8-54.0 MHz).",
+                "Target QSY frequency {:.4} MHz is outside HF/6m/4m (1.8-54.0 / 70.0-71.0 MHz).",
                 target_freq_hz / 1e6
             ));
         }
@@ -3571,6 +3602,11 @@ impl OpenHFLinkEngine {
                 );
             }
             let probe_gear = if target_narrow { GearId::N1 } else { GearId::G1 };
+            let probe_carrier_hz = if target_narrow {
+                st.session_carrier_hz
+            } else {
+                USB_CARRIER_HZ as f64
+            };
             let dec = evaluate_tx_policy_with_profile(
                 &st.profile,
                 st.enforce_bandplan,
@@ -3580,7 +3616,7 @@ impl OpenHFLinkEngine {
                     dial_hz: Some(target_hz),
                     has_live_cat: true,
                     gear: probe_gear,
-                    carrier_hz: st.session_carrier_hz,
+                    carrier_hz: probe_carrier_hz,
                     tx_kind: "data",
                     stream_id: Some(StreamId::Chat as u8),
                     is_interrogation_reply: st.connect_originator == "remote",
@@ -3598,7 +3634,7 @@ impl OpenHFLinkEngine {
             let advisory = evaluate_bandplan_advisory(
                 &st.profile,
                 Some(target_hz),
-                st.session_carrier_hz,
+                probe_carrier_hz,
                 target_narrow,
             )
             .map(|a| a.message);
@@ -3765,6 +3801,11 @@ impl OpenHFLinkEngine {
                     return Err("Live CAT control is unavailable — cannot accept QSY.".to_owned());
                 }
                 let probe_gear = if target_narrow { GearId::N1 } else { GearId::G1 };
+                let probe_carrier_hz = if target_narrow {
+                    st.session_carrier_hz
+                } else {
+                    USB_CARRIER_HZ as f64
+                };
                 let dec = evaluate_tx_policy_with_profile(
                     &st.profile,
                     st.enforce_bandplan,
@@ -3774,7 +3815,7 @@ impl OpenHFLinkEngine {
                         dial_hz: Some(target_freq_hz),
                         has_live_cat: true,
                         gear: probe_gear,
-                        carrier_hz: st.session_carrier_hz,
+                        carrier_hz: probe_carrier_hz,
                         tx_kind: "data",
                         stream_id: Some(StreamId::Chat as u8),
                         is_interrogation_reply: st.connect_originator == "remote",
@@ -3854,32 +3895,38 @@ impl OpenHFLinkEngine {
 
     /// Cancel an active coordinated QSY (rolling back CAT immediately if currently probing).
     pub fn cancel_qsy(&self) -> Result<(), String> {
-        let cur = self.core.state.lock().unwrap().qsy_state.clone();
-        match cur {
-            QsyState::Idle => Err("No coordinated QSY is in progress.".to_owned()),
-            QsyState::AwaitingApproval { .. } => self.respond_qsy(false, None),
-            QsyState::Proposing {
-                qid,
-                peer,
-                old_freq_hz,
-                target_freq_hz,
-                target_narrow,
-                fallback_sec,
-                advisory,
-                ..
-            }
-            | QsyState::TuningAfterAccept {
-                qid,
-                peer,
-                old_freq_hz,
-                target_freq_hz,
-                target_narrow,
-                fallback_sec,
-                advisory,
-                ..
-            } => {
-                {
-                    let mut st = self.core.state.lock().unwrap();
+        enum CancelAction {
+            Idle,
+            DeclineApproval,
+            RollbackProbing,
+            Cancelled(QsyPhaseEvent, u16),
+        }
+        let action = {
+            let mut st = self.core.state.lock().unwrap();
+            match st.qsy_state.clone() {
+                QsyState::Idle => CancelAction::Idle,
+                QsyState::AwaitingApproval { .. } => CancelAction::DeclineApproval,
+                QsyState::Probing { .. } => CancelAction::RollbackProbing,
+                QsyState::Proposing {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                }
+                | QsyState::TuningAfterAccept {
+                    qid,
+                    peer,
+                    old_freq_hz,
+                    target_freq_hz,
+                    target_narrow,
+                    fallback_sec,
+                    advisory,
+                    ..
+                } => {
                     st.pending_control_tx.retain(|c| {
                         !matches!(c.frame.ftype, FrameType::QsyReq | FrameType::QsyAck)
                     });
@@ -3894,28 +3941,35 @@ impl OpenHFLinkEngine {
                         true,
                         Some(old_freq_hz),
                     );
+                    let ev = QsyPhaseEvent::new(
+                        "cancelled",
+                        qid,
+                        peer,
+                        old_freq_hz,
+                        target_freq_hz,
+                        target_narrow,
+                        fallback_sec,
+                        false,
+                        advisory,
+                        Some("operator_cancelled".into()),
+                    );
+                    CancelAction::Cancelled(ev, qid)
                 }
-                let ev = QsyPhaseEvent::new(
-                    "cancelled",
-                    qid,
-                    peer,
-                    old_freq_hz,
-                    target_freq_hz,
-                    target_narrow,
-                    fallback_sec,
-                    false,
-                    advisory,
-                    Some("operator_cancelled".into()),
-                );
+            }
+        };
+        match action {
+            CancelAction::Idle => Err("No coordinated QSY is in progress.".to_owned()),
+            CancelAction::DeclineApproval => self.respond_qsy(false, None),
+            CancelAction::RollbackProbing => {
+                self.core
+                    .rollback_qsy_to_old_freq(self.core.clock.now(), "operator_cancelled");
+                Ok(())
+            }
+            CancelAction::Cancelled(ev, qid) => {
                 self.core
                     .trace(&format!("[QSY] Cancelled coordinated QSY qid={qid}"));
                 self.core.emit_qsy(ev);
                 self.core.emit_status();
-                Ok(())
-            }
-            QsyState::Probing { .. } => {
-                self.core
-                    .rollback_qsy_to_old_freq(self.core.clock.now(), "operator_cancelled");
                 Ok(())
             }
         }
@@ -5108,9 +5162,8 @@ impl EngineCore {
             let rep = force_interrogation_reply
                 || match lbl.as_str() {
                     "CONN_ACK" | "CONN_BUSY" | "SACK" => true,
-                    "DATA" | "DATA_BURST" | "DISCONNECT" | "STREAM_RESUME" => {
-                        st.connect_originator == "remote"
-                    }
+                    "DATA" | "DATA_BURST" | "DISCONNECT" | "STREAM_RESUME" | "QSY_REQ"
+                    | "QSY_ACK" => st.connect_originator == "remote",
                     "ID_FRAME" => {
                         let now_id = self.clock.now();
                         st.connect_originator == "remote"
@@ -7445,6 +7498,9 @@ impl EngineCore {
                                     RELAY_BACKOFF_MIN_SEC,
                                     RELAY_BACKOFF_MIN_SEC + RELAY_BACKOFF_SPAN_SEC,
                                 );
+                                if st.pending_auto_relays.len() >= MAX_PENDING_AUTO_RELAYS {
+                                    st.pending_auto_relays.remove(0);
+                                }
                                 st.pending_auto_relays.push(PendingAutoRelay {
                                     msg: rel_msg,
                                     ready_at: now_mono + Duration::from_secs_f64(delay),
@@ -7769,7 +7825,16 @@ impl EngineCore {
         let (ok, detail) = self.backend.set_dial_freq_hz(target_hz);
         let now = self.clock.now();
         if !ok {
-            self.state.lock().unwrap().qsy_state = QsyState::Idle;
+            {
+                let mut st = self.state.lock().unwrap();
+                if matches!(
+                    &st.qsy_state,
+                    QsyState::TuningAfterAccept { qid: q, accept_ctrl_id: cid, .. }
+                        if *q == qid && *cid == ctrl_id
+                ) {
+                    st.qsy_state = QsyState::Idle;
+                }
+            }
             self.trace(&format!(
                 "[QSY] CAT tune failed on responder qid={qid} ({:.4} MHz): {detail}",
                 target_hz / 1e6
@@ -7789,25 +7854,44 @@ impl EngineCore {
             self.emit_status();
             return;
         }
-        {
+        let still_active = {
             let mut st = self.state.lock().unwrap();
-            st.apply_qsy_narrow_locked(target_narrow);
-            st.qsy_state = QsyState::Probing {
-                role: QsyRole::Responder,
-                qid,
-                peer: peer.clone(),
-                old_freq_hz: old_hz,
-                target_freq_hz: target_hz,
-                old_narrow,
-                target_narrow,
-                is_cross_band,
-                fallback_sec,
-                reason: reason.clone(),
-                advisory: advisory.clone(),
-                next_probe_at: None,
-                probes_sent: 0,
-                deadline: now + Duration::from_secs(fallback_sec as u64),
-            };
+            let valid = st.link_state == LinkState::Connected
+                && matches!(
+                    &st.qsy_state,
+                    QsyState::TuningAfterAccept { qid: q, accept_ctrl_id: cid, .. }
+                        if *q == qid && *cid == ctrl_id
+                );
+            if valid {
+                st.apply_qsy_narrow_locked(target_narrow);
+                st.qsy_state = QsyState::Probing {
+                    role: QsyRole::Responder,
+                    qid,
+                    peer: peer.clone(),
+                    old_freq_hz: old_hz,
+                    target_freq_hz: target_hz,
+                    old_narrow,
+                    target_narrow,
+                    is_cross_band,
+                    fallback_sec,
+                    reason: reason.clone(),
+                    advisory: advisory.clone(),
+                    next_probe_at: None,
+                    probes_sent: 0,
+                    deadline: now + Duration::from_secs(fallback_sec as u64),
+                };
+            }
+            valid
+        };
+        if !still_active {
+            // Cancelled or disconnected while CAT was tuning: restore old_hz immediately.
+            let _ = self.backend.set_dial_freq_hz(old_hz);
+            self.check_busy_context();
+            self.trace(&format!(
+                "[QSY] Responder QSY qid={qid} was cancelled/ended during CAT tune — restored {:.4} MHz",
+                old_hz / 1e6
+            ));
+            return;
         }
         self.check_busy_context();
         self.trace(&format!(
@@ -8342,6 +8426,11 @@ impl EngineCore {
             }
 
             let probe_gear = if req.narrow { GearId::N1 } else { GearId::G1 };
+            let probe_carrier_hz = if req.narrow {
+                st.session_carrier_hz
+            } else {
+                USB_CARRIER_HZ as f64
+            };
             let dec = evaluate_tx_policy_with_profile(
                 &st.profile,
                 st.enforce_bandplan,
@@ -8351,7 +8440,7 @@ impl EngineCore {
                     dial_hz: Some(target_hz),
                     has_live_cat: true,
                     gear: probe_gear,
-                    carrier_hz: st.session_carrier_hz,
+                    carrier_hz: probe_carrier_hz,
                     tx_kind: "data",
                     stream_id: Some(StreamId::Chat as u8),
                     is_interrogation_reply: st.connect_originator == "remote",
@@ -8385,7 +8474,7 @@ impl EngineCore {
             let advisory = evaluate_bandplan_advisory(
                 &st.profile,
                 Some(target_hz),
-                st.session_carrier_hz,
+                probe_carrier_hz,
                 req.narrow,
             )
             .map(|a| a.message);
@@ -8831,7 +8920,12 @@ impl EngineCore {
             } => {
                 let (ok, detail) = self.backend.set_dial_freq_hz(target_hz);
                 if !ok {
-                    self.state.lock().unwrap().qsy_state = QsyState::Idle;
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if matches!(&st.qsy_state, QsyState::Proposing { qid: q, .. } if *q == qid) {
+                            st.qsy_state = QsyState::Idle;
+                        }
+                    }
                     self.trace(&format!(
                         "[QSY] Initiator CAT tune failed qid={qid} ({:.4} MHz): {detail}",
                         target_hz / 1e6
@@ -8851,25 +8945,39 @@ impl EngineCore {
                     self.emit_status();
                     return;
                 }
-                {
+                let still_active = {
                     let mut st = self.state.lock().unwrap();
-                    st.apply_qsy_narrow_locked(target_narrow);
-                    st.qsy_state = QsyState::Probing {
-                        role: QsyRole::Initiator,
-                        qid,
-                        peer: peer.clone(),
-                        old_freq_hz: old_hz,
-                        target_freq_hz: target_hz,
-                        old_narrow,
-                        target_narrow,
-                        is_cross_band,
-                        fallback_sec,
-                        reason: reason.clone(),
-                        advisory: advisory.clone(),
-                        next_probe_at: Some(now + Duration::from_secs_f64(QSY_SETTLE_DELAY_SEC)),
-                        probes_sent: 0,
-                        deadline: now + Duration::from_secs(fallback_sec as u64),
-                    };
+                    let valid = st.link_state == LinkState::Connected
+                        && matches!(&st.qsy_state, QsyState::Proposing { qid: q, .. } if *q == qid);
+                    if valid {
+                        st.apply_qsy_narrow_locked(target_narrow);
+                        st.qsy_state = QsyState::Probing {
+                            role: QsyRole::Initiator,
+                            qid,
+                            peer: peer.clone(),
+                            old_freq_hz: old_hz,
+                            target_freq_hz: target_hz,
+                            old_narrow,
+                            target_narrow,
+                            is_cross_band,
+                            fallback_sec,
+                            reason: reason.clone(),
+                            advisory: advisory.clone(),
+                            next_probe_at: Some(now + Duration::from_secs_f64(QSY_SETTLE_DELAY_SEC)),
+                            probes_sent: 0,
+                            deadline: now + Duration::from_secs(fallback_sec as u64),
+                        };
+                    }
+                    valid
+                };
+                if !still_active {
+                    let _ = self.backend.set_dial_freq_hz(old_hz);
+                    self.check_busy_context();
+                    self.trace(&format!(
+                        "[QSY] Initiator QSY qid={qid} was cancelled/ended during CAT tune — restored {:.4} MHz",
+                        old_hz / 1e6
+                    ));
+                    return;
                 }
                 self.check_busy_context();
                 self.trace(&format!(

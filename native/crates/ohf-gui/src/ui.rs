@@ -1291,16 +1291,19 @@ impl OhfGuiApp {
                                 .clicked()
                             {
                                 let raw = self.qsy_peer_input.trim();
-                                let resolved = if raw.starts_with('+') || raw.starts_with('-') {
+                                let resolved: Option<(f64, bool)> = if raw.starts_with('+') || raw.starts_with('-') {
                                     raw.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                                        .trim()
                                         .parse::<f64>()
                                         .ok()
-                                        .map(|khz| dial_hz + khz * 1_000.0)
+                                        .map(|khz| (dial_hz + khz * 1_000.0, false))
                                 } else {
                                     let prof = self.ctrl.state.lock().unwrap().active_bandplan().profile.clone();
-                                    ohf_app::parse_qsy_input_for_profile(raw, &prof).map(|(f, _)| f)
+                                    ohf_app::parse_qsy_input_for_profile(raw, &prof)
+                                        .map(|(f, mode)| (f, mode == Some(ohf_proto::CallingMode::Narrow)))
                                 };
-                                if let Some(target_hz) = resolved {
+                                if let Some((target_hz, preset_narrow)) = resolved {
+                                    let req_narrow = preset_narrow || self.qsy_peer_narrow;
                                     let old_b = ohf_app::freq_to_band(dial_hz);
                                     let new_b = ohf_app::freq_to_band(target_hz);
                                     let is_xb = old_b != new_b || old_b.is_empty();
@@ -1312,7 +1315,7 @@ impl OhfGuiApp {
                                         self.qsy_confirm_modal = Some(ohf_app::PendingQsyConfirm {
                                             freq_hz: target_hz,
                                             fallback_sec: None,
-                                            narrow: Some(self.qsy_peer_narrow),
+                                            narrow: Some(req_narrow),
                                             reason: None,
                                             message: format!(
                                                 "Cross-band QSY ({old_b} -> {new_b}, {:.4} MHz): confirm your antenna/ATU is ready for {new_b} (or add '{new_b}' to Setup auto_bands).",
@@ -1323,7 +1326,7 @@ impl OhfGuiApp {
                                         self.ctrl.propose_qsy(
                                             target_hz,
                                             None,
-                                            Some(self.qsy_peer_narrow),
+                                            Some(req_narrow),
                                             None,
                                             false,
                                         );
@@ -2446,10 +2449,14 @@ impl OhfGuiApp {
                                                 .on_disabled_hover_text("Bulletin fill requests are attended-only (--unattended mode).")
                                                 .clicked()
                                         {
-                                            let dst = if b.dst.is_empty() {
-                                                "#PNWNET".to_owned()
+                                            let dst = if !b.dst.trim().is_empty() {
+                                                b.dst.trim().to_owned()
+                                            } else if !self.tg_active_target.trim().is_empty() {
+                                                self.tg_active_target.trim().to_owned()
+                                            } else if !self.bul_dst_input.trim().is_empty() {
+                                                self.bul_dst_input.trim().to_owned()
                                             } else {
-                                                b.dst.clone()
+                                                "QST".to_owned()
                                             };
                                             self.ctrl.request_bulletin_fills(
                                                 &b.orig, b.bid, &dst, None, None,
@@ -2499,11 +2506,16 @@ impl OhfGuiApp {
                                 }
 
                                 if let Some(ref p) = b.saved_path {
-                                    ui.label(
-                                        RichText::new(format!("Saved: {p}"))
-                                            .small()
-                                            .color(Color32::from_rgb(135, 225, 175)),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Saved: {p}"))
+                                                .small()
+                                                .color(Color32::from_rgb(135, 225, 175)),
+                                        );
+                                        if ui.small_button("Open").clicked() {
+                                            open_in_file_manager(p);
+                                        }
+                                    });
                                 }
                                 if let Some(ref prev) = b.preview_text {
                                     ui.label(
@@ -2703,24 +2715,6 @@ impl OhfGuiApp {
         let mut import_profile_clicked = false;
         let mut reload_profiles_clicked = false;
         let mut open_customizer_for: Option<BandplanProfile> = None;
-
-        // Drain any background local-file profile import result
-        if let Ok(mut slot) = self.profile_import_result.lock() {
-            if let Some(res) = slot.take() {
-                match res {
-                    ProfileImportOutcome::Imported(msg) => {
-                        self.ctrl.state.lock().unwrap().last_notice = Some(msg);
-                    }
-                    ProfileImportOutcome::ConfirmOverwrite { id, src } => {
-                        self.pending_profile_overwrite = Some((id, src));
-                    }
-                    ProfileImportOutcome::Error(err) => {
-                        self.ctrl.state.lock().unwrap().last_notice =
-                            Some(format!("Profile import failed: {err}"));
-                    }
-                }
-            }
-        }
 
         if first_run {
             egui::Frame::group(ui.style())
@@ -3447,6 +3441,9 @@ impl OhfGuiApp {
             if let Some(expire) = live_expire_update {
                 self.ctrl.set_tx_expire_live(expire);
             }
+            if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
+                self.ctrl.set_qsy_config_live(same, bands);
+            }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
             }
@@ -3465,6 +3462,7 @@ impl OhfGuiApp {
             if import_profile_clicked {
                 let ctrl_c = Arc::clone(&self.ctrl);
                 let out_slot = Arc::clone(&self.profile_import_result);
+                let ctx_c = ui.ctx().clone();
                 std::thread::spawn(move || {
                     if let Some(src) = rfd::FileDialog::new()
                         .set_title("Import Bandplan Profile (.toml)")
@@ -3486,6 +3484,7 @@ impl OhfGuiApp {
                         if let Ok(mut s) = out_slot.lock() {
                             *s = Some(outcome);
                         }
+                        ctx_c.request_repaint();
                     }
                 });
             }
@@ -3533,7 +3532,7 @@ impl OhfGuiApp {
                 }
                 if ui
                     .add_enabled(setup_valid, egui::Button::new("Save Only"))
-                    .on_disabled_hover_text("Fix the Auto-expire pending TX field first (a number of seconds, or blank).")
+                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
                     .clicked()
                 {
                     self.ctrl.save_config();
@@ -4058,6 +4057,23 @@ impl eframe::App for OhfGuiApp {
             if self.show_update_modal {
                 self.show_update_dialog(ctx);
             }
+            // Drain any background local-file profile import result regardless of active tab
+            if let Ok(mut slot) = self.profile_import_result.lock() {
+                if let Some(res) = slot.take() {
+                    match res {
+                        ProfileImportOutcome::Imported(msg) => {
+                            self.ctrl.state.lock().unwrap().last_notice = Some(msg);
+                        }
+                        ProfileImportOutcome::ConfirmOverwrite { id, src } => {
+                            self.pending_profile_overwrite = Some((id, src));
+                        }
+                        ProfileImportOutcome::Error(err) => {
+                            self.ctrl.state.lock().unwrap().last_notice =
+                                Some(format!("Profile import failed: {err}"));
+                        }
+                    }
+                }
+            }
             if self.show_profile_modal {
                 self.show_profile_customizer_dialog(ctx);
             }
@@ -4068,7 +4084,18 @@ impl eframe::App for OhfGuiApp {
             if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
                 self.ctrl.set_qsy_config_live(same, bands);
             }
-            if self.qsy_confirm_modal.is_none() {
+            let session_connected_now = {
+                let st = self.ctrl.state.lock().unwrap();
+                matches!(st.conn_state, ConnectionState::Connected { .. })
+                    && st
+                        .link_status
+                        .as_ref()
+                        .is_some_and(|ls| ls.state == "CONNECTED")
+            };
+            if !session_connected_now {
+                self.qsy_confirm_modal = None;
+            }
+            if self.qsy_confirm_modal.is_none() && session_connected_now {
                 // The daemon refused a proposal that only needs the operator's confirmation
                 // (cross-band or bandplan advisory): ask, instead of leaving a dead-end error.
                 let pending = self.ctrl.state.lock().unwrap().pending_qsy_confirm.take();

@@ -45,7 +45,7 @@ Requires [Rust / Cargo 1.95+](https://rustup.rs/) (Debian/Ubuntu: `pkg-config li
 ```bash
 git clone https://github.com/NT7S/open-hf-2800.git
 cd open-hf-2800/native
-cargo build --release --locked -p ohf-gui -p ohf-modemd
+cargo build --release --locked -p ohf-gui -p ohf-tui -p ohf-modemd
 cd ..
 ./native/target/release/ohf-gui          # Windows: .\native\target\release\ohf-gui.exe
 ```
@@ -53,7 +53,7 @@ cd ..
 ### Legacy Python Reference & Optional Terminal CLI Tools *(Deprecated for Normal Installs)*
 > **Deprecated:** Installing via Python/`pip` and running the Phase 3 Python `ohf-daemon` is **deprecated for normal operation** — use the prebuilt native `ohf-gui` + `ohf-modemd` packages above.
 
-If you specifically need the terminal CLI clients (`ohf-chat`, `ohf-file`, `ohf-qso`) for SSH/headless sessions before the native Rust TUI lands in `v0.5.x`, or want the Python reference implementation for comparison, install into a Python 3.10+ virtual environment — those CLI clients connect directly to the native Rust **`ohf-modemd`** on `127.0.0.1:7350`:
+If you specifically need the legacy single-purpose Python CLI scripts (`ohf-chat`, `ohf-file`, `ohf-qso`) or want the Python reference implementation for comparison, install into a Python 3.10+ virtual environment — those scripts connect directly to the native Rust **`ohf-modemd`** on `127.0.0.1:7350` *(for everyday terminal/SSH operation, prefer the native Rust **`ohf-tui`** bundled in every release)*:
 
 ```bash
 python -m venv ohf-venv
@@ -195,7 +195,7 @@ ohf-tui --host 100.64.0.12            # Remote LAN / Tailscale daemon
 # Or run standalone, spawning & supervising ohf-modemd from your saved profile:
 ohf-tui --local
 ```
-Use `1`–`5` to switch tabs (Chat & Files, Rapid QSO, Queue & Logs, Setup, Help), `F2` to toggle the live RF spectrum/meter deck, `F10`/`Ctrl+A` for instant Abort, `F8`/`Ctrl+T` for TX Hold, `F9` for CW ID, and slash commands (`/connect`, `/cq`, `/qsy`, `/file`, `/log`, `/diag`, `/update`). See **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)** for the full `ohf-tui` reference.
+Use `1`–`6` to switch tabs (`1` Chat & Files, `2` Rapid QSO, `3` Roundtable, `4` Queue & Logs, `5` Setup, `6` Help), `F2` to toggle the live RF spectrum/meter deck, `F10`/`Ctrl+A` for instant Abort, `F8`/`Ctrl+T` for TX Hold, `F9` for CW ID, and slash commands (`/connect`, `/cq`, `/qsy`, `/qsy-peer`, `/profile`, `/join`, `/say`, `/relay`, `/bulletin`, `/file`, `/log`, `/diag`, `/update`). See **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)** for the full `ohf-tui` reference.
 
 ### A. Always-On Auto-Receive Inbox (Zero Receiver Coordination Required!)
 By default, `ohf-modemd` runs an **always-on file inbox** (`--rx-dir ./ohf_inbox`, pass `--rx-dir ""` to disable):
@@ -303,6 +303,11 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
 - **Propagation Beacons (`--beacon-interval`):** Set `--grid CN85kc --pwr-dbm 37 --beacon-interval 300 --beacon-caps QRP,POTA,SPOTTER` on `ohf-modemd` to transmit LBT-gated 3.14 s 500 Hz micro-beacons (with ±10% jitter). Every received burst emits a UTC `SPOT_RX` event over the L2 API containing RF frequency (from CAT or `--freq-hz`), SNR, EVM, UW multipath delay spread (ms), and Doppler coherence.
   - **FCC Part 97 Enforcement (`--unattended`):** Under **47 CFR § 97.203(d)**, *unattended* automatically controlled HF beacons are restricted to **28.200–28.300 MHz**. Always pass **`--unattended`** whenever running an unattended gateway, RMS, iGate, or beacon: it requires a live CAT dial frequency (refusing all TX if CAT frequency is unknown or stale), restricts periodic beacons to `28.200–28.300 MHz`, enforces **§ 97.221(b)** vs. 500 Hz interrogation-only **§ 97.221(c)(2)** subbands, gates TX on a mode-independent channel-busy detector (§ 97.101(d)), and blocks phone (`StreamID.VOICE`) transmissions. Passing **`--narrow-only`** also sets a hard 500 Hz ceiling that Winlink TNC (`BW2300`/`BW2750`) and L2 API clients cannot override.
 - **HF APRS / Telemetry iGate Mode:** Start `ohf-modemd` with `--unattended --narrow-only --narrow-slots default --monitor --auto-ack-anycast --beacon-caps IGATE,SPOTTER` (using a live CAT PTT driver such as `--ptt flrig`, `rigctld`, or `civ`). Field stations can send verbatim APRS payloads on **`StreamID.APRS (11)`** to anycast `dst="IGATE"` with `ack_req=True` and receive a stateless 32-byte 1-codeword `SACK` confirmation in 2 overs—100% within the 500 Hz **§ 97.221(c)(2)** ACDS bandwidth limit. Under `--narrow-slots default`, `ohf-modemd` also keeps a 500 Hz narrow detector active at `1500 Hz` (for default narrow connections and wide-mode `G0` fade fallback) and binds any slot-originated narrow `CONNECT` (e.g., on `600 / 1150 / 1700 / 2250 Hz`) to that exact slot for the duration of the session.
+
+- **v0.5.2 Headless `ohf-modemd` CLI Flags (Rust Core):**
+  - `--profile <id>` (default `us-fcc`; e.g., `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) and `--enforce-bandplan` (hard-block voluntary bandplan advisories instead of warning).
+  - `--talkgroup <#GROUP>` (repeatable, up to 8 auto-joined `#TALKGROUP` channels) and `--relay` (enable attended-only 1-hop skip-zone relay; **refused with exit 2** if combined with `--unattended`).
+  - `--auto-bands <40m,20m,...>` (antenna/ATU whitelist for unattended or prompt-free cross-band coordinated CAT QSY) and `--no-qsy-auto-same-band` (require explicit approval even for same-band ≤ 25 kHz QSY proposals).
 
 ---
 

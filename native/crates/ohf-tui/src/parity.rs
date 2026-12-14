@@ -32,10 +32,10 @@ impl FrontendParity for TuiParity {
                 FeatureSupport::Supported("Tab 2 selectable Heard table (Enter=Connect, C=Clear)")
             }
             UiFeature::WinlinkTncMonitor => {
-                FeatureSupport::Supported("Tab 3 Winlink/Pat & KISS live status + buffer bytes")
+                FeatureSupport::Supported("Tab 4 Winlink/Pat & KISS live status + buffer bytes")
             }
             UiFeature::CatQsyAndBandPresets => {
-                FeatureSupport::Supported("/qsy <freq|band|+kHz> + Tab 3 calling band presets")
+                FeatureSupport::Supported("/qsy <freq|band|+kHz> + Tab 4 calling band presets")
             }
             UiFeature::RfSpectrumAndMeters => {
                 FeatureSupport::Adapted("F2 compact 0-3.6 kHz sparkline spectrum + RX/TX dBFS meters")

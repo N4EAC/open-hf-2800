@@ -330,6 +330,12 @@ pub fn execute_input_line(
                     "--narrow" | "-n" => narrow = Some(true),
                     "--wide" | "-w" => narrow = Some(false),
                     "--confirm" | "-y" => confirmed = true,
+                    "n" | "narrow" if target_tok.is_some() && narrow.is_none() => {
+                        narrow = Some(true);
+                    }
+                    "w" | "wide" if target_tok.is_some() && narrow.is_none() => {
+                        narrow = Some(false);
+                    }
                     _ => {
                         if target_tok.is_none() {
                             target_tok = Some(tok);
@@ -1361,6 +1367,10 @@ mod tests {
             execute_input_line("/qsy-peer 40m --confirm", &ctrl, 1500.0),
             CommandOutcome::Notice(_)
         ));
+        match execute_input_line("/qsy-peer 80m n --confirm", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("[500 Hz]"), "got: {n}"),
+            other => panic!("expected narrow Notice for '/qsy-peer 80m n --confirm', got {other:?}"),
+        }
         assert!(matches!(
             execute_input_line("/qsy-accept", &ctrl, 1500.0),
             CommandOutcome::Notice(_)
