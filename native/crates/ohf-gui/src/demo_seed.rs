@@ -139,6 +139,10 @@ pub fn seed_demo_state(st: &mut AppState) {
         peer_rx_snr_db: Some(21.4),
         peer_rx_evm_db: Some(-27.2),
         peer_tx_gear: Some("G4".into()),
+        profile_id: "us-fcc".into(),
+        profile_name: "United States (FCC Part 97)".into(),
+        enforce_bandplan: false,
+        bandplan_advisory: None,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

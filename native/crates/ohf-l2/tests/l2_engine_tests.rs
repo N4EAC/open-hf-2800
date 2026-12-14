@@ -814,3 +814,227 @@ fn tx_check_logs_include_cat_rig_metadata_and_dial_freq() {
     }
     let _ = std::fs::remove_dir_all(&tmp_log);
 }
+
+#[test]
+fn regional_bandplan_profiles_uk_rsgb_and_unrestricted() {
+    use ohf_l2::evaluate_tx_policy_with_profile;
+    use ohf_proto::{builtin_profile, AdvisoryKind};
+
+    let uk = builtin_profile("uk-rsgb").unwrap();
+    let check_uk = |enforce_bandplan, dial_hz, gear| {
+        evaluate_tx_policy_with_profile(
+            &uk,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked: false,
+                dial_hz: Some(dial_hz),
+                has_live_cat: true,
+                gear,
+                carrier_hz: 1500.0,
+                tx_kind: "dgram",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: false,
+            },
+        )
+    };
+
+    // UK RSGB 80m wide digimode calling (3.605 MHz): allowed (would be blocked by US FCC!)
+    let wide_3605 = check_uk(false, 3_605_000.0, GearId::G2);
+    assert!(wide_3605.allowed, "UK 3.605 wide must be allowed: {}", wide_3605.reason);
+    assert!(wide_3605.advisory.is_none());
+
+    // UK RSGB 80m 3.581 MHz (500 Hz bandplan segment):
+    // - default (enforce_bandplan=false): allowed with SuggestNarrow advisory
+    // - strict  (enforce_bandplan=true):  hard-blocked with force_narrow=true
+    // - narrow  (N1):                     cleanly allowed with zero advisory
+    let wide_3581_warn = check_uk(false, 3_581_000.0, GearId::G2);
+    assert!(wide_3581_warn.allowed);
+    let adv = wide_3581_warn.advisory.expect("expected SuggestNarrow advisory at 3.581 wide");
+    assert_eq!(adv.kind, AdvisoryKind::SuggestNarrow);
+    assert_eq!(adv.max_bw_hz, 500);
+
+    let wide_3581_strict = check_uk(true, 3_581_000.0, GearId::G2);
+    assert!(!wide_3581_strict.allowed);
+    assert!(wide_3581_strict.force_narrow);
+
+    let narrow_3581 = check_uk(true, 3_581_000.0, GearId::N1);
+    assert!(narrow_3581.allowed, "UK 3.581 N1 must be allowed: {}", narrow_3581.reason);
+    assert!(narrow_3581.advisory.is_none());
+
+    // UK 60m Ofcom bandlets: 5.366 MHz allowed; gap 5.345 MHz legally blocked
+    assert!(check_uk(false, 5_366_000.0, GearId::G2).allowed);
+    assert!(!check_uk(false, 5_345_000.0, GearId::G2).allowed);
+
+    // Unrestricted allows 3.605 wide without block, still emits IBP keep-out warning at 14.0985 wide
+    let unr = builtin_profile("unrestricted").unwrap();
+    let unr_3605 = evaluate_tx_policy_with_profile(
+        &unr,
+        false,
+        TxPolicyInput {
+            unattended: false,
+            narrow_locked: false,
+            dial_hz: Some(3_605_000.0),
+            has_live_cat: true,
+            gear: GearId::G4,
+            carrier_hz: 1500.0,
+            tx_kind: "dgram",
+            stream_id: Some(StreamId::Chat as u8),
+            is_interrogation_reply: false,
+        },
+    );
+    assert!(unr_3605.allowed);
+    assert!(unr_3605.advisory.is_none());
+
+    let unr_ibp = evaluate_tx_policy_with_profile(
+        &unr,
+        false,
+        TxPolicyInput {
+            unattended: false,
+            narrow_locked: false,
+            dial_hz: Some(14_098_500.0),
+            has_live_cat: true,
+            gear: GearId::G2,
+            carrier_hz: 1500.0,
+            tx_kind: "dgram",
+            stream_id: Some(StreamId::Chat as u8),
+            is_interrogation_reply: false,
+        },
+    );
+    assert!(unr_ibp.allowed);
+    assert_eq!(unr_ibp.advisory.unwrap().kind, AdvisoryKind::Keepout);
+}
+
+#[test]
+fn engine_live_profile_switch_updates_id_interval_and_advisory() {
+    use ohf_proto::{builtin_profile, AdvisoryKind};
+
+    let hub = SimChannelHub::new();
+    let rig = hub.attach("M9IAN");
+    rig.set_cat_freq(Some(3_581_000.0), true);
+
+    let cfg = EngineConfig::new("M9IAN");
+    let engine = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
+    let st0 = engine.get_status();
+    assert_eq!(st0.profile_id, "us-fcc");
+    assert!((st0.id_due_in_sec - 540.0).abs() < 1.0);
+    assert!(st0.bandplan_advisory.is_none());
+
+    // Switch live to uk-rsgb: ID interval updates to 840s (15 min - 60s), and 3.581 wide emits SuggestNarrow
+    engine
+        .set_profile(builtin_profile("uk-rsgb").unwrap(), Some(false))
+        .unwrap();
+    let st1 = engine.get_status();
+    assert_eq!(st1.profile_id, "uk-rsgb");
+    assert!((st1.id_due_in_sec - 840.0).abs() < 1.0);
+    assert_eq!(
+        st1.bandplan_advisory.as_ref().map(|a| a.kind),
+        Some(AdvisoryKind::SuggestNarrow)
+    );
+
+    // Switching to 500 Hz Narrow clears the advisory immediately
+    assert!(engine.set_narrow_only(true));
+    let st2 = engine.get_status();
+    assert!(st2.narrow_only);
+    assert!(st2.bandplan_advisory.is_none());
+}
+
+#[test]
+fn us_image_stream_allowed_in_data_segments_like_python() {
+    // Image streams go out as ordinary modem data frames. The pre-profile US rules (and Python's
+    // regulatory.py) never mode-checked StreamID.IMAGE, so an image at the 14.115 calling
+    // frequency must still be allowed under us-fcc, both via the legacy entry point and the
+    // profile-driven evaluator with strict bandplan enforcement.
+    use ohf_l2::evaluate_tx_policy_with_profile;
+    use ohf_proto::builtin_profile;
+
+    let us = builtin_profile("us-fcc").unwrap();
+    for dial in [14_115_000.0, 7_088_000.0, 3_581_000.0, 14_200_000.0] {
+        let inp = TxPolicyInput {
+            unattended: false,
+            narrow_locked: false,
+            dial_hz: Some(dial),
+            has_live_cat: true,
+            gear: GearId::G4,
+            carrier_hz: 1500.0,
+            tx_kind: "data",
+            stream_id: Some(StreamId::Image as u8),
+            is_interrogation_reply: false,
+        };
+        let legacy = evaluate_tx_policy(inp);
+        assert!(legacy.allowed, "image at {dial} blocked: {}", legacy.reason);
+        let strict = evaluate_tx_policy_with_profile(&us, true, inp);
+        assert!(strict.allowed, "image at {dial} blocked (strict): {}", strict.reason);
+    }
+    // Voice stays blocked in the data segment.
+    let voice = evaluate_tx_policy(TxPolicyInput {
+        unattended: false,
+        narrow_locked: false,
+        dial_hz: Some(14_115_000.0),
+        has_live_cat: true,
+        gear: GearId::G4,
+        carrier_hz: 1500.0,
+        tx_kind: "data",
+        stream_id: Some(StreamId::Voice as u8),
+        is_interrogation_reply: false,
+    });
+    assert!(!voice.allowed);
+}
+
+#[test]
+fn unattended_engine_refuses_live_profile_change() {
+    use ohf_proto::{builtin_profile, default_profile};
+
+    let hub = SimChannelHub::new();
+    let rig = hub.attach("NT7S-1");
+    rig.set_cat_freq(Some(7_088_000.0), true);
+    let mut cfg = EngineConfig::new("NT7S-1");
+    cfg.unattended = true;
+    let engine = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
+
+    // `unrestricted` marks every segment unattended = "wide": it must not be swappable in.
+    let err = engine
+        .set_profile(builtin_profile("unrestricted").unwrap(), Some(false))
+        .unwrap_err();
+    assert!(err.contains("--unattended"), "unexpected error: {err}");
+    assert_eq!(engine.active_profile().id, "us-fcc");
+
+    // A doctored copy of the same ID is refused too.
+    let mut doctored = default_profile();
+    doctored.rules.unattended_vhf_above_hz = Some(1);
+    assert!(engine.set_profile(doctored, None).is_err());
+    assert_eq!(engine.active_profile().rules.unattended_vhf_above_hz, Some(50_100_000));
+
+    // Re-pushing the identical startup profile (what the GUI does on connect) is fine.
+    engine.set_profile(default_profile(), Some(true)).unwrap();
+    assert!(engine.is_enforce_bandplan());
+}
+
+#[test]
+fn explicit_id_interval_survives_live_profile_switch() {
+    use ohf_proto::builtin_profile;
+
+    let hub = SimChannelHub::new();
+    let rig = hub.attach("NT7S-1");
+    let mut cfg = EngineConfig::new("NT7S-1");
+    cfg.id_interval_sec = 300.0;
+    let engine = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
+    assert!((engine.id_interval_sec() - 300.0).abs() < 1e-6);
+    engine
+        .set_profile(builtin_profile("uk-rsgb").unwrap(), None)
+        .unwrap();
+    assert!(
+        (engine.id_interval_sec() - 300.0).abs() < 1e-6,
+        "operator's --id-interval-sec was overwritten: {}",
+        engine.id_interval_sec()
+    );
+
+    // Without an explicit interval, the profile still drives it (UK 15 min - 60 s).
+    let cfg2 = EngineConfig::new("NT7S-2");
+    let rig2 = hub.attach("NT7S-2");
+    let engine2 = OpenHFLinkEngine::new(cfg2, rig2, None, None).unwrap();
+    engine2
+        .set_profile(builtin_profile("uk-rsgb").unwrap(), None)
+        .unwrap();
+    assert!((engine2.id_interval_sec() - 840.0).abs() < 1e-6);
+}

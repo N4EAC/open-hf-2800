@@ -34,7 +34,7 @@ from .frames import StreamID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
 from .qso_cli import cli_qso
-from .regulatory import evaluate_tx_policy
+from .regulatory import PROFILE_ID, evaluate_tx_policy, profile_arg_warnings, profile_revision
 from .rig_io import parse_freq_input_hz
 from .telemetry import FieldTrialLogger
 from .version import __version__ as OHF_VERSION
@@ -213,6 +213,16 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         help="Hard-lock ACM to 500 Hz Narrowband ladder (G0, N1..N3; <=500 Hz OBW; clients cannot widen)",
     )
     p.add_argument(
+        "--profile",
+        default=PROFILE_ID,
+        help="Bandplan profile ID (accepted for ohf-modemd CLI parity; the Python reference enforces us-fcc only)",
+    )
+    p.add_argument(
+        "--enforce-bandplan",
+        action="store_true",
+        help="Accepted for ohf-modemd CLI parity; voluntary bandplan enforcement is Rust-only",
+    )
+    p.add_argument(
         "--unattended",
         action="store_true",
         help="Enforce FCC § 97.221 ACDS & § 97.203(d) beacon limits using live CAT frequency (refuses TX if CAT freq unknown)",
@@ -327,6 +337,8 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 pass
 
     args = build_daemon_parser().parse_args(argv)
+    for warning in profile_arg_warnings(args.profile, args.enforce_bandplan):
+        print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
     if args.ignore_busy and args.unattended:
         print("[ohf-daemon] REFUSED: --ignore-busy needs an operator listening and cannot run with --unattended.", flush=True)
         return 2
@@ -536,6 +548,9 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 save_failed_wavs=args.save_failed_wavs,
                 tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
                 narrow_only=bool(args.narrow_only),
+                profile_id=PROFILE_ID,
+                profile_revision=profile_revision(),
+                enforce_bandplan=False,
                 openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"),
                 omp_threads=os.environ.get("OMP_NUM_THREADS"),
                 mkl_threads=os.environ.get("MKL_NUM_THREADS"),
@@ -842,6 +857,8 @@ _SHUTDOWN_SUMMARY_KEYS = (
     "bytes_rx_app",
     "bytes_tx_wire",
     "narrow_only",
+    "profile_id",
+    "enforce_bandplan",
 )
 
 

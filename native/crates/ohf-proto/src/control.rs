@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bandplan::{BandplanAdvisory, BandplanProfile};
+
 pub const READY_PREFIX: &str = "OHF_READY ";
 
 /// Startup readiness handshake emitted on stdout by `ohf-modemd --supervised`.
@@ -97,6 +99,20 @@ pub enum ControlCmd {
     },
     SetTxHold {
         enabled: bool,
+    },
+    SetNarrowOnly {
+        enabled: bool,
+    },
+    SetEnforceBandplan {
+        enabled: bool,
+    },
+    SetProfile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<Box<BandplanProfile>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enforce_bandplan: Option<bool>,
     },
     /// fix11: change BUSY sensitivity / extra offset on the running daemon (Setup applies these live).
     SetBusySettings {
@@ -459,6 +475,18 @@ pub struct LinkStatus {
     /// Gear of our transmitted burst measured by `peer_rx_snr_db` / `peer_rx_evm_db`.
     #[serde(default)]
     pub peer_tx_gear: Option<String>,
+    /// Active regional bandplan profile ID (e.g. `us-fcc`, `uk-rsgb`).
+    #[serde(default)]
+    pub profile_id: String,
+    /// Active regional bandplan profile display name.
+    #[serde(default)]
+    pub profile_name: String,
+    /// True if voluntary `bandplan` segment limits are hard-enforced like legal limits.
+    #[serde(default)]
+    pub enforce_bandplan: bool,
+    /// Active non-blocking bandplan coaching advisory for the current dial frequency & mode.
+    #[serde(default)]
+    pub bandplan_advisory: Option<BandplanAdvisory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

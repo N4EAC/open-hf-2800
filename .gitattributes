@@ -1,5 +1,9 @@
 # Vendored license hashes are of the LF texts. Keep that byte form on Windows.
 packaging/windows/third_party_licenses/** text eol=lf
 
+# Bandplan profile hashes in profiles/manifest.json are of the LF texts (matching raw.githubusercontent.com).
+profiles/*.toml text eol=lf
+profiles/manifest.json text eol=lf
+
 # Windows batch files need CRLF.
 *.bat text eol=crlf

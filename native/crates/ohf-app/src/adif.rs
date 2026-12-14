@@ -32,7 +32,7 @@ pub fn freq_to_band(freq_hz: f64) -> &'static str {
     match mhz {
         f if (1.8..=2.0).contains(&f) => "160m",
         f if (3.5..=4.0).contains(&f) => "80m",
-        f if (5.3..=5.41).contains(&f) => "60m",
+        f if (5.25..=5.45).contains(&f) => "60m",
         f if (7.0..=7.3).contains(&f) => "40m",
         f if (10.1..=10.15).contains(&f) => "30m",
         f if (14.0..=14.35).contains(&f) => "20m",
@@ -41,6 +41,7 @@ pub fn freq_to_band(freq_hz: f64) -> &'static str {
         f if (24.89..=24.99).contains(&f) => "12m",
         f if (28.0..=29.7).contains(&f) => "10m",
         f if (50.0..=54.0).contains(&f) => "6m",
+        f if (70.0..=70.5).contains(&f) => "4m",
         _ => "",
     }
 }
@@ -52,6 +53,18 @@ pub const CALLING_BAND_PRESETS: [(&str, f64); 4] = [
     ("20m", 14_115_000.0),
     ("10m", 28_110_000.0),
 ];
+
+/// Parse an operator QSY input string (MHz, kHz, Hz, or band preset from `profile`)
+/// into `(dial_hz, optional_calling_mode)`.
+pub fn parse_qsy_input_for_profile(
+    raw: &str,
+    profile: &ohf_proto::BandplanProfile,
+) -> Option<(f64, Option<ohf_proto::CallingMode>)> {
+    if let Some((hz, mode)) = profile.resolve_calling_preset(raw) {
+        return Some((hz, Some(mode)));
+    }
+    parse_qsy_input_hz(raw).map(|hz| (hz, None))
+}
 
 /// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
 pub fn parse_qsy_input_hz(raw: &str) -> Option<f64> {

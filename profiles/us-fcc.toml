@@ -1,0 +1,581 @@
+# US FCC Part 97 Amateur Radio Bandplan & Regulatory Profile
+schema_version = 1
+id = "us-fcc"
+name = "United States (FCC Part 97)"
+iaru_region = 2
+countries = ["US"]
+callsign_prefixes = ["K", "N", "W", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH", "AI", "AJ", "AK", "AL"]
+authority = "FCC 47 CFR Part 97 & ARRL HF Band Plan"
+source_url = "https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97"
+effective_date = "2024-01-08"
+revision = "2026-12-13"
+summary = "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
+
+[rules]
+id_interval_sec = 600
+cw_id_default = true
+wide_max_bw_hz = 2800
+narrow_max_bw_hz = 500
+unattended_requires_cat = true
+unattended_vhf_above_hz = 50100000
+mains_hz = 60
+
+[[bands]]
+band = "160m"
+edges_hz = [1800000, 2000000]
+power_note = "1500 W PEP (General/Extra); shared phone & data across 1.8–2.0 MHz"
+
+  [[bands.segments]]
+  lo_hz = 1800000
+  hi_hz = 2000000
+  max_bw_hz = 2800
+  modes = ["data", "voice", "image"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "160m shared phone/data (§ 97.305(c)); unattended ≤500 Hz interrogation only"
+
+  [[bands.calling]]
+  label = "160m"
+  dial_hz = 1842000
+  mode = "wide"
+  note = "US 160m digital calling"
+
+[[bands]]
+band = "80m"
+edges_hz = [3500000, 4000000]
+power_note = "1500 W PEP (General/Extra)"
+
+  [[bands.segments]]
+  lo_hz = 3500000
+  hi_hz = 3585000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 80m RTTY/data segment (§ 97.305(c)); phone not authorized"
+
+  [[bands.segments]]
+  lo_hz = 3585000
+  hi_hz = 3600000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 80m ACDS wide subband (§ 97.221(b)); phone not authorized"
+
+  [[bands.segments]]
+  lo_hz = 3600000
+  hi_hz = 4000000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 80m/75m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "80m"
+  dial_hz = 3581000
+  mode = "wide"
+  note = "US 80m NVIS calling (above JS8, below ACDS)"
+
+[[bands]]
+band = "60m"
+edges_hz = [5300000, 5410000]
+secondary = true
+power_note = "100 W ERP (General/Extra); 5 discrete 2.8 kHz channels, secondary to federal users"
+channel_enforcement = "legal"
+channel_note = "Must stay inside one of the five 2.8 kHz US 60m channels (§ 97.303(h): USB dial 5.3305, 5.3465, 5.3570, 5.3715, or 5.4035 MHz)"
+
+  [[bands.channels]]
+  name = "Ch 1"
+  lo_hz = 5330600
+  hi_hz = 5333400
+  note = "Center 5332.0 kHz (USB dial 5330.5 kHz)"
+
+  [[bands.channels]]
+  name = "Ch 2"
+  lo_hz = 5346600
+  hi_hz = 5349400
+  note = "Center 5348.0 kHz (USB dial 5346.5 kHz)"
+
+  [[bands.channels]]
+  name = "Ch 3"
+  lo_hz = 5357100
+  hi_hz = 5359900
+  note = "Center 5358.5 kHz (USB dial 5357.0 kHz)"
+
+  [[bands.channels]]
+  name = "Ch 4"
+  lo_hz = 5371600
+  hi_hz = 5374400
+  note = "Center 5373.0 kHz (USB dial 5371.5 kHz)"
+
+  [[bands.channels]]
+  name = "Ch 5"
+  lo_hz = 5403600
+  hi_hz = 5406400
+  note = "Center 5405.0 kHz (USB dial 5403.5 kHz)"
+
+  [[bands.segments]]
+  lo_hz = 5300000
+  hi_hz = 5410000
+  max_bw_hz = 2800
+  modes = ["data", "voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 60m channelized operations (§ 97.303(h)); unattended ACDS not authorized"
+
+  [[bands.calling]]
+  label = "60m Ch1"
+  dial_hz = 5330500
+  mode = "wide"
+  note = "US 2.8k"
+
+  [[bands.calling]]
+  label = "60m Ch2"
+  dial_hz = 5346500
+  mode = "wide"
+  note = "US 2.8k"
+
+  [[bands.calling]]
+  label = "60m Ch3"
+  dial_hz = 5357000
+  mode = "wide"
+  note = "US 2.8k"
+
+  [[bands.calling]]
+  label = "60m Ch4"
+  dial_hz = 5371500
+  mode = "wide"
+  note = "US 2.8k"
+
+  [[bands.calling]]
+  label = "60m Ch5"
+  dial_hz = 5403500
+  mode = "wide"
+  note = "US 2.8k"
+
+[[bands]]
+band = "40m"
+edges_hz = [7000000, 7300000]
+power_note = "1500 W PEP (General/Extra)"
+
+  [[bands.segments]]
+  lo_hz = 7000000
+  hi_hz = 7100000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 40m RTTY/data segment (§ 97.305(c)); phone not authorized"
+
+  [[bands.segments]]
+  lo_hz = 7100000
+  hi_hz = 7105000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 40m ACDS wide subband (§ 97.221(b)); phone not authorized"
+
+  [[bands.segments]]
+  lo_hz = 7105000
+  hi_hz = 7125000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 40m RTTY/data segment (§ 97.305(c)); phone not authorized"
+
+  [[bands.segments]]
+  lo_hz = 7125000
+  hi_hz = 7300000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 40m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "40m"
+  dial_hz = 7088000
+  mode = "wide"
+  note = "Primary US regional / NVIS calling"
+
+[[bands]]
+band = "30m"
+edges_hz = [10100000, 10150000]
+secondary = true
+power_note = "200 W PEP max (General/Extra); secondary band, no phone, bandplan favors ≤500 Hz"
+
+  [[bands.segments]]
+  lo_hz = 10100000
+  hi_hz = 10140000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "30m bandplan favors ≤500 Hz narrowband digimodes; phone legally prohibited (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 10140000
+  hi_hz = 10150000
+  max_bw_hz = 500
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "30m ACDS subband (§ 97.221(b)); bandplan favors ≤500 Hz, phone prohibited"
+
+  [[bands.calling]]
+  label = "30m N"
+  dial_hz = 10133000
+  mode = "narrow"
+  note = "500 Hz"
+
+[[bands]]
+band = "20m"
+edges_hz = [14000000, 14350000]
+power_note = "1500 W PEP (General/Extra)"
+
+  [[bands.segments]]
+  lo_hz = 14000000
+  hi_hz = 14095000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 20m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 14095000
+  hi_hz = 14099500
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 20m ACDS wide subband below 14.100 IBP beacon (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 14099500
+  hi_hz = 14100500
+  max_bw_hz = 0
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (14.100 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 14100500
+  hi_hz = 14112000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 20m ACDS wide subband above 14.100 IBP beacon (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 14112000
+  hi_hz = 14150000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 20m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 14150000
+  hi_hz = 14350000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 20m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "20m"
+  dial_hz = 14115000
+  mode = "wide"
+  note = "Primary US skywave / DX calling"
+
+[[bands]]
+band = "17m"
+edges_hz = [18068000, 18168000]
+power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
+
+  [[bands.segments]]
+  lo_hz = 18068000
+  hi_hz = 18105000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 17m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 18105000
+  hi_hz = 18109500
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 17m ACDS wide subband (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 18109500
+  hi_hz = 18110000
+  max_bw_hz = 0
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (18.110 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 18110000
+  hi_hz = 18110500
+  max_bw_hz = 0
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (18.110 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 18110500
+  hi_hz = 18168000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 17m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "17m"
+  dial_hz = 18106000
+  mode = "wide"
+  note = "US 17m calling"
+
+[[bands]]
+band = "15m"
+edges_hz = [21000000, 21450000]
+power_note = "1500 W PEP (General/Extra)"
+
+  [[bands.segments]]
+  lo_hz = 21000000
+  hi_hz = 21090000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 15m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 21090000
+  hi_hz = 21100000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 15m ACDS wide subband (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 21100000
+  hi_hz = 21149500
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 15m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 21149500
+  hi_hz = 21150500
+  max_bw_hz = 0
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (21.150 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 21150500
+  hi_hz = 21200000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 15m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 21200000
+  hi_hz = 21450000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 15m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "15m"
+  dial_hz = 21115000
+  mode = "wide"
+  note = "US/EU 15m wide digital calling"
+
+[[bands]]
+band = "12m"
+edges_hz = [24890000, 24990000]
+power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
+
+  [[bands.segments]]
+  lo_hz = 24890000
+  hi_hz = 24925000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 12m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 24925000
+  hi_hz = 24929500
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 12m ACDS wide subband (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 24929500
+  hi_hz = 24930000
+  max_bw_hz = 0
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (24.930 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 24930000
+  hi_hz = 24930500
+  max_bw_hz = 0
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (24.930 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 24930500
+  hi_hz = 24990000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 12m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "12m"
+  dial_hz = 24926000
+  mode = "wide"
+  note = "US 12m calling"
+
+[[bands]]
+band = "10m"
+edges_hz = [28000000, 29700000]
+power_note = "Technician 200 W PEP (28.0–28.3 MHz data); General/Extra 1500 W PEP"
+
+  [[bands.segments]]
+  lo_hz = 28000000
+  hi_hz = 28120000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 10m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 28120000
+  hi_hz = 28189000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "wide"
+  enforcement = "legal"
+  note = "US 10m ACDS wide subband (§ 97.221(b))"
+
+  [[bands.segments]]
+  lo_hz = 28189000
+  hi_hz = 28199500
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  enforcement = "legal"
+  note = "US 10m RTTY/data segment (§ 97.305(c))"
+
+  [[bands.segments]]
+  lo_hz = 28199500
+  hi_hz = 28200500
+  max_bw_hz = 0
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  auto_beacon = true
+  enforcement = "bandplan"
+  mode_enforcement = "legal"
+  note = "NCDXF/IARU International Beacon Project (28.200 MHz) — keep clear"
+
+  [[bands.segments]]
+  lo_hz = 28200500
+  hi_hz = 28300000
+  max_bw_hz = 2800
+  modes = ["data"]
+  unattended = "narrow_interrogation"
+  auto_beacon = true
+  enforcement = "legal"
+  note = "US 10m automatically controlled beacon segment (§ 97.203(d))"
+
+  [[bands.segments]]
+  lo_hz = 28300000
+  hi_hz = 29700000
+  max_bw_hz = 2800
+  modes = ["voice", "image"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "US 10m phone/image segment (§ 97.305(c)); RTTY/data not authorized"
+
+  [[bands.calling]]
+  label = "10m"
+  dial_hz = 28110000
+  mode = "wide"
+  note = "Tech/Gen/Extra 10m calling"
+
+[[bands]]
+band = "6m"
+edges_hz = [50000000, 54000000]
+power_note = "1500 W PEP (Tech/General/Extra)"
+
+  [[bands.segments]]
+  lo_hz = 50000000
+  hi_hz = 50100000
+  max_bw_hz = 0
+  modes = ["cw"]
+  unattended = "none"
+  enforcement = "legal"
+  note = "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.320 MHz)"
+
+  [[bands.segments]]
+  lo_hz = 50100000
+  hi_hz = 54000000
+  max_bw_hz = 2800
+  modes = ["data", "voice", "image"]
+  unattended = "wide"
+  auto_beacon = true
+  enforcement = "legal"
+  note = "US 6m all-mode segment (§ 97.305(c))"
+
+  [[bands.calling]]
+  label = "6m"
+  dial_hz = 50320000
+  mode = "wide"
+  note = "US 6m digital calling"

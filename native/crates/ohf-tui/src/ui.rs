@@ -5,9 +5,9 @@ use std::time::Instant;
 use chrono::Utc;
 use ohf_app::{
     summarize_channel_health, AppState, ConnectionState, FeatureSupport, FrontendParity,
-    HealthLevel, TransferDir, UiFeature, UpdateState, CALLING_BAND_PRESETS, CURRENT_VERSION,
+    HealthLevel, TransferDir, UiFeature, UpdateState, CURRENT_VERSION,
 };
-use ohf_proto::LinkStatus;
+use ohf_proto::{AdvisoryKind, LinkStatus};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -179,6 +179,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
     if let Some(alert) = &coach.narrow_filter_alert {
         top_spans.push(Span::raw(" "));
         top_spans.push(badge(alert.pill_label(), Color::Black, Color::Yellow));
+    }
+    if let Some(adv) = ls.and_then(|l| l.bandplan_advisory.as_ref()) {
+        top_spans.push(Span::raw(" "));
+        let (lbl, bg) = match adv.kind {
+            AdvisoryKind::SuggestNarrow => (
+                format!("BANDPLAN ≤{}Hz (/narrow on)", adv.max_bw_hz.max(500)),
+                Color::Yellow,
+            ),
+            AdvisoryKind::Keepout => ("KEEP-OUT".to_owned(), Color::LightRed),
+            AdvisoryKind::ModeOrChannel => ("BANDPLAN".to_owned(), Color::Yellow),
+        };
+        top_spans.push(badge(&lbl, Color::Black, bg));
     }
     if st.auto_cq.active {
         top_spans.push(Span::raw(" "));
@@ -677,13 +689,20 @@ fn render_queue_and_logs(
     } else {
         "OFF".into()
     };
-    let presets: String = CALLING_BAND_PRESETS
-        .iter()
-        .map(|(lbl, hz)| format!("{lbl}={:.3}", hz / 1e6))
+    let active_bp = &st.active_bandplan().profile;
+    let presets: String = active_bp
+        .all_calling_presets()
+        .into_iter()
+        .take(6)
+        .map(|(_, c)| {
+            let tag = if c.mode.is_narrow() { "N" } else { "" };
+            format!("{}={:.3}{tag}", c.label, c.dial_hz as f64 / 1e6)
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let bar = Paragraph::new(format!(
-        "Winlink/Pat: {wl_state} | KISS: {kiss_state} | Presets (f=cycle, b=Beacon): {presets}"
+        "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
+        active_bp.id
     ))
     .block(
         Block::default()

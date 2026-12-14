@@ -13,8 +13,51 @@ Centralizes frequency/bandwidth/emission checks referenced by:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 from .frames import StreamID
+
+
+# Bandplan profile identity. The Rust daemon (`ohf-modemd`) loads any validated profile from
+# `profiles/*.toml`; this Python reference enforces only the built-in US FCC Part 97 rules
+# hard-coded below (identical to profiles/us-fcc.toml), so it always reports `us-fcc`.
+PROFILE_ID = "us-fcc"
+PROFILE_NAME = "United States (FCC Part 97)"
+
+
+@lru_cache(maxsize=1)
+def profile_revision() -> str:
+    """`revision` of the repo's profiles/us-fcc.toml ("" if it cannot be read)."""
+    try:
+        import tomllib
+
+        path = Path(__file__).resolve().parents[2] / "profiles" / f"{PROFILE_ID}.toml"
+        return str(tomllib.loads(path.read_text(encoding="utf-8")).get("revision", ""))
+    except Exception:
+        return ""
+
+
+def profile_arg_warnings(profile: str, enforce_bandplan: bool) -> list[str]:
+    """Warnings for `--profile` / `--enforce-bandplan` values this reference cannot honor.
+
+    The GUI supervisor always passes `--profile <id>`, so the Python daemon must accept the
+    flag; anything other than `us-fcc` still runs under the US rules (reported as such in
+    LINK_STATUS `profile_id`), which is the stricter direction for most other profiles.
+    """
+    out: list[str] = []
+    pid = (profile or PROFILE_ID).strip().lower()
+    if pid != PROFILE_ID:
+        out.append(
+            f"--profile {profile!r} is not supported by the Python reference modem; "
+            f"enforcing {PROFILE_NAME} ({PROFILE_ID}) rules instead. Use ohf-modemd for regional profiles."
+        )
+    if enforce_bandplan:
+        out.append(
+            "--enforce-bandplan is not supported by the Python reference modem (voluntary bandplan "
+            "advisories are Rust-only); statutory US Part 97 limits are still enforced."
+        )
+    return out
 
 
 # 47 CFR § 97.221(b) — US HF ACDS wide (>500 Hz, <=2.8 kHz) subbands (Hz)

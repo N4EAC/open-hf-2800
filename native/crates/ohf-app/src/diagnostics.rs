@@ -235,6 +235,10 @@ pub fn capture_diagnostics_snapshot(
             "narrow_only": state.config.narrow_only,
             "narrow_slots_enabled": state.config.narrow_slots_enabled,
             "cw_id_enabled": state.config.cw_id_enabled,
+            "bandplan_profile_id": state.config.bandplan_profile_id,
+            "bandplan_profile_source": state.active_bandplan().source.badge(),
+            "bandplan_profile_revision": state.active_bandplan().profile.revision,
+            "enforce_bandplan": state.config.enforce_bandplan,
             "waterfall_fps": state.config.waterfall_fps,
             "winlink_enabled": state.config.winlink_enabled,
         },
@@ -380,8 +384,9 @@ pub fn format_plain_summary(
         (_, Some(c)) => format!("{c} (CAT)"),
         _ => "(specify)".to_owned(),
     };
+    let bp = state.active_bandplan();
     let mut s = format!(
-        "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nGraphics: {}\nRig: {}\nBand/Power: {} (CAT: {})\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
+        "Callsign: {}\nVersion: ohf-gui {} ({}/{})\nGraphics: {}\nRig: {}\nBand/Power: {} (CAT: {})\nProfile: {} ({}, rev {}) | EnforceBandplan: {}\nPTT: {} | NarrowOnly: {} | tx_check EVM: {}\n\nDetails:\n{}\n",
         state.config.callsign,
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
@@ -390,6 +395,10 @@ pub fn format_plain_summary(
         rig_display,
         if input.band_power.trim().is_empty() { "(specify)" } else { input.band_power.trim() },
         dial,
+        bp.profile.id,
+        bp.source.badge(),
+        bp.profile.revision,
+        state.config.enforce_bandplan,
         state.config.ptt_kind.label(),
         state.config.narrow_only,
         tx_evm,

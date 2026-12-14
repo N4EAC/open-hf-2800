@@ -1,10 +1,12 @@
 //! `ohf-proto` — Shared wire & IPC protocol definitions for `open-hf-2800`.
 
+pub mod bandplan;
 pub mod capacity;
 pub mod constants;
 pub mod control;
 pub mod telemetry;
 
+pub use bandplan::*;
 pub use constants::*;
 pub use control::*;
 pub use telemetry::*;
