@@ -395,8 +395,6 @@ Reviewed `ec604cc` (unattended bulletin guard, Auto-Join Talkgroups) plus the un
 **Open items:**
 - The two-generals residual in item 4.
 - The new `"commit"` stage is a wire change that older builds of this branch reject as malformed. That is fine before release.
-- The workspace version is still `0.5.1-beta.2`; bump it before tagging v0.5.2.
-- After merge, add the new revisions (us-fcc and uk-rsgb 2026-12-14) to `PUBLISHED_PROFILE_REVISIONS`.
 
 ## Ground rules that apply to all of the above
 

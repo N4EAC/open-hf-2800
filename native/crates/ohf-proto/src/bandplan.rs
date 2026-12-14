@@ -1049,7 +1049,9 @@ mod tests {
     /// holding the old copy would keep it forever. Append each revision once it reaches `main`.
     const PUBLISHED_PROFILE_REVISIONS: &[(&str, &str, &str)] = &[
         ("us-fcc", "2026-12-13", "49ab55cde279e0f3303a3fb5265810c4ff882d0facde30443416be852d707548"),
+        ("us-fcc", "2026-12-14", "839abf06c130a54e2a23ee56ac13d0a8247006c8f105fce6d9d665f9f5a3e6f4"),
         ("uk-rsgb", "2026-12-13", "13c454a55f0af78db72fbae02e9d9098a4651c9bffb7bf5e8d87bf018bc3d0f0"),
+        ("uk-rsgb", "2026-12-14", "c91e6c96747d539ffeffd1cd60f18e5a83655d0f65291d9f2f8eed45bfbb5b03"),
         ("iaru-r1", "2026-12-13", "2c0e9700b3c58432032bcec24429528918bec315ad77a3ceb0a8adc9dbb64cd5"),
         ("iaru-r2", "2026-12-13", "d60c9eaaa78ea5e56ab906f43be9724c3fa76aab61b58e793925d88d8c0b0d5d"),
         ("iaru-r3", "2026-12-13", "12fe0b95b9e8c25ea2d3ff343e036f7adba44c23d6edf1e7e4ddfab079a0bfd2"),

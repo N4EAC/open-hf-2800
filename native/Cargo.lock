@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-app"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "base64",
  "chrono",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-bench"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "chrono",
  "ciborium",
@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-gui"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-l2"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "base64",
  "chrono",
@@ -3151,7 +3151,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-modemd"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "base64",
  "clap",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-phy"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "num-complex",
  "ohf-proto",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-proto"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-rig"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "cpal",
  "libc",
@@ -3214,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "ohf-tui"
-version = "0.5.1-beta.2"
+version = "0.5.2-beta.1"
 dependencies = [
  "chrono",
  "clap",
