@@ -1104,7 +1104,7 @@ def cli_chat(argv: list[str] | None = None) -> int:
                     st = cli.get_status()
                     df = st.get("dial_freq_hz")
                     cur = f"{float(df) / 1e6:.4f} MHz" if df else "unknown"
-                    print(f"[QSY] Current dial: {cur}. Usage: /qsy <freq|band> (e.g. /qsy 14.115, /qsy 7088, /qsy 20m)")
+                    print(f"[QSY] Current dial: {cur}. Usage: /qsy <freq|band> (e.g. /qsy 14.145, /qsy 7088, /qsy 20m)")
                     continue
                 try:
                     hz = parse_freq_input_hz(arg)

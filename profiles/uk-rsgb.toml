@@ -12,7 +12,7 @@ callsign_prefixes = [
 authority = "Ofcom Amateur Radio Licence & RSGB 2026 Band Plan"
 source_url = "https://rsgb.services/public/bandplans/html/260125_rsgb_band_plan_2026.htm"
 effective_date = "2026-01-25"
-revision = "2026-12-14"
+revision = "2026-12-15"
 summary = "UK Ofcom licence + RSGB 2026 bandplan (2.7 kHz wide & 500/200 Hz narrow segments, UK 60m bandlets, 6m/4m, 15-min ID)."
 
 [rules]
@@ -66,9 +66,15 @@ power_note = "1.810–1.850 MHz primary (1.810–1.830 non-interference outside 
 
   [[bands.calling]]
   label = "160m Wide"
-  dial_hz = 1840000
+  dial_hz = 1845000
   mode = "wide"
-  note = "RSGB 2.7k digi"
+  note = "RSGB 2.7k (above 1.840–1.843 FT8)"
+
+  [[bands.calling]]
+  label = "160m N"
+  dial_hz = 1838000
+  mode = "narrow"
+  note = "500 Hz"
 
 [[bands]]
 band = "80m"
@@ -91,7 +97,7 @@ power_note = "Primary (shared); Full 1000 W / Intermediate 100 W / Foundation 25
   modes = ["data"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband modes ≤200 Hz (3.570–3.580 MHz); QSY to 3.581 MHz (500 Hz) or 3.605 MHz (wide)"
+  note = "RSGB bandplan: narrowband modes ≤200 Hz (3.570–3.580 MHz); QSY to 3.581 MHz (500 Hz) or 3.635 MHz (wide)"
 
   [[bands.segments]]
   lo_hz = 3580000
@@ -100,7 +106,7 @@ power_note = "Primary (shared); Full 1000 W / Intermediate 100 W / Foundation 25
   modes = ["data"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: narrowband modes ≤500 Hz (3.580–3.590 MHz); switch to 500 Hz Narrow or QSY to 3.605 MHz for wide"
+  note = "RSGB bandplan: narrowband modes ≤500 Hz (3.580–3.590 MHz); switch to 500 Hz Narrow or QSY to 3.635 MHz for wide"
 
   [[bands.segments]]
   lo_hz = 3590000
@@ -131,9 +137,9 @@ power_note = "Primary (shared); Full 1000 W / Intermediate 100 W / Foundation 25
 
   [[bands.calling]]
   label = "80m Wide"
-  dial_hz = 3605000
+  dial_hz = 3635000
   mode = "wide"
-  note = "RSGB 2.7k digi"
+  note = "RSGB 2.7k (above 3.600–3.620 ACDS & 3.630 DV)"
 
   [[bands.calling]]
   label = "80m N"
@@ -400,7 +406,7 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: 14.112–14.125 MHz is all modes excluding digimodes (use 14.101–14.112 MHz, e.g. 14.105 MHz)"
+  note = "RSGB bandplan: 14.112–14.125 MHz is all modes excluding digimodes (use 14.125–14.350 MHz, e.g. 14.145 MHz, or 14.101–14.112 MHz for unattended ACDS)"
 
   [[bands.segments]]
   lo_hz = 14125000
@@ -413,15 +419,15 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
 
   [[bands.calling]]
   label = "20m Wide"
-  dial_hz = 14105000
+  dial_hz = 14145000
   mode = "wide"
-  note = "RSGB 2.7k digi"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
   label = "20m N"
-  dial_hz = 14095000
+  dial_hz = 14085000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz (below 14.089 ACDS)"
 
 [[bands]]
 band = "17m"
@@ -484,15 +490,15 @@ power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.calling]]
   label = "17m Wide"
-  dial_hz = 18112000
+  dial_hz = 18122000
   mode = "wide"
-  note = "RSGB 2.7k"
+  note = "RSGB 2.7k (above 18.111–18.120 ACDS)"
 
   [[bands.calling]]
   label = "17m N"
-  dial_hz = 18105000
+  dial_hz = 18097000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz (attended)"
 
 [[bands]]
 band = "15m"
@@ -564,15 +570,15 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
 
   [[bands.calling]]
   label = "15m Wide"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
-  note = "RSGB/US 2.7k digi"
+  note = "Global 15m wide calling"
 
   [[bands.calling]]
   label = "15m N"
-  dial_hz = 21095000
+  dial_hz = 21085000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz (below 21.090 ACDS)"
 
 [[bands]]
 band = "12m"
@@ -635,15 +641,15 @@ power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.calling]]
   label = "12m Wide"
-  dial_hz = 24932000
+  dial_hz = 24942000
   mode = "wide"
-  note = "RSGB 2.7k"
+  note = "RSGB 2.7k (above 24.931–24.940 ACDS)"
 
   [[bands.calling]]
   label = "12m N"
-  dial_hz = 24925000
+  dial_hz = 24923000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz (below 24.925 ACDS)"
 
 [[bands]]
 band = "10m"
@@ -752,9 +758,9 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W (note 
 
   [[bands.calling]]
   label = "10m Wide"
-  dial_hz = 28310000
+  dial_hz = 28322000
   mode = "wide"
-  note = "RSGB 2.7k"
+  note = "RSGB 2.7k (above 28.300–28.320 ACDS)"
 
   [[bands.calling]]
   label = "10m N"
@@ -806,9 +812,9 @@ power_note = "50.0–51.0 MHz primary; 51.0–52.0 MHz secondary (100 W / 20 dBW
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
-  note = "6m MGM digital"
+  note = "6m MGM digital (clear of FT8/FT4)"
 
 [[bands]]
 band = "4m"
@@ -845,6 +851,6 @@ power_note = "UK 4m secondary allocation (70.0–70.5 MHz, 160 W / 22 dBW max; 7
 
   [[bands.calling]]
   label = "4m"
-  dial_hz = 70154000
+  dial_hz = 70270000
   mode = "wide"
-  note = "UK 4m digital calling"
+  note = "UK 4m MGM CoA (clear of 70.154 FT8)"

@@ -1026,7 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
     qso.add_argument("--peer", default="", help="Peer callsign (selects from daemon Heard List or overrides connected peer)")
     qso.add_argument("--peer-grid", default="", help="Peer Maidenhead grid override")
     qso.add_argument("--freq-mhz", type=float, default=None, help="RF center frequency in MHz (e.g. 14.1165)")
-    qso.add_argument("--dial-mhz", type=float, default=None, help="Rig dial frequency in MHz (e.g. 14.115)")
+    qso.add_argument("--dial-mhz", type=float, default=None, help="Rig dial frequency in MHz (e.g. 14.145)")
     qso.add_argument("--carrier-hz", type=float, default=None, help="Audio carrier offset in Hz (e.g. 1500)")
     qso.add_argument("--band", default="", help="Band override (e.g. 20m)")
     qso.add_argument("--gear", default="", help="Gear override (G0..G7 or N1..N3)")

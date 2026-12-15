@@ -91,7 +91,7 @@ class RxBurstPacket:
 
 
 BAND_CALLING_FREQS_HZ: dict[str, float] = {
-    "160m": 1_842_000.0,
+    "160m": 1_845_000.0,
     "80m": 3_581_000.0,  # fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
     "60m": 5_357_000.0,       # US 60m Ch 3 USB dial (center 5358.5 kHz)
     "60m1": 5_330_500.0,      # US 60m Ch 1 USB dial (center 5332.0 kHz)
@@ -106,23 +106,23 @@ BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "60mch5": 5_403_500.0,
     "40m": 7_088_000.0,
     "30m": 10_133_000.0,
-    "20m": 14_115_000.0,
-    "17m": 18_106_000.0,
-    "15m": 21_115_000.0,
-    "12m": 24_926_000.0,
+    "20m": 14_145_000.0,
+    "17m": 18_095_000.0,
+    "15m": 21_165_000.0,
+    "12m": 24_908_000.0,
     "10m": 28_110_000.0,
-    "6m": 50_320_000.0,
+    "6m": 50_330_000.0,
 }
 
 
 def parse_freq_input_hz(text: str) -> float:
     """Parse an operator QSY frequency string into Hz.
 
-    Accepts band presets (e.g. ``40m``, ``20m``), explicit units (``14.115MHz``,
-    ``14115kHz``, ``14115000Hz``), or bare numbers using standard ham convention:
-      - ``< 1500`` -> MHz (e.g. ``14.115`` -> 14,115,000 Hz)
-      - ``1500 .. < 1_500_000`` -> kHz (e.g. ``14115`` -> 14,115,000 Hz)
-      - ``>= 1_500_000`` -> Hz (e.g. ``14115000`` -> 14,115,000 Hz)
+    Accepts band presets (e.g. ``40m``, ``20m``), explicit units (``14.145MHz``,
+    ``14145kHz``, ``14145000Hz``), or bare numbers using standard ham convention:
+      - ``< 1500`` -> MHz (e.g. ``14.145`` -> 14,145,000 Hz)
+      - ``1500 .. < 1_500_000`` -> kHz (e.g. ``14145`` -> 14,145,000 Hz)
+      - ``>= 1_500_000`` -> Hz (e.g. ``14145000`` -> 14,145,000 Hz)
     """
     raw = str(text or "").strip().lower().replace(",", "").replace(" ", "")
     if not raw:

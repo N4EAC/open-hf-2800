@@ -271,7 +271,7 @@ impl Default for ClientConfig {
             kenwood_baud: 38400,
             kenwood_ptt_mode: "cat".into(),
             kenwood_ptt_port: String::new(),
-            manual_freq_hz: 14_115_000.0,
+            manual_freq_hz: 14_145_000.0,
             initial_gear: "G2".into(),
             max_gear: "G7".into(),
             narrow_only: false,

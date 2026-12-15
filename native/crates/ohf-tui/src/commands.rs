@@ -277,7 +277,7 @@ pub fn execute_input_line(
             let arg = line["/qsy".len()..].trim();
             if arg.is_empty() {
                 return CommandOutcome::Error(
-                    "Usage: /qsy <freq|band|+kHz|-kHz> (e.g. /qsy 14.115, /qsy 80m, /qsy 80m n, /qsy +5)".into(),
+                    "Usage: /qsy <freq|band|+kHz|-kHz> (e.g. /qsy 14.145, /qsy 80m, /qsy 80m n, /qsy +5)".into(),
                 );
             }
             let (cur_hz, active_prof) = {
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn qsy_parser_handles_bands_absolute_and_relative_khz_offsets() {
-        assert_eq!(parse_qsy_or_offset_hz("20m", None), Some(14_115_000.0));
+        assert_eq!(parse_qsy_or_offset_hz("20m", None), Some(14_145_000.0));
         assert_eq!(parse_qsy_or_offset_hz("40m", None), Some(7_088_000.0));
         assert_eq!(parse_qsy_or_offset_hz("14.115", None), Some(14_115_000.0));
         assert_eq!(
@@ -1099,7 +1099,7 @@ mod tests {
             other => panic!("expected Notice, got {other:?}"),
         }
         match execute_input_line("/qsy 80m", &ctrl, 1500.0) {
-            CommandOutcome::Notice(m) => assert!(m.contains("3.6050"), "got {m}"),
+            CommandOutcome::Notice(m) => assert!(m.contains("3.6350"), "got {m}"),
             other => panic!("expected Notice, got {other:?}"),
         }
         match execute_input_line("/qsy 80m n", &ctrl, 1500.0) {

@@ -478,6 +478,45 @@ Claude's review (2026-12-15) found five issues, fixed with regression tests (eac
 - **Tests:** Rust `set_narrow_slots_refuses_to_drop_live_session_slot_issue_69` (`ohf-l2`), `apply_narrow_slots_updates_reported_list_under_detector_lock_issue_69` (`ohf-rig`), `narrow_slots_arg_reports_entries_the_detector_would_drop_issue_69` (`ohf-modemd`); Python additions to `test_set_narrow_slots_live_and_strict_validation`.
 
 
+## Unified Global 20m Wide Calling Frequency (`14.145 MHz` USB, `feat/v0.5.2-20m-calling-14145`)
+
+Implemented on `feat/v0.5.2-20m-calling-14145` off `main` (`915d574`) in response to M9IAN's UK RSGB 2026 feedback:
+- **Why `14.145 MHz` USB:** `14.105 MHz` sits inside the UK RSGB / IARU R1 `14.101–14.112 MHz` unattended ACDS segment (and on top of VarAC), while `14.115 MHz` falls inside UK RSGB's `14.112–14.125 MHz` "all modes excluding digimodes" segment. `14.125–14.150 MHz` is the sole band overlap of US FCC § 97.305(c) data (`≤14.1500 MHz`), UK RSGB 2026 all-modes (`14.125–14.350 MHz`), and IARU R1/R2/R3; `14.145 MHz` USB (occupied `14.14525–14.14775 MHz`) clears `14.130` Digital Voice, `14.135` R2 EmComm, and `14.140` TransCanada Net while keeping a 2.8 kHz USB passband cleanly below `14.1500 MHz`.
+- **Profiles & manifest (`profiles/*.toml`, `profiles/manifest.json`):**
+  - Updated all 6 built-in profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) to use `14145000` Hz for 20m Wide calling (keeping `14095000` Hz for 20m 500 Hz Narrow where present, and adding `20m N` to `unrestricted`).
+  - Updated `uk-rsgb.toml`'s `14.112–14.125` advisory note to suggest `14.125–14.350 MHz` (e.g. `14.145 MHz`) or `14.101–14.112 MHz` for unattended ACDS.
+  - Bumped `revision = "2026-12-15"` on all 6 profiles and updated `profiles/manifest.json` revisions, `updated_utc`, and SHA-256 digests (`PUBLISHED_PROFILE_REVISIONS` in `ohf-proto` kept intact so every bumped revision is verified newer than published `2026-12-13` / `2026-12-14` revisions).
+- **Code defaults, tests & docs:**
+  - Updated default 20m preset from `14_115_000.0` to `14_145_000.0` in `ohf-proto/src/bandplan.rs` (`default_dial_hz` fallback), `ohf-rig/src/lib.rs` (`BAND_CALLING_FREQS_HZ`), `ohf-app/src/adif.rs`, `ohf-app/src/config.rs` (`ClientConfig::default`), and Python `modem/open_hf_l2/rig_io.py` (`BAND_CALLING_FREQS_HZ`).
+  - Updated GUI/TUI QSY hint text, CLI examples, `README.md`, `docs/08-operator-setup-guide.md`, `docs/15-daemon-ipc-and-telemetry.md`, `docs/16-gui-operator-guide.md` (Playbook G updated to `14.145 -> 14.142 MHz` `-3 kHz` so it stays below `14.150 MHz`), and `docs/17-qsl-templates-and-agent-guide.md`.
+  - Added cross-profile regression assertions in `ohf-proto/src/bandplan.rs` verifying all 6 built-in profiles resolve `"20m"` to `14.145 MHz` Wide and allow wide `G2` TX cleanly with zero advisories, plus `14.145 MHz` check in `ohf-l2/tests/l2_engine_tests.rs`.
+
+Claude's review (2026-12-15) found no code bugs; two documentation nits are fixed:
+- **Playbook G named a GUI button that doesn't exist.** The Coord QSY strip only has `-5 kHz` / `+5 kHz`. The playbook now has the operator type `-3` in the strip's box and click `QSY Peer`, and warns that `+5 kHz` from `14.145` lands on `14.150 MHz` (refused under `us-fcc`) and `-5 kHz` on the `14.140` TransCanada Net. The box's hint text changed from `+5 / 14.120 / 40m` to `-3 / 14.142 / 40m` (14.120 is in the UK no-digimodes segment).
+- **The bug-report template** example frequency is now `14.145 MHz`.
+Open design question, not changed: the `±5 kHz` quick buttons are poor choices next to the 14.145 channel; offsets taken from the profile's segment edges would serve every band better.
+
+### Follow-up full bandplan audit & Issue #71 (folded into PR #74)
+
+Audited all 12 bands across all 6 shipped profiles against RSGB 2026 / IARU R1/R2/R3 unattended ACDS segments and FT8/FT4/DV/QRP centres of activity, fixing Issue #71 plus all remaining preset collisions:
+- **80m Wide (Issue #71):** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `3.605 MHz` (inside `3.600–3.620` unattended ACDS) to **`3.635 MHz`** (above `3.620` ACDS and `3.630` DV CoA, below `3.650+` SSB). Updated `uk-rsgb.toml` 80m advisory notes.
+- **160m Narrow:** added `160m N` (`1.838 MHz`, inside `1.838–1.840` ≤500 Hz) to `uk-rsgb` and `iaru-r1` alongside `1.840` Wide (shared w/ FT8).
+- **20m Narrow:** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `14.095 MHz` (inside `14.089–14.099` ACDS / WSPR) to **`14.085 MHz`** (attended `14.070–14.089`, above FT4).
+- **17m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `18.112 MHz` (inside `18.111–18.120` ACDS) to **`18.122 MHz`** (below `18.130` QRP CoA), and Narrow from `18.105 MHz` (inside `18.105–18.109` ACDS) to **`18.097 MHz`** (`uk-rsgb`/`iaru-r1`) and **`18.102 MHz`** (`iaru-r3`, where R3 narrow starts at `18.100`).
+- **15m Wide & Narrow:** unified **all 6 profiles** onto **`21.165 MHz`** Wide (strictly inside US FCC § 97.305(c) `21.000–21.200` data AND RSGB/IARU R1/R2/R3 `21.151–21.450` all-modes, clear of `21.110–21.120` ACDS, `21.150` IBP beacon, and `21.180` DV CoA); moved `uk-rsgb`/`iaru-r1`/`iaru-r3` Narrow from `21.095` (`21.090–21.110` ACDS) to **`21.085 MHz`**.
+- **12m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `24.932 MHz` (`24.931–24.940` ACDS) to **`24.942 MHz`** (below `24.950` QRP CoA) and Narrow from `24.925 MHz` (`24.925–24.929` ACDS) to **`24.923 MHz`**.
+- **10m Wide:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `28.310 MHz` (`28.300–28.320` ACDS) to **`28.322 MHz`** (below `28.330` DV CoA).
+- **6m & 4m:** moved all 6 profiles' 6m preset from `50.320 MHz` (edge of FT4/JS8 `50.318` and EME `50.310–50.320`) to **`50.330 MHz`**, and `uk-rsgb` 4m from `70.154 MHz` (4m FT8 calling frequency) to **`70.270 MHz`** (official RSGB 4m MGM CoA).
+- **Automated compliance guard (`ohf-l2/tests/l2_engine_tests.rs`):** asserts that **every calling preset in all 6 built-in profiles** passes `evaluate_tx_policy_with_profile(enforce=true)` with zero blocks and zero advisories, AND that **zero HF calling presets in `uk-rsgb`** overlap any unattended ACDS segment (`unattended != None`).
+- Updated `profiles/manifest.json` SHA-256s, Rust/Python `BAND_CALLING_FREQS_HZ` (`15m` = `21.165`, `6m` = `50.330`), tests, and `docs/08-operator-setup-guide.md`.
+
+
+
+Claude's review of `c74a900` (2026-12-15) found two remaining collisions, fixed on the PR branch:
+- **US / R2 / unrestricted 17m and US / unrestricted 12m Wide presets sat in the § 97.221 ACDS subbands (important).** `18.106` and `24.926 MHz` put the signal inside `18.105–18.110` / `24.925–24.930` (the `us-fcc` profile's own `unattended = "wide"` segments). Moved to **`18.095 MHz`** (below `18.100` FT8) and **`24.908 MHz`** (below `24.915` FT8), in the profiles and in the profile-less fallbacks (`ohf-rig` and Python `BAND_CALLING_FREQS_HZ`, `ohf-app/src/adif.rs`). Follow-up (Jason decision, 2026-12-15): moved **`iaru-r2` 12m Wide to `24.942 MHz`** (inside its `24.931–24.990` all-modes data segment, matching `uk-rsgb`/`iaru-r1`/`iaru-r3` and clearing both FT8/FT4 and ACDS).
+- **160m Wide sat on FT8 (nit).** `1.840` (uk-rsgb, iaru-r1) and `1.842` (others) overlapped the `1.840–1.843` FT8 slot; all six profiles and the fallbacks now use **`1.845 MHz`**.
+- **Tests:** the ACDS-overlap check in `l2_engine_tests.rs` now also covers `us-fcc` (its `wide` segments are the precise § 97.221 subbands; R1/R2/R3/unrestricted mark broad segments, so they are covered by explicit preset asserts). `bandplan.rs` asserts 160m = `1.845` for all six profiles, 17m = `18.095` for us-fcc/iaru-r2/unrestricted and 12m = `24.908` for us-fcc/unrestricted. Profile revisions stay `2026-12-15` (unpublished); manifest digests updated.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

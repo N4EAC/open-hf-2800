@@ -8,7 +8,7 @@ callsign_prefixes = ["K", "N", "W", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "A
 authority = "FCC 47 CFR Part 97 & ARRL HF Band Plan"
 source_url = "https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97"
 effective_date = "2024-01-08"
-revision = "2026-12-14"
+revision = "2026-12-15"
 summary = "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
 
 [rules]
@@ -36,9 +36,9 @@ power_note = "1500 W PEP (General/Extra); shared phone & data across 1.8–2.0 M
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "US 160m digital calling"
+  note = "US 160m digital calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"
@@ -296,9 +296,9 @@ power_note = "1500 W PEP (General/Extra)"
 
   [[bands.calling]]
   label = "20m"
-  dial_hz = 14115000
+  dial_hz = 14145000
   mode = "wide"
-  note = "Primary US skywave / DX calling"
+  note = "Global 20m wide calling (QSY off-channel for long sessions)"
 
 [[bands]]
 band = "17m"
@@ -354,9 +354,9 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
-  note = "US 17m calling"
+  note = "US 17m calling (below 18.100 FT8 & 18.105–18.110 § 97.221 ACDS)"
 
 [[bands]]
 band = "15m"
@@ -420,9 +420,9 @@ power_note = "1500 W PEP (General/Extra)"
 
   [[bands.calling]]
   label = "15m"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
-  note = "US/EU 15m wide digital calling"
+  note = "Global 15m wide calling"
 
 [[bands]]
 band = "12m"
@@ -478,9 +478,9 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24908000
   mode = "wide"
-  note = "US 12m calling"
+  note = "US 12m calling (below 24.915 FT8 & 24.925–24.930 § 97.221 ACDS)"
 
 [[bands]]
 band = "10m"
@@ -562,7 +562,7 @@ power_note = "1500 W PEP (Tech/General/Extra)"
   modes = ["cw"]
   unattended = "none"
   enforcement = "legal"
-  note = "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.320 MHz)"
+  note = "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.330 MHz)"
 
   [[bands.segments]]
   lo_hz = 50100000
@@ -576,6 +576,6 @@ power_note = "1500 W PEP (Tech/General/Extra)"
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
-  note = "US 6m digital calling"
+  note = "US 6m digital calling (clear of FT8/FT4)"

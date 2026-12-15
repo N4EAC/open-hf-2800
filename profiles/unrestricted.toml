@@ -8,7 +8,7 @@ callsign_prefixes = []
 authority = "Operator Responsibility — no regional subband TX locks; IBP beacon advisories only"
 source_url = "https://www.ncdxf.org/beacon/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "No statutory subband blocks; keeps NCDXF/IARU beacon keep-out warnings and editable global calling presets."
 
 [rules]
@@ -32,8 +32,9 @@ edges_hz = [1800000, 2000000]
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
+  note = "Above 1.840–1.843 FT8"
 
 [[bands]]
 band = "80m"
@@ -54,8 +55,8 @@ edges_hz = [3500000, 4000000]
   note = "R2 / Narrow global"
 
   [[bands.calling]]
-  label = "80m (3.605)"
-  dial_hz = 3605000
+  label = "80m (3.635)"
+  dial_hz = 3635000
   mode = "wide"
   note = "R1/R3 wide"
 
@@ -152,16 +153,16 @@ edges_hz = [14000000, 14350000]
   enforcement = "bandplan"
 
   [[bands.calling]]
-  label = "20m (14.105)"
-  dial_hz = 14105000
+  label = "20m"
+  dial_hz = 14145000
   mode = "wide"
-  note = "R1/R3 wide"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
-  label = "20m (14.115)"
-  dial_hz = 14115000
-  mode = "wide"
-  note = "R2 wide"
+  label = "20m N"
+  dial_hz = 14085000
+  mode = "narrow"
+  note = "500 Hz"
 
 [[bands]]
 band = "17m"
@@ -194,8 +195,9 @@ edges_hz = [18068000, 18168000]
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
+  note = "Below 18.100 FT8 & 18.105 ACDS"
 
 [[bands]]
 band = "15m"
@@ -228,8 +230,9 @@ edges_hz = [21000000, 21450000]
 
   [[bands.calling]]
   label = "15m"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
+  note = "Global 15m wide calling"
 
 [[bands]]
 band = "12m"
@@ -262,8 +265,9 @@ edges_hz = [24890000, 24990000]
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24908000
   mode = "wide"
+  note = "Below 24.915 FT8 & 24.925 ACDS"
 
 [[bands]]
 band = "10m"
@@ -315,5 +319,6 @@ edges_hz = [50000000, 54000000]
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
+  note = "6m digital calling"

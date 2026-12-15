@@ -2199,12 +2199,77 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
     assert!(n_3575.allowed && n_3575.advisory.is_some(), "500 Hz N1 in 3570-3580 (200 Hz) must warn");
     assert!(eval(3_605_000.0, GearId::G2, 1500.0, true, true).allowed, "3600-3620 allows unattended wide");
 
-    // 3. UK 20m: 14.112-14.125 excludes digimodes -> US 14.115 warns under uk-rsgb, 14.105 is clean.
+    // 3. UK 20m: 14.112-14.125 excludes digimodes -> 14.115 warns under uk-rsgb, while 14.105 (ACDS)
+    //    and the unified global calling channel 14.145 (14.125-14.350 all modes) are clean.
     let us_20m = eval(14_115_000.0, GearId::G2, 1500.0, false, false);
     assert!(us_20m.allowed);
     assert_eq!(us_20m.advisory.as_ref().map(|a| a.kind), Some(AdvisoryKind::ModeOrChannel));
     let uk_20m = eval(14_105_000.0, GearId::G2, 1500.0, true, true);
     assert!(uk_20m.allowed && uk_20m.advisory.is_none());
+    let global_20m = eval(14_145_000.0, GearId::G2, 1500.0, false, true);
+    assert!(global_20m.allowed && global_20m.advisory.is_none());
+    for pid in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
+        let prof = builtin_profile(pid).unwrap();
+        for band in &prof.bands {
+            for preset in &band.calling {
+                let gear = if preset.mode.is_narrow() {
+                    GearId::N1
+                } else {
+                    GearId::G2
+                };
+                let d = evaluate_tx_policy_with_profile(
+                    &prof,
+                    true,
+                    TxPolicyInput {
+                        unattended: false,
+                        narrow_locked: false,
+                        dial_hz: Some(preset.dial_hz as f64),
+                        has_live_cat: true,
+                        gear,
+                        carrier_hz: 1500.0,
+                        tx_kind: "data",
+                        stream_id: Some(StreamId::Chat as u8),
+                        is_interrogation_reply: false,
+                    },
+                );
+                assert!(
+                    d.allowed && d.advisory.is_none(),
+                    "{pid} preset '{}' ({} Hz, {:?}) must pass strict evaluation cleanly, got: {d:?}",
+                    preset.label,
+                    preset.dial_hz,
+                    preset.mode
+                );
+                // No HF (160m..10m) attended calling preset may land in an unattended ACDS segment: in UK RSGB
+                // 2026 any segment with an unattended rule; in US FCC the § 97.221(b) wide ACDS subbands
+                // (its `narrow_interrogation` rule covers whole data segments, so only `wide` marks ACDS).
+                // R1/R2/R3 and unrestricted mark broad segments, so they are checked by explicit presets instead.
+                let acds = |rule: ohf_proto::UnattendedRule| match pid {
+                    "uk-rsgb" => rule != ohf_proto::UnattendedRule::None,
+                    "us-fcc" => rule == ohf_proto::UnattendedRule::Wide,
+                    _ => false,
+                };
+                if !matches!(band.band.as_str(), "6m" | "4m") {
+                    let center = preset.dial_hz + 1500;
+                    let half = if preset.mode.is_narrow() { 250 } else { 1250 };
+                    let lo = center - half;
+                    let hi = center + half;
+                    for seg in &band.segments {
+                        if seg.lo_hz < hi && lo < seg.hi_hz {
+                            assert!(
+                                !acds(seg.unattended),
+                                "{pid} HF preset '{}' ({} Hz) overlaps unattended ACDS segment {}..{} Hz ({})",
+                                preset.label,
+                                preset.dial_hz,
+                                seg.lo_hz,
+                                seg.hi_hz,
+                                seg.note
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 4. UK 30m: RSGB says unattended stations should avoid 10 MHz.
     assert!(!eval(10_133_000.0, GearId::N1, 1500.0, true, false).allowed);

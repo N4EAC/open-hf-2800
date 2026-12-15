@@ -8,7 +8,7 @@ callsign_prefixes = ["JA", "JE", "JF", "JG", "JH", "JI", "JJ", "JK", "JL", "JM",
 authority = "IARU Region 3 HF Band Plan (verify national regulations)"
 source_url = "https://www.iaru-r3.org/band-plan/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "General IARU Region 3 HF bandplan (Asia-Pacific, 2.7 kHz wide & 500 Hz narrow tiers, WRC-15 60m)."
 
 [rules]
@@ -44,9 +44,9 @@ power_note = "Verify national 160m subband allocations across Region 3"
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "R3 160m calling"
+  note = "R3 160m calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"
@@ -82,9 +82,9 @@ power_note = "Upper 80m edge varies by country in Region 3 (3.8–3.9 MHz)"
 
   [[bands.calling]]
   label = "80m Wide"
-  dial_hz = 3605000
+  dial_hz = 3635000
   mode = "wide"
-  note = "R3 2.7k"
+  note = "R3/R1 2.7k"
 
   [[bands.calling]]
   label = "80m N"
@@ -238,13 +238,13 @@ edges_hz = [14000000, 14350000]
 
   [[bands.calling]]
   label = "20m Wide"
-  dial_hz = 14105000
+  dial_hz = 14145000
   mode = "wide"
-  note = "R3 2.7k digi"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
   label = "20m N"
-  dial_hz = 14095000
+  dial_hz = 14085000
   mode = "narrow"
   note = "500 Hz"
 
@@ -291,13 +291,13 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "17m Wide"
-  dial_hz = 18112000
+  dial_hz = 18122000
   mode = "wide"
-  note = "R3 2.7k"
+  note = "R3/R1 2.7k"
 
   [[bands.calling]]
   label = "17m N"
-  dial_hz = 18105000
+  dial_hz = 18102000
   mode = "narrow"
   note = "500 Hz"
 
@@ -361,13 +361,13 @@ edges_hz = [21000000, 21450000]
 
   [[bands.calling]]
   label = "15m Wide"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
-  note = "Global 2.7k digi"
+  note = "Global 15m wide calling"
 
   [[bands.calling]]
   label = "15m N"
-  dial_hz = 21095000
+  dial_hz = 21085000
   mode = "narrow"
   note = "500 Hz"
 
@@ -414,13 +414,13 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "12m Wide"
-  dial_hz = 24932000
+  dial_hz = 24942000
   mode = "wide"
-  note = "R3 2.7k"
+  note = "R3/R1 2.7k"
 
   [[bands.calling]]
   label = "12m N"
-  dial_hz = 24925000
+  dial_hz = 24923000
   mode = "narrow"
   note = "500 Hz"
 
@@ -476,9 +476,9 @@ edges_hz = [28000000, 29700000]
 
   [[bands.calling]]
   label = "10m Wide"
-  dial_hz = 28310000
+  dial_hz = 28322000
   mode = "wide"
-  note = "R3 2.7k"
+  note = "R3/R1 2.7k"
 
   [[bands.calling]]
   label = "10m N"
@@ -511,6 +511,6 @@ edges_hz = [50000000, 54000000]
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
-  note = "6m digital calling"
+  note = "6m digital calling (clear of FT8/FT4)"

@@ -648,7 +648,7 @@ impl BandplanProfile {
         self.all_calling_presets()
             .first()
             .map(|(_, c)| c.dial_hz as f64)
-            .unwrap_or(14_115_000.0)
+            .unwrap_or(14_145_000.0)
     }
 
     /// Clone this profile as a new editable custom profile with a new `id` and `name`.
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn qsy_preset_resolution_handles_wide_and_narrow_per_profile() {
         let uk = builtin_profile("uk-rsgb").unwrap();
-        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_605_000.0, CallingMode::Wide)));
+        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_635_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_581_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_055_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("40m narrow"), Some((7_044_000.0, CallingMode::Narrow)));
@@ -1109,6 +1109,50 @@ mod tests {
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("60m ch3"), Some((5_357_000.0, CallingMode::Wide)));
+        // US / R2 / unrestricted 17m and US / unrestricted 12m sit below FT8 and the ACDS subbands
+        // (18.105-18.110, 24.925-24.930 MHz). Non-US regional profiles (uk-rsgb, iaru-r1, iaru-r2,
+        // iaru-r3) allow wide data in 24.931-24.990 MHz and share 24.942 MHz above 24.931-24.940 ACDS.
+        for id in ["us-fcc", "iaru-r2", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("17m"), Some((18_095_000.0, CallingMode::Wide)), "{id} 17m");
+        }
+        for id in ["us-fcc", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_908_000.0, CallingMode::Wide)), "{id} 12m");
+        }
+        for id in ["uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_942_000.0, CallingMode::Wide)), "{id} 12m");
+        }
+        for id in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(
+                prof.resolve_calling_preset("20m"),
+                Some((14_145_000.0, CallingMode::Wide)),
+                "{id} must resolve 20m to the unified 14.145 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("15m"),
+                Some((21_165_000.0, CallingMode::Wide)),
+                "{id} must resolve 15m to the unified 21.165 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("6m"),
+                Some((50_330_000.0, CallingMode::Wide)),
+                "{id} must resolve 6m to 50.330 MHz"
+            );
+            // 160m Wide sits above the 1.840-1.843 MHz FT8 slot, not on it.
+            assert_eq!(
+                prof.resolve_calling_preset("160m"),
+                Some((1_845_000.0, CallingMode::Wide)),
+                "{id} must resolve 160m to 1.845 MHz (clear of FT8)"
+            );
+            assert_eq!(
+                prof.default_dial_hz(),
+                14_145_000.0,
+                "{id} default_dial_hz must be 14.145 MHz"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ callsign_prefixes = ["VA", "VE", "VY", "VO", "XE", "XF", "PY", "LU", "CE", "HK",
 authority = "IARU Region 2 HF Band Plan (verify national regulations; US operators use us-fcc)"
 source_url = "https://www.iaru-r2.org/en/reference/band-plans/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
 
 [rules]
@@ -34,9 +34,9 @@ edges_hz = [1800000, 2000000]
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "R2 160m calling"
+  note = "R2 160m calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"
@@ -214,9 +214,9 @@ edges_hz = [14000000, 14350000]
 
   [[bands.calling]]
   label = "20m"
-  dial_hz = 14115000
+  dial_hz = 14145000
   mode = "wide"
-  note = "R2 20m calling"
+  note = "Global 20m wide calling"
 
 [[bands]]
 band = "17m"
@@ -261,9 +261,9 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
-  note = "R2 17m calling"
+  note = "R2 17m calling (below 18.100 FT8 & 18.105–18.109 ACDS)"
 
 [[bands]]
 band = "15m"
@@ -307,9 +307,9 @@ edges_hz = [21000000, 21450000]
 
   [[bands.calling]]
   label = "15m"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
-  note = "R2/R1 15m calling"
+  note = "Global 15m wide calling"
 
 [[bands]]
 band = "12m"
@@ -354,9 +354,9 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24942000
   mode = "wide"
-  note = "R2 12m calling"
+  note = "R2 12m wide calling (all-modes above 24.931–24.940 ACDS, matches R1/RSGB/R3)"
 
 [[bands]]
 band = "10m"
@@ -439,6 +439,6 @@ edges_hz = [50000000, 54000000]
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
-  note = "6m digital calling"
+  note = "6m digital calling (clear of FT8/FT4)"

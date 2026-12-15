@@ -52,7 +52,7 @@ def test_parse_freq_input_hz() -> None:
     assert parse_freq_input_hz("7088.5 kHz") == 7_088_500.0
     assert parse_freq_input_hz("14115000") == 14_115_000.0
     assert parse_freq_input_hz("14115000Hz") == 14_115_000.0
-    assert parse_freq_input_hz("20m") == 14_115_000.0
+    assert parse_freq_input_hz("20m") == 14_145_000.0
     assert parse_freq_input_hz("40M") == 7_088_000.0
     assert parse_freq_input_hz("10m") == 28_110_000.0
 
@@ -294,8 +294,8 @@ def test_engine_and_api_server_qsy_end_to_end() -> None:
         backend.simulated_cat_freq_hz = 7_088_000.0
         engine._check_busy_context()
         r2 = cli.send_cmd({"cmd": "QSY", "freq": "20m"})
-        assert r2["ok"] is True and r2["source"] == "cat" and r2["freq_hz"] == 14_115_000.0
-        assert backend.simulated_cat_freq_hz == 14_115_000.0
+        assert r2["ok"] is True and r2["source"] == "cat" and r2["freq_hz"] == 14_145_000.0
+        assert backend.simulated_cat_freq_hz == 14_145_000.0
         assert reset_calls[0] >= 1, "QSY >= 100 Hz should reset adaptive busy-detector baseline"
 
         # 3. Refuse QSY during calibration TX
@@ -304,7 +304,7 @@ def test_engine_and_api_server_qsy_end_to_end() -> None:
             r3 = cli.qsy(28_110_000.0)
             assert r3["ok"] is False
             assert "calibrating" in r3["error"].lower() or "transmitting" in r3["error"].lower()
-            assert backend.simulated_cat_freq_hz == 14_115_000.0
+            assert backend.simulated_cat_freq_hz == 14_145_000.0
         finally:
             engine._calibrating_tx = False
 
