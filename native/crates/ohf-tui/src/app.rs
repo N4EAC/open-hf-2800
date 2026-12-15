@@ -196,22 +196,40 @@ impl SetupField {
                 let warnings = cfg.pskreporter_setup_warnings();
                 if warnings.is_empty() {
                     yes_no(cfg.pskreporter_enabled).into()
+                } else if warnings.len() == 1 {
+                    format!("{} (1 warning — see below)", yes_no(cfg.pskreporter_enabled))
                 } else {
-                    format!("{} — {}", yes_no(cfg.pskreporter_enabled), warnings.join(" "))
+                    format!(
+                        "{} ({} warnings — see below)",
+                        yes_no(cfg.pskreporter_enabled),
+                        warnings.len()
+                    )
                 }
             }
             Self::PskReporterAntenna => {
-                if cfg.pskreporter_antenna.is_empty() {
-                    "(none)".into()
+                let explicit = cfg.pskreporter_antenna.trim();
+                if !explicit.is_empty() {
+                    explicit.to_owned()
                 } else {
-                    cfg.pskreporter_antenna.clone()
+                    let eff = cfg.effective_pskreporter_antenna();
+                    if eff.is_empty() {
+                        "(none)".into()
+                    } else {
+                        format!("(fallback: {eff})")
+                    }
                 }
             }
             Self::PskReporterRig => {
-                if cfg.pskreporter_rig.is_empty() {
-                    "(none)".into()
+                let explicit = cfg.pskreporter_rig.trim();
+                if !explicit.is_empty() {
+                    explicit.to_owned()
                 } else {
-                    cfg.pskreporter_rig.clone()
+                    let eff = cfg.effective_pskreporter_rig();
+                    if eff.is_empty() {
+                        "(none)".into()
+                    } else {
+                        format!("(fallback: {eff})")
+                    }
                 }
             }
             Self::PwrDbm => cfg.pwr_dbm.to_string(),
@@ -1982,18 +2000,29 @@ mod tests {
         assert!(app.setup_dirty);
         assert!(ctrl.state.lock().unwrap().config.pskreporter_enabled);
         // Same warnings as the GUI (shared `pskreporter_setup_warnings`): no call/grid/CAT yet.
+        // Row cell stays compact (never clips warnings mid-sentence); full text renders in bottom box.
         let shown = SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config);
-        assert!(shown.starts_with("ON — "), "{shown}");
-        assert!(shown.contains("grid") && shown.contains("CAT or a manual dial frequency"), "{shown}");
+        assert_eq!(shown, "ON (3 warnings — see below)");
         {
             let mut st = ctrl.state.lock().unwrap();
             st.config.callsign = "K5PO".into();
             st.config.grid = "EM12ab".into();
-            st.config.manual_freq_hz = 14_116_000.0;
+            st.config.manual_freq_hz = 14_145_000.0;
+            st.config.qsl_ant = "40m Dipole".into();
+            st.config.qsl_rig = "IC-705".into();
         }
         assert_eq!(
             SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config),
             "ON"
+        );
+        // Active QSL fallbacks are shown instead of misleading "(none)".
+        assert_eq!(
+            SetupField::PskReporterAntenna.value_from(&ctrl.state.lock().unwrap().config),
+            "(fallback: 40m Dipole)"
+        );
+        assert_eq!(
+            SetupField::PskReporterRig.value_from(&ctrl.state.lock().unwrap().config),
+            "(fallback: IC-705)"
         );
 
         // Entering edit mode on empty Antenna/Rig starts with an empty buffer, not "(none)".

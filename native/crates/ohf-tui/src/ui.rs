@@ -847,9 +847,15 @@ fn render_queue_and_logs(
 }
 
 fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
+    let psk_warnings = st.config.pskreporter_setup_warnings();
+    let bottom_h = if psk_warnings.is_empty() {
+        4
+    } else {
+        (4 + psk_warnings.len() as u16 * 2).min(area.height.saturating_sub(6).max(4))
+    };
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(4)])
+        .constraints([Constraint::Min(6), Constraint::Length(bottom_h)])
         .split(area);
 
     let total = SetupField::ALL.len();
@@ -971,12 +977,28 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
             st.serial_ports.len()
         )
     };
-    let info = Paragraph::new(vec![Line::from(update_line), Line::from(dev_line)])
+    let mut info_lines = vec![Line::from(update_line), Line::from(dev_line)];
+    for w in &psk_warnings {
+        info_lines.push(Line::from(Span::styled(
+            format!("PSKReporter: {w}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    let info_title = if psk_warnings.is_empty() {
+        " Updates & Devices "
+    } else {
+        " Updates, Devices & Warnings "
+    };
+    let info = Paragraph::new(info_lines)
         .block(
             Block::default()
-                .title(" Updates & Devices ")
+                .title(info_title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(Style::default().fg(if psk_warnings.is_empty() {
+                    Color::DarkGray
+                } else {
+                    Color::Yellow
+                })),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(info, split[1]);

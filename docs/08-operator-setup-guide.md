@@ -310,7 +310,7 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
   - `--auto-bands <40m,20m,...>` (antenna/ATU whitelist for unattended or prompt-free cross-band coordinated CAT QSY) and `--no-qsy-auto-same-band` (require explicit approval even for same-band ≤ 25 kHz QSY proposals).
 
 ### G. Optional PSKReporter Spotting (Headless & systemd Monitors)
-- **Opt-In & Receiver-Only:** Pass `--pskreporter` along with `--callsign` and a valid 4-, 6- or 8-character (sent as 6) `--grid` (plus live CAT or `--freq-hz`) to report decoded stations and active monitor presence to PSKReporter over UDP. Reporting is off by default and never transmits on RF.
+- **Opt-In & Receiver-Only:** Pass `--pskreporter` along with `--callsign` and a valid 4-, 6-, 8- or 10-character (sent as 6) `--grid` (plus live CAT or `--freq-hz`) to report decoded stations and active monitor presence to PSKReporter over UDP. Reporting is off by default and never transmits on RF.
 - **Headless CLI Flags:**
   - `--pskreporter` (or `--no-pskreporter`) — enable/disable spotting.
   - `--pskreporter-host <HOST>` / `--pskreporter-port <PORT>` — collector address (defaults to `report.pskreporter.info:4739`).

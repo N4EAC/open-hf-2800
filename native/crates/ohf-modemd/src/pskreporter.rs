@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ohf_l2::callsign::is_anycast_dest;
 use ohf_l2::engine::NARROW_SNR_OFFSET_DB;
 use ohf_proto::amateur_band_for_freq_hz;
 use serde_json::Value as JsonValue;
 
 pub use ohf_proto::pskreporter::{
-    normalize_grid, udp_backend_blocks_live_reporting, DEFAULT_HOST, DEFAULT_PORT,
+    extract_base_call, is_valid_callsign, normalize_grid, normalized_station_callsign,
+    sanitize_text_field, udp_backend_blocks_live_reporting, DEFAULT_HOST, DEFAULT_PORT,
 };
 pub const DEFAULT_MODE: &str = "OHF2800";
 
@@ -83,6 +83,19 @@ pub const CHANNEL_CAPACITY: usize = 256;
 
 /// Max overflow datagrams sent in a single flush cycle to prevent spin loops.
 const MAX_OVERFLOW_PACKETS_PER_FLUSH: usize = 16;
+
+/// Minimum plausible RF frequency (100 kHz, safely below 2200m at 135.7 kHz).
+/// Rejects bogus audio-baseband values (e.g. 1500 Hz) if dial frequency was misreported.
+const MIN_RF_FREQ_HZ: f64 = 100_000.0;
+
+/// Maximum pending unique `(base_call, band)` spots retained while offline / awaiting flush.
+pub const PENDING_MAX_ENTRIES: usize = 512;
+/// Maximum age for an unsent pending spot before it is discarded as stale (20 minutes).
+pub const PENDING_MAX_AGE: Duration = Duration::from_secs(20 * 60);
+
+/// Refresh cached collector DNS address at least once per hour so connectionless UDP
+/// follows collector IP rotations on 24/7 headless monitors.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Maximum time `PskReporter::stop()` waits for the worker thread before detaching it.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -399,58 +412,6 @@ impl SpotCandidate {
     }
 }
 
-/// Split an amateur callsign with optional `-SSID` (`0..=15`) into `(normalized_full, base_call)`.
-/// Strips `-0` from `normalized_full`. Rejects `#TALKGROUP`, empty strings, and malformed SSIDs.
-pub fn extract_base_call(raw: &str) -> Option<(String, String)> {
-    let s = raw.trim().to_ascii_uppercase();
-    if s.is_empty() || s.starts_with('#') {
-        return None;
-    }
-    if let Some((base, ssid_s)) = s.rsplit_once('-') {
-        if base.is_empty() || ssid_s.is_empty() || !ssid_s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let ssid: u8 = ssid_s.parse().ok()?;
-        if ssid > 15 {
-            return None;
-        }
-        let normalized = if ssid == 0 {
-            base.to_owned()
-        } else {
-            format!("{base}-{ssid}")
-        };
-        return Some((normalized, base.to_owned()));
-    }
-    Some((s.clone(), s))
-}
-
-/// Check that a base callsign (without `-SSID`) looks like a real amateur callsign:
-/// 3–11 chars from the packed L1/L2 alphabet `[0-9A-Z/]`, at least one digit and one
-/// letter, no leading/trailing/double slashes, and not `CQ` or a broadcast token.
-pub fn is_valid_callsign(base_call: &str) -> bool {
-    let len = base_call.len();
-    if !(3..=11).contains(&len) {
-        return false;
-    }
-    if is_anycast_dest(base_call) || matches!(base_call, "DE" | "ID" | "TEST") {
-        return false;
-    }
-    if base_call.starts_with('/') || base_call.ends_with('/') || base_call.contains("//") {
-        return false;
-    }
-    let mut has_alpha = false;
-    let mut has_digit = false;
-    for b in base_call.bytes() {
-        match b {
-            b'A'..=b'Z' => has_alpha = true,
-            b'0'..=b'9' => has_digit = true,
-            b'/' => {}
-            _ => return false,
-        }
-    }
-    has_alpha && has_digit
-}
-
 /// Band key for deduplication (`"20m"`, `"40m"`, etc., with a MHz bucket fallback outside
 /// the standard HF/6m/4m table).
 pub fn band_for_freq_hz(freq_hz: u64) -> String {
@@ -503,7 +464,7 @@ pub fn filter_spot_json(
     }
 
     let rf_freq_f = spot.get("rf_freq_hz")?.as_f64()?;
-    if !rf_freq_f.is_finite() || rf_freq_f <= 0.0 || rf_freq_f >= 1_000_000_000_000.0 {
+    if !rf_freq_f.is_finite() || rf_freq_f < MIN_RF_FREQ_HZ || rf_freq_f >= 1_000_000_000_000.0 {
         return None;
     }
     let rf_freq_hz = rf_freq_f.round() as u64;
@@ -514,9 +475,9 @@ pub fn filter_spot_json(
     let spot_mode = spot
         .get("mode")
         .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let is_narrow = spot_mode == "OHF500";
+        .map(sanitize_text_field)
+        .unwrap_or_default();
+    let is_narrow = spot_mode.eq_ignore_ascii_case("OHF500");
 
     let snr_db = spot
         .get("snr_db")
@@ -535,11 +496,11 @@ pub fn filter_spot_json(
         .map(normalize_grid)
         .unwrap_or_default();
     let mode_clean = {
-        let ov = mode_override.trim();
+        let ov = sanitize_text_field(mode_override);
         if !ov.is_empty() {
-            ov.to_owned()
+            ov
         } else if !spot_mode.is_empty() {
-            spot_mode.to_owned()
+            spot_mode
         } else {
             DEFAULT_MODE.to_owned()
         }
@@ -568,10 +529,16 @@ struct SentEntry {
     mode: String,
 }
 
+#[derive(Debug, Clone)]
+struct PendingEntry {
+    candidate: SpotCandidate,
+    received_at: Duration,
+}
+
 /// Per-`(base_call, band)` deduplicator and best-SNR pending queue.
 #[derive(Debug, Default)]
 pub struct SpotDeduper {
-    pending: BTreeMap<DedupeKey, SpotCandidate>,
+    pending: BTreeMap<DedupeKey, PendingEntry>,
     last_sent: HashMap<DedupeKey, SentEntry>,
 }
 
@@ -584,9 +551,17 @@ impl SpotDeduper {
         self.pending.len()
     }
 
+    /// Drop pending spots older than `PENDING_MAX_AGE` so prolonged offline periods do not
+    /// grow memory unboundedly or upload hours-old spots when connectivity returns.
+    pub fn prune_stale_pending(&mut self, now_mono: Duration) {
+        self.pending
+            .retain(|_, entry| now_mono.saturating_sub(entry.received_at) < PENDING_MAX_AGE);
+    }
+
     /// Submit a filtered spot candidate. Returns `true` if accepted into the pending batch
     /// (or merged with an existing pending spot), `false` if suppressed by deduplication.
     pub fn submit(&mut self, candidate: SpotCandidate, now_mono: Duration) -> bool {
+        self.prune_stale_pending(now_mono);
         let key = (candidate.base_callsign.clone(), candidate.band.clone());
         if let Some(prev) = self.last_sent.get(&key) {
             let elapsed = now_mono.saturating_sub(prev.sent_at);
@@ -602,21 +577,39 @@ impl SpotDeduper {
 
         match self.pending.get_mut(&key) {
             Some(existing) => {
-                if candidate.snr_db > existing.snr_db {
+                if candidate.snr_db > existing.candidate.snr_db {
                     let keep_grid = if candidate.sender_locator.is_empty() {
-                        existing.sender_locator.clone()
+                        existing.candidate.sender_locator.clone()
                     } else {
                         candidate.sender_locator.clone()
                     };
-                    *existing = candidate;
-                    existing.sender_locator = keep_grid;
-                } else if existing.sender_locator.is_empty() && !candidate.sender_locator.is_empty()
+                    existing.candidate = candidate;
+                    existing.candidate.sender_locator = keep_grid;
+                    existing.received_at = now_mono;
+                } else if existing.candidate.sender_locator.is_empty()
+                    && !candidate.sender_locator.is_empty()
                 {
-                    existing.sender_locator = candidate.sender_locator;
+                    existing.candidate.sender_locator = candidate.sender_locator;
                 }
             }
             None => {
-                self.pending.insert(key, candidate);
+                if self.pending.len() >= PENDING_MAX_ENTRIES {
+                    if let Some(oldest_key) = self
+                        .pending
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.received_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.pending.remove(&oldest_key);
+                    }
+                }
+                self.pending.insert(
+                    key,
+                    PendingEntry {
+                        candidate,
+                        received_at: now_mono,
+                    },
+                );
             }
         }
         true
@@ -626,7 +619,7 @@ impl SpotDeduper {
     pub fn pending_snapshot(&self) -> Vec<(DedupeKey, SenderReport)> {
         self.pending
             .iter()
-            .map(|(k, cand)| (k.clone(), cand.to_sender_report()))
+            .map(|(k, entry)| (k.clone(), entry.candidate.to_sender_report()))
             .collect()
     }
 
@@ -657,15 +650,17 @@ trait DatagramTransport: Send {
 }
 
 struct UdpTransport {
-    socket: UdpSocket,
-    cached_target: Option<(String, u16, SocketAddr)>,
+    socket_v4: UdpSocket,
+    socket_v6: Option<UdpSocket>,
+    cached_target: Option<(String, u16, SocketAddr, Instant)>,
 }
 
 impl UdpTransport {
     fn bind() -> io::Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        let socket_v4 = UdpSocket::bind("0.0.0.0:0")?;
         Ok(Self {
-            socket,
+            socket_v4,
+            socket_v6: None,
             cached_target: None,
         })
     }
@@ -674,27 +669,26 @@ impl UdpTransport {
         if let Some(addr) = self
             .cached_target
             .as_ref()
-            .filter(|(h, p, _)| h == host && *p == port)
-            .map(|(_, _, addr)| *addr)
+            .filter(|(h, p, _, at)| h == host && *p == port && at.elapsed() < DNS_CACHE_TTL)
+            .map(|(_, _, addr, _)| *addr)
         {
             return Ok(addr);
         }
         let target = match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(v4)) => SocketAddr::from((v4, port)),
-            Ok(IpAddr::V6(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "no IPv4 address",
-                ));
-            }
+            Ok(ip) => SocketAddr::from((ip, port)),
             Err(_) => {
-                let mut addrs = (host, port).to_socket_addrs()?;
-                addrs.find(SocketAddr::is_ipv4).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address")
-                })?
+                let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+                addrs
+                    .iter()
+                    .copied()
+                    .find(SocketAddr::is_ipv4)
+                    .or_else(|| addrs.first().copied())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no IP address resolved")
+                    })?
             }
         };
-        self.cached_target = Some((host.to_owned(), port, target));
+        self.cached_target = Some((host.to_owned(), port, target, Instant::now()));
         Ok(target)
     }
 }
@@ -702,7 +696,16 @@ impl UdpTransport {
 impl DatagramTransport for UdpTransport {
     fn send_datagram(&mut self, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
         let target = self.resolve_target(host, port)?;
-        if let Err(e) = self.socket.send_to(payload, target) {
+        let res = match target {
+            SocketAddr::V4(_) => self.socket_v4.send_to(payload, target),
+            SocketAddr::V6(_) => {
+                if self.socket_v6.is_none() {
+                    self.socket_v6 = Some(UdpSocket::bind("[::]:0")?);
+                }
+                self.socket_v6.as_ref().unwrap().send_to(payload, target)
+            }
+        };
+        if let Err(e) = res {
             self.cached_target = None;
             return Err(e);
         }
@@ -743,26 +746,23 @@ impl Default for PskReporterConfig {
 
 impl PskReporterConfig {
     fn normalized_receiver(&self) -> ReceiverInfo {
-        let callsign = extract_base_call(&self.receiver_callsign)
-            .filter(|(_, base)| is_valid_callsign(base) && !base.eq_ignore_ascii_case("N0CALL"))
-            // Report the station callsign, not an L2 `-SSID` alias (see `filter_spot_json`).
-            .map(|(_, base)| base)
-            .unwrap_or_default();
+        // Report the station base callsign, not an L2 `-SSID` alias (see `filter_spot_json`).
+        let callsign = normalized_station_callsign(&self.receiver_callsign).unwrap_or_default();
         ReceiverInfo {
             callsign,
             locator: normalize_grid(&self.receiver_locator),
-            decoder_software: self.decoder_software.trim().to_owned(),
-            antenna: self.antenna.trim().to_owned(),
-            rig: self.rig.trim().to_owned(),
+            decoder_software: sanitize_text_field(&self.decoder_software),
+            antenna: sanitize_text_field(&self.antenna),
+            rig: sanitize_text_field(&self.rig),
         }
     }
 
     fn effective_host(&self) -> String {
-        let t = self.host.trim();
+        let t = sanitize_text_field(&self.host);
         if t.is_empty() {
             DEFAULT_HOST.to_owned()
         } else {
-            t.to_owned()
+            t
         }
     }
 
@@ -775,7 +775,7 @@ impl PskReporterConfig {
     }
 
     fn mode_override(&self) -> String {
-        self.mode.trim().to_owned()
+        sanitize_text_field(&self.mode)
     }
 }
 
@@ -883,6 +883,7 @@ fn flush_pending(
     if receiver.callsign.is_empty() || receiver.locator.is_empty() {
         return;
     }
+    ctx.deduper.prune_stale_pending(started_at.elapsed());
     let mut sent_datagrams = 0usize;
     let mut sent_spots = 0usize;
     for packet_idx in 0..MAX_OVERFLOW_PACKETS_PER_FLUSH {
@@ -986,10 +987,12 @@ impl PskReporter {
             eprintln!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: receiver callsign \"{local_callsign}\" is not a valid station callsign."
             );
+            return None;
         } else if receiver.callsign.is_empty() || receiver.locator.is_empty() {
             eprintln!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: set both callsign and valid Maidenhead grid to send reports."
             );
+            return None;
         }
 
         let mut transport = match transport_factory() {
@@ -1013,7 +1016,7 @@ impl PskReporter {
             .name("ohf-pskreporter".into())
             .spawn(move || {
                 let mut rng = SimpleRng::from_os_entropy();
-                let mut encoder = SessionEncoder::new(rng.next_u32());
+                let mut encoder = SessionEncoder::new(rng.next_u32().max(1));
                 let mut deduper = SpotDeduper::new();
                 let started_at = Instant::now();
                 let mut next_flush =
@@ -1078,8 +1081,10 @@ impl PskReporter {
                 // Stopping (Save & Start / Restart Modem, SIGTERM): send what is still pending
                 // instead of dropping up to one flush interval (5–6 min) of decodes. The
                 // bounded `stop()` wait detaches us if DNS or the send hangs.
-                while let Ok(ReporterMsg::Spot(cand)) = rx.try_recv() {
-                    deduper.submit(cand, started_at.elapsed());
+                while let Ok(msg) = rx.try_recv() {
+                    if let ReporterMsg::Spot(cand) = msg {
+                        deduper.submit(cand, started_at.elapsed());
+                    }
                 }
                 if deduper.pending_len() > 0 {
                     flush_pending(
@@ -1187,6 +1192,12 @@ pub(crate) mod tests_support {
     }
 
     pub(crate) fn start_mock_reporter() -> (PskReporter, CapturedPackets) {
+        start_mock_reporter_with_hdr_only(false)
+    }
+
+    pub(crate) fn start_mock_reporter_with_hdr_only(
+        include_hdr_only: bool,
+    ) -> (PskReporter, CapturedPackets) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_c = Arc::clone(&sent);
         let cfg = PskReporterConfig {
@@ -1199,7 +1210,7 @@ pub(crate) mod tests_support {
             decoder_software: "open-hf-2800 test".into(),
             antenna: "Dipole".into(),
             rig: "Flex 6400".into(),
-            include_hdr_only: false,
+            include_hdr_only,
         };
         let rep = PskReporter::start_with_transport(
             cfg,
@@ -1209,6 +1220,22 @@ pub(crate) mod tests_support {
         )
         .expect("mock reporter starts");
         (rep, sent)
+    }
+
+    pub(crate) fn packet_has_sender_data(bytes: &[u8]) -> bool {
+        let mut off = 16usize;
+        while off + 4 <= bytes.len() {
+            let set_id = u16::from_be_bytes([bytes[off], bytes[off + 1]]);
+            let set_len = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
+            if set_len < 4 || off + set_len > bytes.len() {
+                return false;
+            }
+            if set_id == SENDER_TEMPLATE_ID {
+                return true;
+            }
+            off += set_len;
+        }
+        false
     }
 }
 
@@ -1754,39 +1781,32 @@ mod tests {
         });
         reporter.submit_spot_json(&spot, false);
 
-        let before = sent.lock().unwrap().len();
         let deadline2 = Instant::now() + Duration::from_secs(2);
-        while sent.lock().unwrap().len() <= before && Instant::now() < deadline2 {
+        while !sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, b)| tests_support::packet_has_sender_data(b))
+            && Instant::now() < deadline2
+        {
             thread::sleep(Duration::from_millis(15));
         }
         reporter.stop();
 
         let packets = sent.lock().unwrap();
-        assert!(packets.len() > before);
         assert!(packets.iter().all(|(h, p, _)| h == "127.0.0.1" && *p == 14739));
-        // At least one packet contains our SENDER_TEMPLATE_ID data set header
-        let has_sender_data = packets.iter().any(|(_, _, bytes)| {
-            let mut off = 16usize;
-            while off + 4 <= bytes.len() {
-                let set_id = u16::from_be_bytes([bytes[off], bytes[off + 1]]);
-                let set_len = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
-                if set_len < 4 || off + set_len > bytes.len() {
-                    return false;
-                }
-                if set_id == SENDER_TEMPLATE_ID {
-                    return true;
-                }
-                off += set_len;
-            }
-            false
-        });
-        assert!(has_sender_data, "submitted spot should produce a sender data set");
+        assert!(
+            packets
+                .iter()
+                .any(|(_, _, bytes)| tests_support::packet_has_sender_data(bytes)),
+            "submitted spot should produce a sender data set"
+        );
     }
 
     #[test]
     fn enabled_worker_pauses_when_grid_is_missing() {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let sent_c = Arc::clone(&sent);
+        let bound = Arc::new(AtomicBool::new(false));
+        let bound_c = Arc::clone(&bound);
         let cfg = PskReporterConfig {
             enabled: true,
             receiver_callsign: "K5PO".into(),
@@ -1797,15 +1817,20 @@ mod tests {
             cfg,
             Duration::from_millis(20),
             0,
-            move || Ok(Box::new(CaptureTransport { sent: sent_c })),
-        )
-        .expect("starts paused");
-
-        thread::sleep(Duration::from_millis(80));
-        reporter.stop();
+            move || {
+                bound_c.store(true, Ordering::SeqCst);
+                Ok(Box::new(CaptureTransport {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                }))
+            },
+        );
         assert!(
-            sent.lock().unwrap().is_empty(),
-            "missing receiver locator must pause reporting"
+            reporter.is_none(),
+            "missing receiver locator must pause without spawning worker"
+        );
+        assert!(
+            !bound.load(Ordering::SeqCst),
+            "paused reporter must not bind a UDP socket"
         );
     }
 
@@ -1832,8 +1857,8 @@ mod tests {
     #[test]
     fn receiver_callsign_validation_pauses_placeholder_and_invalid_and_allows_valid() {
         for bad_call in ["N0CALL", "n0call", "N0CALL-1", "12345", "NOPE"] {
-            let sent = Arc::new(Mutex::new(Vec::new()));
-            let sent_c = Arc::clone(&sent);
+            let bound = Arc::new(AtomicBool::new(false));
+            let bound_c = Arc::clone(&bound);
             let cfg = PskReporterConfig {
                 enabled: true,
                 host: "127.0.0.1".into(),
@@ -1850,15 +1875,20 @@ mod tests {
                 cfg,
                 Duration::from_millis(20),
                 0,
-                move || Ok(Box::new(CaptureTransport { sent: sent_c })),
-            )
-            .expect("starts paused");
-
-            thread::sleep(Duration::from_millis(80));
-            reporter.stop();
+                move || {
+                    bound_c.store(true, Ordering::SeqCst);
+                    Ok(Box::new(CaptureTransport {
+                        sent: Arc::new(Mutex::new(Vec::new())),
+                    }))
+                },
+            );
             assert!(
-                sent.lock().unwrap().is_empty(),
-                "invalid receiver callsign {bad_call} must pause reporting"
+                reporter.is_none(),
+                "invalid receiver callsign {bad_call} must pause without spawning worker"
+            );
+            assert!(
+                !bound.load(Ordering::SeqCst),
+                "invalid receiver callsign {bad_call} must not bind a UDP socket"
             );
         }
 
@@ -1910,7 +1940,7 @@ mod tests {
             .expect("first send");
         let expected: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert_eq!(
-            transport.cached_target.as_ref().map(|(_, _, a)| *a),
+            transport.cached_target.as_ref().map(|(_, _, a, _)| *a),
             Some(expected)
         );
 
@@ -1918,8 +1948,21 @@ mod tests {
             .send_datagram("127.0.0.1", port, b"second")
             .expect("second send reuses cache");
         assert_eq!(
-            transport.cached_target.as_ref().map(|(_, _, a)| *a),
+            transport.cached_target.as_ref().map(|(_, _, a, _)| *a),
             Some(expected)
+        );
+
+        // Expired DNS cache refreshes cleanly on next send.
+        if let Some(entry) = transport.cached_target.as_mut() {
+            entry.3 = Instant::now() - DNS_CACHE_TTL - Duration::from_secs(1);
+        }
+        let refreshed = transport.resolve_target("127.0.0.1", port).expect("refresh");
+        assert_eq!(refreshed, expected);
+        assert!(
+            transport
+                .cached_target
+                .as_ref()
+                .is_some_and(|(_, _, _, at)| at.elapsed() < Duration::from_secs(5))
         );
 
         let mut buf = [0u8; 16];
@@ -1927,6 +1970,17 @@ mod tests {
         assert_eq!(&buf[..n1], b"first");
         let (n2, _) = receiver.recv_from(&mut buf).expect("recv second");
         assert_eq!(&buf[..n2], b"second");
+
+        // IPv6 loopback (::1) works when the host has an IPv6 loopback interface.
+        if let Ok(rx6) = UdpSocket::bind("[::1]:0") {
+            let port6 = rx6.local_addr().unwrap().port();
+            rx6.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            transport
+                .send_datagram("::1", port6, b"ipv6-ok")
+                .expect("IPv6 loopback send");
+            let (n6, _) = rx6.recv_from(&mut buf).expect("recv IPv6");
+            assert_eq!(&buf[..n6], b"ipv6-ok");
+        }
     }
 
     #[test]
@@ -2027,5 +2081,85 @@ mod tests {
         let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
         assert!(has(b"NT7S"), "spot must be in the final datagram");
         assert!(!has(b"NT7S-7"), "SSID must not be reported");
+    }
+
+    #[test]
+    fn filter_rejects_n0call_sender_and_sub_lf_freq_and_handles_compound_ssid() {
+        // Placeholder N0CALL must never be spotted as a sender either.
+        for bad_src in ["N0CALL", "n0call-7", "N0CALL-0"] {
+            let spot = json!({
+                "src": bad_src,
+                "rf_freq_hz": 14_145_000.0,
+                "snr_db": 5.0,
+                "mode": "OHF2800",
+            });
+            assert!(
+                filter_spot_json(&spot, "K5PO", "", false, 1_770_000_000).is_none(),
+                "{bad_src} sender must be rejected"
+            );
+        }
+
+        // Bogus baseband/audio frequency (< 100 kHz) must be rejected; 2200m (136 kHz) passes.
+        let audio_spot = json!({
+            "src": "NT7S",
+            "rf_freq_hz": 1_500.0,
+            "snr_db": 5.0,
+        });
+        assert!(filter_spot_json(&audio_spot, "K5PO", "", false, 1_770_000_000).is_none());
+        let lf_spot = json!({
+            "src": "NT7S",
+            "rf_freq_hz": 136_000.0,
+            "snr_db": 5.0,
+        });
+        assert!(filter_spot_json(&lf_spot, "K5PO", "", false, 1_770_000_000).is_some());
+
+        // Compound callsign with SSID strips SSID while keeping slash prefix/suffix.
+        let compound = json!({
+            "src": "VE3/W1AW/P-7",
+            "rf_freq_hz": 14_145_000.0,
+            "snr_db": 10.0,
+            "mode": "ohf500",
+        });
+        let cand = filter_spot_json(&compound, "K5PO", "", false, 1_770_000_000)
+            .expect("compound callsign passes");
+        assert_eq!(cand.sender_callsign, "VE3/W1AW/P");
+        assert_eq!(cand.snr_db, 2); // 10.0 - 7.8 = 2.2 -> 2
+    }
+
+    #[test]
+    fn deduper_prunes_stale_pending_spots_and_caps_pending_queue() {
+        let mut deduper = SpotDeduper::new();
+        let make_cand = |idx: usize| SpotCandidate {
+            sender_callsign: format!("K{idx}TST"),
+            base_callsign: format!("K{idx}TST"),
+            rf_freq_hz: 14_145_000,
+            band: "20m".into(),
+            snr_db: 5,
+            mode: "OHF2800".into(),
+            sender_locator: String::new(),
+            flow_start_secs: 1_770_000_000,
+        };
+
+        // Pending spot older than PENDING_MAX_AGE is pruned cleanly.
+        assert!(deduper.submit(make_cand(1), Duration::from_secs(10)));
+        assert_eq!(deduper.pending_len(), 1);
+        deduper.prune_stale_pending(Duration::from_secs(10) + PENDING_MAX_AGE + Duration::from_secs(1));
+        assert_eq!(deduper.pending_len(), 0);
+
+        // Queue length never exceeds PENDING_MAX_ENTRIES and evicts the oldest entry.
+        for i in 0..(PENDING_MAX_ENTRIES + 25) {
+            assert!(deduper.submit(make_cand(i), Duration::from_secs(100 + i as u64)));
+        }
+        assert_eq!(deduper.pending_len(), PENDING_MAX_ENTRIES);
+        let keys: Vec<String> = deduper
+            .pending_snapshot()
+            .into_iter()
+            .map(|((call, _), _)| call)
+            .collect();
+        assert!(!keys.contains(&"K0TST".to_owned()), "oldest entry must be evicted");
+        assert!(
+            keys.contains(&format!("K{}TST", PENDING_MAX_ENTRIES + 24)),
+            "newest entry must be retained"
+        );
     }
 }

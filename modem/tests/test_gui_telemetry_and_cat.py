@@ -713,8 +713,6 @@ def test_tnc_inbound_burst_pending_and_cancelpending_for_bpq_scanners() -> None:
         eng_a.stop()
         eng_b.stop()
 
-
-
 def test_python_daemon_accepts_supervisor_pskreporter_flags():
     """PR #66: `build_daemon_args` passes these when PSKReporter is enabled; the Python
     reference daemon must parse them (and ignore spotting) instead of exiting on startup."""
@@ -722,20 +720,22 @@ def test_python_daemon_accepts_supervisor_pskreporter_flags():
         [
             "--callsign", "K5PO",
             "--pskreporter",
-            "--pskreporter-host", "report.pskreporter.info",
-            "--pskreporter-port", "4739",
-            "--pskreporter-mode", "OHF2800",
-            "--pskreporter-antenna", "40/20m Dipole",
-            "--pskreporter-rig", "IC-7300",
+            "--pskreporter-host=report.pskreporter.info",
+            "--pskreporter-port=4739",
+            "--pskreporter-mode=OHF2800",
+            "--pskreporter-antenna=-3 dB loop",
+            "--pskreporter-rig=IC-7300",
             "--pskreporter-include-hdr-only",
         ]
     )
     assert args.pskreporter is True
     assert args.pskreporter_port == 4739
-    assert args.pskreporter_antenna == "40/20m Dipole"
+    assert args.pskreporter_antenna == "-3 dB loop"
     assert args.pskreporter_include_hdr_only is True
     assert build_daemon_parser().parse_args(["--pskreporter", "--no-pskreporter"]).pskreporter is False
+    assert build_daemon_parser().parse_args(["--no-pskreporter", "--pskreporter"]).pskreporter is True
     assert build_daemon_parser().parse_args([]).pskreporter is False
+
 
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()

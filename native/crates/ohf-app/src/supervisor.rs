@@ -417,10 +417,11 @@ fn with_resolvable_profile(
 use ohf_proto::pskreporter::udp_backend_blocks_live_reporting as udp_backend_blocks_live_pskreporter;
 
 fn pskreporter_udp_skip_notice(cfg: &ClientConfig) -> Option<String> {
+    let host = cfg.effective_pskreporter_host();
     if cfg.pskreporter_enabled
         && udp_backend_blocks_live_pskreporter(
             &cfg.audio_backend,
-            cfg.effective_pskreporter_host(),
+            &host,
             cfg.effective_pskreporter_port(),
         )
     {
@@ -494,7 +495,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push("--beacon-interval".into());
         args.push(format!("{:.0}", cfg.beacon_interval_sec));
     }
-    if !cfg.uses_cat_dial_freq() && cfg.manual_freq_hz > 0.0 {
+    if !cfg.uses_cat_dial_freq() && cfg.manual_freq_hz.is_finite() && cfg.manual_freq_hz > 0.0 {
         args.push("--freq-hz".into());
         args.push(format!("{:.0}", cfg.manual_freq_hz));
     }
@@ -573,32 +574,32 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push("--save-failed-wavs".into());
         }
     }
+    let psk_host = cfg.effective_pskreporter_host();
     if cfg.pskreporter_enabled
         && !udp_backend_blocks_live_pskreporter(
             &cfg.audio_backend,
-            cfg.effective_pskreporter_host(),
+            &psk_host,
             cfg.effective_pskreporter_port(),
         )
     {
         args.push("--pskreporter".into());
-        args.push("--pskreporter-host".into());
-        args.push(cfg.effective_pskreporter_host().into());
-        args.push("--pskreporter-port".into());
-        args.push(cfg.effective_pskreporter_port().to_string());
-        let mode = cfg.pskreporter_mode.trim();
+        // Pass `--flag=value` so hyphen-leading text (e.g. `-3 dB loop`) is never parsed as a CLI option.
+        args.push(format!("--pskreporter-host={psk_host}"));
+        args.push(format!(
+            "--pskreporter-port={}",
+            cfg.effective_pskreporter_port()
+        ));
+        let mode = cfg.effective_pskreporter_mode();
         if !mode.is_empty() {
-            args.push("--pskreporter-mode".into());
-            args.push(mode.into());
+            args.push(format!("--pskreporter-mode={mode}"));
         }
         let ant = cfg.effective_pskreporter_antenna();
         if !ant.is_empty() {
-            args.push("--pskreporter-antenna".into());
-            args.push(ant.into());
+            args.push(format!("--pskreporter-antenna={ant}"));
         }
         let rig = cfg.effective_pskreporter_rig();
         if !rig.is_empty() {
-            args.push("--pskreporter-rig".into());
-            args.push(rig.into());
+            args.push(format!("--pskreporter-rig={rig}"));
         }
         if cfg.pskreporter_include_hdr_only {
             args.push("--pskreporter-include-hdr-only".into());
@@ -1188,26 +1189,27 @@ mod tests {
         cfg.qsl_rig = "IC-7300".into();
         let args = build_daemon_args(&cfg, None);
         assert!(args.iter().any(|a| a == "--pskreporter"));
-        assert!(args.windows(2).any(|w| w == ["--pskreporter-host", "report.pskreporter.info"]));
-        assert!(args.windows(2).any(|w| w == ["--pskreporter-port", "4739"]));
-        assert!(!args.iter().any(|a| a == "--pskreporter-mode"));
-        assert!(args.windows(2).any(|w| w == ["--pskreporter-antenna", "40/20m Dipole"]));
-        assert!(args.windows(2).any(|w| w == ["--pskreporter-rig", "IC-7300"]));
+        assert!(args.iter().any(|a| a == "--pskreporter-host=report.pskreporter.info"));
+        assert!(args.iter().any(|a| a == "--pskreporter-port=4739"));
+        assert!(!args.iter().any(|a| a.starts_with("--pskreporter-mode")));
+        assert!(args.iter().any(|a| a == "--pskreporter-antenna=40/20m Dipole"));
+        assert!(args.iter().any(|a| a == "--pskreporter-rig=IC-7300"));
         assert!(!args.iter().any(|a| a == "--pskreporter-include-hdr-only"));
 
-        // Explicit antenna/rig/host/port/mode and include_hdr_only override defaults & QSL fallbacks
-        cfg.pskreporter_antenna = "Hexbeam".into();
+        // Explicit antenna/rig/host/port/mode and include_hdr_only override defaults & QSL fallbacks,
+        // and hyphen-leading / control-char text is sanitized and passed safely via `--flag=value`.
+        cfg.pskreporter_antenna = "-3 dB\r\nloop\0".into();
         cfg.pskreporter_rig = "Flex 6400".into();
         cfg.pskreporter_host = "127.0.0.1".into();
         cfg.pskreporter_port = 14739;
         cfg.pskreporter_mode = "OHF2800".into();
         cfg.pskreporter_include_hdr_only = true;
         let args2 = build_daemon_args(&cfg, None);
-        assert!(args2.windows(2).any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
-        assert!(args2.windows(2).any(|w| w == ["--pskreporter-port", "14739"]));
-        assert!(args2.windows(2).any(|w| w == ["--pskreporter-mode", "OHF2800"]));
-        assert!(args2.windows(2).any(|w| w == ["--pskreporter-antenna", "Hexbeam"]));
-        assert!(args2.windows(2).any(|w| w == ["--pskreporter-rig", "Flex 6400"]));
+        assert!(args2.iter().any(|a| a == "--pskreporter-host=127.0.0.1"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-port=14739"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-mode=OHF2800"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-antenna=-3 dB  loop"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-rig=Flex 6400"));
         assert!(args2.iter().any(|a| a == "--pskreporter-include-hdr-only"));
     }
 
@@ -1228,8 +1230,8 @@ mod tests {
         let loopback_args = build_daemon_args(&cfg, None);
         assert!(loopback_args.iter().any(|a| a == "--pskreporter"));
         assert!(loopback_args
-            .windows(2)
-            .any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
+            .iter()
+            .any(|a| a == "--pskreporter-host=127.0.0.1"));
     }
 
     #[test]

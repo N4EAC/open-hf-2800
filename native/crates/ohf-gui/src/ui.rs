@@ -2956,19 +2956,20 @@ impl OhfGuiApp {
 
                     ui.label("PSKReporter:");
                     ui.vertical(|ui| {
+                        let psk_hover =
+                            "Off by default. Changes apply on Save & Start / Restart Modem (Managed Local mode).";
                         ui.checkbox(
                             &mut cfg.pskreporter_enabled,
                             "Report stations I decode to PSKReporter (and show this station as a monitor)",
                         )
-                        .on_hover_text(
-                            "Off by default. Changes apply on Save & Start / Restart Modem.",
-                        );
+                        .on_hover_text(psk_hover);
+                        let psk_target_host = cfg.effective_pskreporter_host();
                         ui.label(
-                            RichText::new(
+                            RichText::new(format!(
                                 "Opt-in. When enabled, sends your callsign, grid square, optional antenna/rig, \
-                                 and decoded spots (callsign, frequency, SNR, mode) to report.pskreporter.info via UDP. \
-                                 Nothing is sent while unchecked.",
-                            )
+                                 and decoded spots (callsign, frequency, SNR, mode) to {psk_target_host} via UDP. \
+                                 Nothing is sent while unchecked. Changes apply on Save & Start / Restart Modem."
+                            ))
                             .size(11.0)
                             .color(Color32::from_rgb(165, 178, 195)),
                         );
@@ -2983,7 +2984,8 @@ impl OhfGuiApp {
                                 egui::TextEdit::singleline(&mut cfg.pskreporter_antenna)
                                     .desired_width(260.0)
                                     .hint_text(ant_hint),
-                            );
+                            )
+                            .on_hover_text(psk_hover);
                         });
                         ui.horizontal(|ui| {
                             ui.label("Rig (optional):");
@@ -2998,7 +3000,8 @@ impl OhfGuiApp {
                                 egui::TextEdit::singleline(&mut cfg.pskreporter_rig)
                                     .desired_width(260.0)
                                     .hint_text(rig_hint),
-                            );
+                            )
+                            .on_hover_text(psk_hover);
                         });
                         for warning in cfg.pskreporter_setup_warnings() {
                             ui.label(

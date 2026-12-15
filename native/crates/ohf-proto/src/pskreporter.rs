@@ -61,6 +61,81 @@ pub fn normalize_grid(raw: &str) -> String {
     out
 }
 
+/// Split an amateur callsign with optional `-SSID` (`0..=15`) into `(normalized_full, base_call)`.
+/// Strips `-0` from `normalized_full`. Rejects `#TALKGROUP`, empty strings, and malformed SSIDs.
+pub fn extract_base_call(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some((base, ssid_s)) = s.rsplit_once('-') {
+        if base.is_empty() || ssid_s.is_empty() || !ssid_s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ssid: u8 = ssid_s.parse().ok()?;
+        if ssid > 15 {
+            return None;
+        }
+        let normalized = if ssid == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}-{ssid}")
+        };
+        return Some((normalized, base.to_owned()));
+    }
+    Some((s.clone(), s))
+}
+
+/// Check that a base callsign (without `-SSID`) looks like a real amateur station callsign:
+/// 3–11 chars from `[0-9A-Z/]`, at least one digit and one letter, no leading/trailing/double
+/// slashes, and not the default placeholder `N0CALL`.
+pub fn is_valid_callsign(base_call: &str) -> bool {
+    let len = base_call.len();
+    if !(3..=11).contains(&len) {
+        return false;
+    }
+    if base_call.eq_ignore_ascii_case("N0CALL") {
+        return false;
+    }
+    if base_call.starts_with('/') || base_call.ends_with('/') || base_call.contains("//") {
+        return false;
+    }
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    for b in base_call.bytes() {
+        match b {
+            b'A'..=b'Z' => has_alpha = true,
+            b'0'..=b'9' => has_digit = true,
+            b'/' => {}
+            _ => return false,
+        }
+    }
+    has_alpha && has_digit
+}
+
+/// Return the normalized base callsign (without `-SSID`) if `raw` is a valid station callsign
+/// for PSKReporter reporting (rejecting `N0CALL`, `N0CALL-7`, `CQ`, `TEST`, `#TALKGROUP`, etc.).
+pub fn normalized_station_callsign(raw: &str) -> Option<String> {
+    extract_base_call(raw)
+        .filter(|(_, base)| is_valid_callsign(base))
+        .map(|(_, base)| base)
+}
+
+/// Sanitize a free-form PSKReporter metadata field (antenna, rig, mode, host) for CLI args,
+/// logs, and IPFIX strings: map CR/LF/TAB to spaces, drop remaining control characters
+/// (including NUL), and trim surrounding whitespace.
+pub fn sanitize_text_field(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +163,41 @@ mod tests {
         for bad in ["", "CN8", "CN85a", "SN85", "CN85zz", "CN85ab1", "CN85abXY", "CN85ab12z", "CN85ab12ZZ"] {
             assert_eq!(normalize_grid(bad), "", "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn station_callsign_validation_strips_ssid_and_rejects_placeholders() {
+        assert_eq!(normalized_station_callsign("nt7s-7").as_deref(), Some("NT7S"));
+        assert_eq!(normalized_station_callsign("VE3/W1AW/P-1").as_deref(), Some("VE3/W1AW/P"));
+        assert_eq!(normalized_station_callsign("W1AW/7-0").as_deref(), Some("W1AW/7"));
+        for bad in [
+            "",
+            "N0CALL",
+            "n0call-7",
+            "N0CALL-0",
+            "CQ",
+            "TEST",
+            "ALL",
+            "#PNWNET",
+            "AB",
+            "1234",
+            "K5PO-99",
+            "NT7S/P/",
+            "/NT7S",
+        ] {
+            assert_eq!(
+                normalized_station_callsign(bad),
+                None,
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_text_field_strips_control_chars_and_preserves_hyphens() {
+        assert_eq!(
+            sanitize_text_field("  -3 dB\r\nloop\t\0ant\x1b  "),
+            "-3 dB  loop ant"
+        );
     }
 }

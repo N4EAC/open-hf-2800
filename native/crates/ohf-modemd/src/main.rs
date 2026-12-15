@@ -1231,20 +1231,11 @@ fn main() -> ExitCode {
     };
 
     let pskreporter: Option<Arc<PskReporter>> = if cli.pskreporter && !cli.no_pskreporter {
-        let psk_host = {
-            let t = cli.pskreporter_host.trim();
-            if t.is_empty() {
-                crate::pskreporter::DEFAULT_HOST
-            } else {
-                t
-            }
-        };
-        let psk_port = if cli.pskreporter_port > 0 {
-            cli.pskreporter_port
-        } else {
-            crate::pskreporter::DEFAULT_PORT
-        };
-        if udp_backend_blocks_live_reporting(&cli.backend, psk_host, psk_port) {
+        if udp_backend_blocks_live_reporting(
+            &cli.backend,
+            &cli.pskreporter_host,
+            cli.pskreporter_port,
+        ) {
             eprintln!(
                 "[ohf-modemd] PSKReporter: skipped because --backend udp is a simulated link; live reporting to report.pskreporter.info is disabled (use a loopback or custom test host to test)"
             );
@@ -1512,6 +1503,17 @@ mod tests {
         let overridden_on =
             Cli::try_parse_from(["ohf-modemd", "--no-pskreporter", "--pskreporter"]).unwrap();
         assert!(overridden_on.pskreporter && !overridden_on.no_pskreporter);
+
+        // Hyphen-leading antenna/rig values work cleanly when passed via `--flag=value`.
+        let hyphen_cli = Cli::try_parse_from([
+            "ohf-modemd",
+            "--pskreporter",
+            "--pskreporter-antenna=-3 dB loop",
+            "--pskreporter-rig=--custom rig",
+        ])
+        .unwrap();
+        assert_eq!(hyphen_cli.pskreporter_antenna, "-3 dB loop");
+        assert_eq!(hyphen_cli.pskreporter_rig, "--custom rig");
     }
 
     #[test]
@@ -1549,7 +1551,7 @@ mod tests {
         let spot = json!({
             "rx_call": "K5PO",
             "src": "NT7S",
-            "rf_freq_hz": 14_116_500.0,
+            "rf_freq_hz": 14_145_000.0,
             "snr_db": 8.0,
             "tx_grid": "CN85",
         });
@@ -1564,14 +1566,129 @@ mod tests {
             &[spot],
             "existing SPOT_RX callback must still receive the spot"
         );
+        let has_nt7s_sender_pkt = || {
+            sent.lock().unwrap().iter().any(|(_, _, b)| {
+                crate::pskreporter::tests_support::packet_has_sender_data(b)
+                    && b.windows(4).any(|w| w == b"NT7S")
+            })
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while sent.lock().unwrap().is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        while !has_nt7s_sender_pkt() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
         }
         psk.stop();
         assert!(
-            !sent.lock().unwrap().is_empty(),
-            "PSKReporter worker should have received and encoded the spot"
+            has_nt7s_sender_pkt(),
+            "PSKReporter worker should have encoded a sender data record for NT7S"
+        );
+    }
+
+    #[test]
+    fn pskreporter_include_hdr_only_wires_burst_telemetry_without_double_spotting() {
+        use std::sync::{Arc, Mutex};
+        use ohf_l2::{EngineConfig, L2RigBackend, OpenHFLinkEngine, SimChannelHub};
+        use ohf_phy::HarqRxResult;
+        use serde_json::{json, Value as JsonValue};
+
+        let hub = SimChannelHub::new();
+        let sim = hub.attach("K5PO");
+        let backend: Arc<dyn L2RigBackend> = sim;
+        let engine = OpenHFLinkEngine::new(
+            EngineConfig::new("K5PO"),
+            Arc::clone(&backend),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let forwarded_telem: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
+        let fwd_c = Arc::clone(&forwarded_telem);
+        engine.update_callbacks(|cbs| {
+            cbs.on_burst_telemetry = Some(Arc::new(move |_rx, spot| {
+                fwd_c.lock().unwrap().push(spot);
+            }));
+        });
+
+        let (psk, sent) =
+            crate::pskreporter::tests_support::start_mock_reporter_with_hdr_only(true);
+        let psk = Arc::new(psk);
+        super::attach_pskreporter_callbacks(&engine, &backend, &psk);
+
+        let mut cb = None;
+        engine.update_callbacks(|cbs| {
+            cb = cbs.on_burst_telemetry.clone();
+        });
+        let cb = cb.expect("on_burst_telemetry must be wired when include_hdr_only=true");
+
+        let rx_dummy = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: false,
+            header: None,
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 1,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 2.0,
+            evm_db: -10.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 1.0,
+            est_doppler_hz: 0.0,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.0,
+            blanked_fraction: 0.0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+
+        // Non-HDR_ONLY bursts must still reach the existing telemetry handler, but NOT be submitted
+        // via on_burst_telemetry (they go through on_spot_rx instead).
+        let data_burst = json!({
+            "ftype": "DATA",
+            "src": "W7AW",
+            "rf_freq_hz": 14_145_000.0,
+            "snr_db": 8.0,
+        });
+        // HDR_ONLY bursts must reach both the existing telemetry handler AND PSKReporter.
+        let hdr_burst = json!({
+            "ftype": "HDR_ONLY",
+            "src": "K7HDR",
+            "rf_freq_hz": 14_145_000.0,
+            "snr_db": 1.0,
+        });
+        cb(rx_dummy.clone(), data_burst.clone());
+        cb(rx_dummy, hdr_burst.clone());
+
+        assert_eq!(
+            forwarded_telem.lock().unwrap().as_slice(),
+            &[data_burst, hdr_burst],
+            "existing on_burst_telemetry handler must still receive every burst"
+        );
+
+        let has_call = |call: &[u8]| {
+            sent.lock().unwrap().iter().any(|(_, _, b)| {
+                crate::pskreporter::tests_support::packet_has_sender_data(b)
+                    && b.windows(call.len()).any(|w| w == call)
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !has_call(b"K7HDR") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        psk.stop();
+
+        assert!(has_call(b"K7HDR"), "HDR_ONLY burst should be reported");
+        assert!(
+            !has_call(b"W7AW"),
+            "DATA burst must not be double-submitted via on_burst_telemetry"
         );
     }
 }
