@@ -187,6 +187,9 @@ pub struct ClientConfig {
     pub winlink_enabled: bool,
     pub winlink_ctrl_port: u16,
     pub winlink_data_port: u16,
+    /// Optional advertised VARA HF version override for the TNC `VERSION` reply (blank = built-in default `4.9.3`).
+    #[serde(default)]
+    pub tnc_vara_version: String,
     pub kiss_enabled: bool,
     pub kiss_port: u16,
     pub rx_dir: String,
@@ -284,6 +287,7 @@ impl Default for ClientConfig {
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
+            tnc_vara_version: String::new(),
             kiss_enabled: false,
             kiss_port: DEFAULT_KISS_PORT,
             rx_dir: base_data.join("inbox").to_string_lossy().into_owned(),
