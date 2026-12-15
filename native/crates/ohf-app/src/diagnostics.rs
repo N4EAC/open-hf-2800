@@ -434,15 +434,41 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
         .map(|e| format!("tx_check {e:.1} dB"))
         .unwrap_or_default();
     let band_mode = format!("{} {}", input.band_power.trim(), tx_evm).trim().to_owned();
+    let summary = input.summary.trim();
 
-    format!(
-        "https://github.com/NT7S/open-hf-2800/issues/new?template={}&version={}&rig={}&band_mode={}&summary={}",
-        percent_encode(tmpl),
-        percent_encode(&ver),
-        percent_encode(rig.trim()),
-        percent_encode(&band_mode),
-        percent_encode(input.summary.trim()),
-    )
+    match input.kind {
+        // .github/ISSUE_TEMPLATE/bug_report.yml: summary, rig, os, version, band_mode, repro
+        ReportKind::Bug => format!(
+            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&version={}&rig={}&band_mode={}&summary={}",
+            percent_encode(tmpl),
+            percent_encode(&ver),
+            percent_encode(rig.trim()),
+            percent_encode(&band_mode),
+            percent_encode(summary),
+        ),
+        // .github/ISSUE_TEMPLATE/feature_request.yml: area, problem, proposal
+        ReportKind::Enhancement => format!(
+            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&problem={}",
+            percent_encode(tmpl),
+            percent_encode(summary),
+        ),
+        // .github/ISSUE_TEMPLATE/trial_report.yml: rig, path, metrics, os, notes
+        ReportKind::TrialReport => {
+            let notes = if summary.is_empty() {
+                ver.clone()
+            } else {
+                format!("{summary}\n\n({ver})")
+            };
+            format!(
+                "https://github.com/NT7S/open-hf-2800/issues/new?template={}&rig={}&path={}&metrics={}&notes={}",
+                percent_encode(tmpl),
+                percent_encode(rig.trim()),
+                percent_encode(input.band_power.trim()),
+                percent_encode(&tx_evm),
+                percent_encode(&notes),
+            )
+        }
+    }
 }
 
 pub fn build_mailto_url(

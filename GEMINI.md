@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after implementing Issue #63 (Linux PipeWire / WirePlumber device selection + persistent TX output stream for `pavucontrol`) on `feat/v0.5.2-pipewire-audio`.
+Last updated 2026-12-15, after Gemini's uncommitted fixes for Issue #70 (auto-narrow gear sync in GUI & TUI) and Issue #72 (GitHub Issue URL template field mapping for Enhancement & Field Trial reports) on `fix/v0.5.2-auto-narrow-and-issue-url`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -439,6 +439,21 @@ Implemented on `feat/v0.5.2-pipewire-audio` off `main` (`45f2692`):
 - **TUI parity (`ohf-tui/src/app.rs`, `ohf-tui/src/ui.rs`):** Setup `AudioIn`/`AudioOut` now display `ohf_app::audio_select::audio_selection_text()` and cycle `Default` + `stable_id_in()` matching `ohf-gui`.
 - **Rust-only note:** PipeWire node enumeration and persistent TX output stream apply to native `ohf-rig` / `ohf-modemd`; the Python reference daemon (`sounddevice`) is unchanged.
 - **Verification:** workspace tests (`--release --locked`) and clippy (`--all-targets --locked -D warnings`) pass on `random`; live `ohf-modemd` verified on `ghostwheel` (PipeWire + WirePlumber + `pactl`): `--list-audio-json` prepends PipeWire nodes, idle daemon holds persistent Playback (`HDMI1`, non-default sink) + Recording streams in `pactl`, SIGTERM exits cleanly in ~400 ms, and missing PipeWire nodes fail with `DeviceNotFound`.
+
+
+## Issues #70 & #72 — Auto-Narrow Gear Sync & GitHub Issue Template URL Mapping (`fix/v0.5.2-auto-narrow-and-issue-url`)
+
+Implemented on `fix/v0.5.2-auto-narrow-and-issue-url` off `main` (`915d574`):
+- **Issue #70 (Auto-narrow gear sync in GUI & TUI):**
+  - `ohf-gui/src/ui.rs`: added `sync_connect_gear_for_mode()` tracking `last_wide_connect_gear` and `last_narrow_only` against live `ls.narrow_only` (falling back to `config.narrow_only` offline). When `narrow_only` flips `true` (e.g. selecting `40m N` with `Auto-narrow on 500 Hz presets` enabled or clicking `Switch to 500 Hz Narrow`), any wide gear (`G1`–`G7`) in `Chat & Files` immediately snaps to `N1` and the gear dropdown restricts to `G0`/`N1`–`N3`; switching back to Wide restores the previous wide gear (`G2`), while manual narrow picks in Wide mode are preserved.
+  - `ohf-gui/src/ui.rs` (`show_rapid_qso_tab`): `qso_gear` now chooses `N2` whenever live `narrow_only` is active, even at `1500 Hz`.
+  - `ohf-tui/src/commands.rs`: added `effective_narrow_only()` reading live `ls.narrow_only` (fallback `config.narrow_only`) for `/cq`, `/autocq`, and `/log` ADIF submode so `/qsy 40m n` followed by `/cq` sends `N1` instead of `G2`.
+- **Issue #72 (GitHub Issue URL field mapping for all 3 templates):**
+  - `ohf-app/src/diagnostics.rs` (`build_github_issue_url`): mapped query parameters per `ReportKind` to match the actual `id:` fields in `.github/ISSUE_TEMPLATE/`:
+    - `Bug` → `bug_report.yml`: `version`, `rig`, `band_mode`, `summary`
+    - `Enhancement` → `feature_request.yml`: `problem` (transfers the user's entered text)
+    - `TrialReport` → `trial_report.yml`: `rig`, `path`, `metrics`, `notes` (also fixed dropped summary/version on Field Trial reports!)
+- **Tests & verification:** `github_issue_urls_match_actual_issue_template_field_ids_issue_72` (`ohf-app`, asserts exact query keys for all 3 `ReportKind`s unconditionally and also cross-checks against `.github/ISSUE_TEMPLATE/*.yml` `id:` definitions when running in a full checkout/CI), `sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70` (`ohf-gui`), and `cq_uses_narrow_gear_when_live_session_narrow_only_is_active_issue_70` (`ohf-tui`). Verified on `random`: `cargo test --workspace --release --locked` **347 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean. Rust-only changes (no Python files modified).
 
 
 ## Ground rules that apply to all of the above

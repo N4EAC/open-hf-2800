@@ -979,6 +979,94 @@ winlink_enabled = true
     }
 
     #[test]
+    fn github_issue_urls_match_actual_issue_template_field_ids_issue_72() {
+        let st = crate::state::AppState::new(ClientConfig::default(), None);
+        let tmpl_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.github/ISSUE_TEMPLATE");
+
+        for (kind, expected_key, expected_keys) in [
+            (
+                ReportKind::Bug,
+                "summary",
+                &["template", "version", "rig", "band_mode", "summary"][..],
+            ),
+            (
+                ReportKind::Enhancement,
+                "problem",
+                &["template", "problem"][..],
+            ),
+            (
+                ReportKind::TrialReport,
+                "notes",
+                &["template", "rig", "path", "metrics", "notes"][..],
+            ),
+        ] {
+            let input = DiagnosticReportInput {
+                kind,
+                rig_model: "IC-7300mk2".into(),
+                band_power: "40m 50W".into(),
+                summary: "Entered feedback text".into(),
+                include_failed_wavs: false,
+            };
+            let url = build_github_issue_url(&st, &input);
+            let query = url.split_once('?').expect("URL must have query").1;
+            let mut params = std::collections::HashMap::<String, String>::new();
+            for pair in query.split('&') {
+                let (k, v) = pair.split_once('=').expect("query param");
+                params.insert(k.to_owned(), v.to_owned());
+            }
+            assert_eq!(
+                params.get("template").map(String::as_str),
+                Some(kind.github_template())
+            );
+            let actual_keys: std::collections::HashSet<&str> =
+                params.keys().map(String::as_str).collect();
+            let wanted_keys: std::collections::HashSet<&str> =
+                expected_keys.iter().copied().collect();
+            assert_eq!(
+                actual_keys, wanted_keys,
+                "{kind:?} URL query keys mismatch: {url}"
+            );
+            let body_val = params
+                .get(expected_key)
+                .unwrap_or_else(|| panic!("{kind:?} URL missing '{expected_key}': {url}"));
+            assert!(
+                body_val.contains("Entered%20feedback%20text"),
+                "{kind:?} URL must transfer entered text into '{expected_key}', got: {url}"
+            );
+            if kind == ReportKind::TrialReport {
+                assert!(
+                    body_val.contains("ohf-gui%20"),
+                    "TrialReport notes should include version context: {url}"
+                );
+            }
+
+            // In full repo checkouts (including CI), also cross-check every emitted parameter
+            // against actual `id:` fields in `.github/ISSUE_TEMPLATE/*.yml`.
+            // (`native/build_on_random.sh` syncs only `native/` and `profiles/`.)
+            if tmpl_dir.is_dir() {
+                let yml = std::fs::read_to_string(tmpl_dir.join(kind.github_template()))
+                    .expect("issue template YAML must exist");
+                let ids: std::collections::HashSet<&str> = yml
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("id:"))
+                    .map(str::trim)
+                    .collect();
+                for key in params.keys() {
+                    if key == "template" {
+                        continue;
+                    }
+                    assert!(
+                        ids.contains(key.as_str()),
+                        "{kind:?} URL emits unknown query param '{key}' not in {} (valid ids: {ids:?})",
+                        kind.github_template()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn offline_narrow_toggle_does_not_become_setup_narrow_lock() {
         let ctrl = std::sync::Arc::new(crate::state::AppController::new(
             ClientConfig::default(),

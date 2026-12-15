@@ -25,6 +25,14 @@ pub enum CommandOutcome {
     Silent,
 }
 
+/// Live session narrow-only status when connected, falling back to saved Setup config offline.
+fn effective_narrow_only(st: &ohf_app::AppState) -> bool {
+    st.link_status
+        .as_ref()
+        .map(|ls| ls.narrow_only)
+        .unwrap_or(st.config.narrow_only)
+}
+
 /// Parse a frequency argument supporting band names, absolute Hz/kHz/MHz, and
 /// relative `+kHz` / `-kHz` offsets against the current dial frequency.
 pub fn parse_qsy_or_offset_hz(arg: &str, current_freq_hz: Option<f64>) -> Option<f64> {
@@ -182,7 +190,7 @@ pub fn execute_input_line(
                 (
                     st.config.callsign.trim().to_ascii_uppercase(),
                     st.config.grid.trim().to_owned(),
-                    if st.config.narrow_only {
+                    if effective_narrow_only(&st) {
                         "N1".to_owned()
                     } else {
                         st.config.initial_gear.clone()
@@ -224,7 +232,7 @@ pub fn execute_input_line(
                             st.config.auto_cq_interval_sec.max(15),
                             st.config.auto_cq_timeout_min.max(1),
                             st.config.auto_cq_stop_on_reply,
-                            if st.config.narrow_only {
+                            if effective_narrow_only(&st) {
                                 "N1".to_owned()
                             } else {
                                 st.config.initial_gear.clone()
@@ -908,7 +916,7 @@ pub fn execute_input_line(
                             None
                         }
                     });
-                let sub = if st.config.narrow_only {
+                let sub = if effective_narrow_only(&st) {
                     "OHF500".to_owned()
                 } else {
                     "OHF2800".to_owned()
@@ -1383,5 +1391,66 @@ mod tests {
             execute_input_line("/qsy-cancel", &ctrl, 1500.0),
             CommandOutcome::Notice(_)
         ));
+    }
+
+    #[test]
+    fn cq_uses_narrow_gear_when_live_session_narrow_only_is_active_issue_70() {
+        let cfg = ohf_app::ClientConfig {
+            callsign: "M9IAN".into(),
+            narrow_only: false, // Setup permanent narrow lock is OFF
+            initial_gear: "G2".into(),
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+
+        // Simulate daemon switched to live narrow_only via a 500 Hz preset (`40m n`)
+        let ls: ohf_proto::LinkStatus = serde_json::from_value(serde_json::json!({
+            "callsign": "M9IAN",
+            "state": "IDLE",
+            "peer": null,
+            "session_id": 0,
+            "tx_gear": "N1",
+            "tx_bps": 240,
+            "narrow_only": true,
+            "narrow_locked": false,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [],
+            "monitor_dgrams": false,
+            "dial_freq_hz": 7_044_000.0,
+            "rx_snr_db": null,
+            "rx_evm_db": null,
+            "tx_check": { "state": "none", "reports": 0 },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 0,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 0,
+            "frames_rx": 0,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0,
+            "id_due_in_sec": 600.0
+        }))
+        .unwrap();
+        ctrl.state.lock().unwrap().link_status = Some(ls);
+
+        match execute_input_line("/cq", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("(N1)"), "expected /cq to use narrow gear N1, got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
     }
 }
