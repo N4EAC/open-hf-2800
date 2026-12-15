@@ -414,6 +414,22 @@ fn with_resolvable_profile(
     (out, note)
 }
 
+fn udp_backend_blocks_live_pskreporter(backend: &str, host: &str, port: u16) -> bool {
+    if !backend.trim().eq_ignore_ascii_case("udp") {
+        return false;
+    }
+    let effective_port = if port == 0 {
+        crate::config::DEFAULT_PSKREPORTER_PORT
+    } else {
+        port
+    };
+    if effective_port != crate::config::DEFAULT_PSKREPORTER_PORT {
+        return false;
+    }
+    let norm_host = host.trim().trim_end_matches('.');
+    norm_host.is_empty() || norm_host.eq_ignore_ascii_case(crate::config::DEFAULT_PSKREPORTER_HOST)
+}
+
 pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
@@ -551,7 +567,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push("--save-failed-wavs".into());
         }
     }
-    if cfg.pskreporter_enabled {
+    if cfg.pskreporter_enabled
+        && !udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            cfg.effective_pskreporter_host(),
+            cfg.effective_pskreporter_port(),
+        )
+    {
         args.push("--pskreporter".into());
         args.push("--pskreporter-host".into());
         args.push(cfg.effective_pskreporter_host().into());
@@ -1176,6 +1198,27 @@ mod tests {
         assert!(args2.windows(2).any(|w| w == ["--pskreporter-antenna", "Hexbeam"]));
         assert!(args2.windows(2).any(|w| w == ["--pskreporter-rig", "Flex 6400"]));
         assert!(args2.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+    }
+
+    #[test]
+    fn pskreporter_omitted_for_udp_live_target_but_allowed_for_loopback() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        let live_args = build_daemon_args(&cfg, None);
+        assert!(
+            !live_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "udp backend with default live host must omit --pskreporter*: {live_args:?}"
+        );
+
+        cfg.pskreporter_host = "127.0.0.1".into();
+        let loopback_args = build_daemon_args(&cfg, None);
+        assert!(loopback_args.iter().any(|a| a == "--pskreporter"));
+        assert!(loopback_args
+            .windows(2)
+            .any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
     }
 
 }

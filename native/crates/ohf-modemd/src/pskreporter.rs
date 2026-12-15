@@ -730,9 +730,29 @@ impl Default for PskReporterConfig {
     }
 }
 
+/// Returns `true` when simulated `--backend udp` should skip live PSKReporter reporting.
+///
+/// Only blocks when `backend` is `"udp"` (case-insensitive, trimmed) and the effective target
+/// is the live PSKReporter service (`report.pskreporter.info`, or an empty host which defaults
+/// to it, ignoring case and any trailing DNS dot) on port `4739` (`DEFAULT_PORT`).
+/// Non-UDP backends, loopback or custom test hosts (`127.0.0.0/8`, `::1`, `localhost`, etc.),
+/// and non-4739 ports (such as the diagnostic test port `14739`) return `false`.
+pub fn udp_backend_blocks_live_reporting(backend: &str, host: &str, port: u16) -> bool {
+    if !backend.trim().eq_ignore_ascii_case("udp") {
+        return false;
+    }
+    let effective_port = if port == 0 { DEFAULT_PORT } else { port };
+    if effective_port != DEFAULT_PORT {
+        return false;
+    }
+    let norm_host = host.trim().trim_end_matches('.');
+    norm_host.is_empty() || norm_host.eq_ignore_ascii_case(DEFAULT_HOST)
+}
+
 impl PskReporterConfig {
     fn normalized_receiver(&self) -> ReceiverInfo {
         let callsign = extract_base_call(&self.receiver_callsign)
+            .filter(|(_, base)| is_valid_callsign(base) && !base.eq_ignore_ascii_case("N0CALL"))
             .map(|(norm, _)| norm)
             .unwrap_or_default();
         ReceiverInfo {
@@ -895,7 +915,11 @@ impl PskReporter {
         let mode_label = shown_field(&mode, "per-spot");
         let target_summary = format!("{host}:{port} ({mode_label})");
 
-        if receiver.callsign.is_empty() || receiver.locator.is_empty() {
+        if receiver.callsign.is_empty() && !local_callsign.is_empty() {
+            eprintln!(
+                "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: receiver callsign \"{local_callsign}\" is not a valid station callsign."
+            );
+        } else if receiver.callsign.is_empty() || receiver.locator.is_empty() {
             println!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: set both callsign and valid Maidenhead grid to send reports."
             );
@@ -1745,5 +1769,90 @@ mod tests {
             format_flush_log("127.0.0.1", 14739, 2),
             "[ohf-modemd] PSKReporter: sent 2 spot(s) to 127.0.0.1:14739"
         );
+    }
+
+    #[test]
+    fn udp_backend_blocks_live_reporting_truth_table() {
+        // Simulated UDP backend targeting live PSKReporter is blocked.
+        assert!(udp_backend_blocks_live_reporting("udp", DEFAULT_HOST, DEFAULT_PORT));
+        assert!(udp_backend_blocks_live_reporting(" UDP ", "REPORT.PSKREPORTER.INFO.", 4739));
+        assert!(udp_backend_blocks_live_reporting("udp", "", 4739));
+        assert!(udp_backend_blocks_live_reporting("udp", "   ", 0));
+
+        // Loopback, custom test hosts, and non-4739 diagnostic ports are allowed.
+        assert!(!udp_backend_blocks_live_reporting("udp", "127.0.0.1", 4739));
+        assert!(!udp_backend_blocks_live_reporting("udp", "::1", 4739));
+        assert!(!udp_backend_blocks_live_reporting("udp", "localhost", 4739));
+        assert!(!udp_backend_blocks_live_reporting("udp", "psk-test.local", 4739));
+        assert!(!udp_backend_blocks_live_reporting("udp", DEFAULT_HOST, 14739));
+
+        // Non-UDP backends targeting live PSKReporter are allowed.
+        assert!(!udp_backend_blocks_live_reporting("sounddevice", DEFAULT_HOST, DEFAULT_PORT));
+        assert!(!udp_backend_blocks_live_reporting("sounddevice", "", 4739));
+    }
+
+    #[test]
+    fn receiver_callsign_validation_pauses_placeholder_and_invalid_and_allows_valid() {
+        for bad_call in ["N0CALL", "n0call", "N0CALL-1", "12345", "NOPE"] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let sent_c = Arc::clone(&sent);
+            let cfg = PskReporterConfig {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 14739,
+                receiver_callsign: bad_call.into(),
+                receiver_locator: "EM12ab".into(),
+                ..Default::default()
+            };
+            assert!(
+                cfg.normalized_receiver().callsign.is_empty(),
+                "{bad_call} must normalize to empty receiver callsign"
+            );
+            let reporter = PskReporter::start_with_transport(
+                cfg,
+                Duration::from_millis(20),
+                0,
+                move || Ok(Box::new(CaptureTransport { sent: sent_c })),
+            )
+            .expect("starts paused");
+
+            thread::sleep(Duration::from_millis(80));
+            reporter.stop();
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "invalid receiver callsign {bad_call} must pause reporting"
+            );
+        }
+
+        for (raw, expected) in [("K5PO", "K5PO"), ("K5PO-1", "K5PO-1"), ("k5po-0", "K5PO")] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let sent_c = Arc::clone(&sent);
+            let cfg = PskReporterConfig {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 14739,
+                receiver_callsign: raw.into(),
+                receiver_locator: "EM12ab".into(),
+                ..Default::default()
+            };
+            assert_eq!(cfg.normalized_receiver().callsign, expected);
+            let reporter = PskReporter::start_with_transport(
+                cfg,
+                Duration::from_millis(20),
+                0,
+                move || Ok(Box::new(CaptureTransport { sent: sent_c })),
+            )
+            .expect("valid receiver callsign starts");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sent.lock().unwrap().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+            reporter.stop();
+            assert!(
+                !sent.lock().unwrap().is_empty(),
+                "valid receiver callsign {raw} should emit datagrams"
+            );
+        }
     }
 }

@@ -37,7 +37,7 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::api_srv::L2ApiServer;
 use crate::kiss::KissTncServer;
-use crate::pskreporter::{PskReporter, PskReporterConfig};
+use crate::pskreporter::{udp_backend_blocks_live_reporting, PskReporter, PskReporterConfig};
 use crate::telemetry_srv::OhftTelemetryServer;
 use crate::winlink::WinlinkTncShim;
 
@@ -1200,19 +1200,39 @@ fn main() -> ExitCode {
     };
 
     let pskreporter: Option<Arc<PskReporter>> = if cli.pskreporter && !cli.no_pskreporter {
-        let psk_cfg = PskReporterConfig {
-            enabled: true,
-            host: cli.pskreporter_host.clone(),
-            port: cli.pskreporter_port,
-            mode: cli.pskreporter_mode.clone(),
-            receiver_callsign: engine.local_callsign(),
-            receiver_locator: cli.grid.trim().to_owned(),
-            decoder_software: format!("open-hf-2800 {}", build_version()),
-            antenna: cli.pskreporter_antenna.trim().to_owned(),
-            rig: cli.pskreporter_rig.trim().to_owned(),
-            include_hdr_only: cli.pskreporter_include_hdr_only,
+        let psk_host = {
+            let t = cli.pskreporter_host.trim();
+            if t.is_empty() {
+                crate::pskreporter::DEFAULT_HOST
+            } else {
+                t
+            }
         };
-        PskReporter::start(psk_cfg).map(Arc::new)
+        let psk_port = if cli.pskreporter_port > 0 {
+            cli.pskreporter_port
+        } else {
+            crate::pskreporter::DEFAULT_PORT
+        };
+        if udp_backend_blocks_live_reporting(&cli.backend, psk_host, psk_port) {
+            eprintln!(
+                "[ohf-modemd] PSKReporter: skipped because --backend udp is a simulated link; live reporting to report.pskreporter.info is disabled (use a loopback or custom test host to test)"
+            );
+            None
+        } else {
+            let psk_cfg = PskReporterConfig {
+                enabled: true,
+                host: cli.pskreporter_host.clone(),
+                port: cli.pskreporter_port,
+                mode: cli.pskreporter_mode.clone(),
+                receiver_callsign: engine.local_callsign(),
+                receiver_locator: cli.grid.trim().to_owned(),
+                decoder_software: format!("open-hf-2800 {}", build_version()),
+                antenna: cli.pskreporter_antenna.trim().to_owned(),
+                rig: cli.pskreporter_rig.trim().to_owned(),
+                include_hdr_only: cli.pskreporter_include_hdr_only,
+            };
+            PskReporter::start(psk_cfg).map(Arc::new)
+        }
     } else {
         None
     };
