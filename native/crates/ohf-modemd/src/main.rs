@@ -427,6 +427,35 @@ fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Parse `--narrow-slots` ("default"/"auto"/"4" or a comma-separated Hz list) with the same rules the
+/// slot detector applies (250..=2800 Hz, duplicates within 1 Hz dropped, at most 8 slots), returning the
+/// slots kept and the entries dropped so start-up can warn instead of losing a slot silently.
+fn parse_narrow_slots_arg(raw: &str) -> (Vec<f64>, Vec<String>) {
+    let ns = raw.trim().to_ascii_lowercase();
+    if ns.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if matches!(ns.as_str(), "default" | "auto" | "4") {
+        return (DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect(), Vec::new());
+    }
+    let mut kept: Vec<f64> = Vec::new();
+    let mut dropped = Vec::new();
+    for tok in ns.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match tok.parse::<f64>() {
+            Ok(f)
+                if f.is_finite()
+                    && (250.0..=2800.0).contains(&f)
+                    && !kept.iter().any(|&x| (x - f).abs() < 1.0)
+                    && kept.len() < 8 =>
+            {
+                kept.push(f)
+            }
+            _ => dropped.push(tok.to_owned()),
+        }
+    }
+    (kept, dropped)
+}
+
 /// One `--list-audio` line. Devices without a numeric index (PipeWire nodes) show `[--]`: they are
 /// selected only by their quoted ID, and a bare number would pick a different (ALSA/cpal) device.
 fn list_audio_line(d: &ohf_proto::AudioDeviceInfo) -> String {
@@ -506,19 +535,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let narrow_slots: Vec<f64> = {
-        let ns = cli.narrow_slots.trim().to_ascii_lowercase();
-        if ns.is_empty() {
-            Vec::new()
-        } else if matches!(ns.as_str(), "default" | "auto" | "4") {
-            DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect()
-        } else {
-            ns.split(',')
-                .filter_map(|t| t.trim().parse::<f64>().ok())
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .collect()
-        }
-    };
+    let (narrow_slots, dropped_slots) = parse_narrow_slots_arg(&cli.narrow_slots);
+    if !dropped_slots.is_empty() {
+        eprintln!(
+            "Warning: --narrow-slots ignored {} (each slot must be a number in 250..2800 Hz, no duplicates, at most 8 slots); monitoring {:?} Hz",
+            dropped_slots.join(", "),
+            narrow_slots
+        );
+    }
     let manual_freq = (cli.freq_hz.is_finite() && cli.freq_hz > 0.0).then_some(cli.freq_hz);
 
     // Optional managed rigctld
@@ -1301,6 +1325,20 @@ mod tests {
         assert_eq!(build_version_from(Some(&bin)), "0.5.0-beta.1");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrow_slots_arg_reports_entries_the_detector_would_drop_issue_69() {
+        use crate::parse_narrow_slots_arg;
+        assert_eq!(parse_narrow_slots_arg(""), (vec![], vec![]));
+        assert_eq!(parse_narrow_slots_arg("Default").0, vec![600.0, 1150.0, 1700.0, 2250.0]);
+        let (kept, dropped) = parse_narrow_slots_arg("600, 1150,1150.5,1700,3250,abc,100");
+        assert_eq!(kept, vec![600.0, 1150.0, 1700.0]);
+        assert_eq!(dropped, vec!["1150.5", "3250", "abc", "100"]);
+        let nine: Vec<String> = (0..9).map(|i| (300 + i * 250).to_string()).collect();
+        let (kept, dropped) = parse_narrow_slots_arg(&nine.join(","));
+        assert_eq!(kept.len(), 8);
+        assert_eq!(dropped, vec!["2300"]);
     }
 
     #[test]

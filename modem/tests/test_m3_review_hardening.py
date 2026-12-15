@@ -340,6 +340,100 @@ def test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear() -> None:
     print("[PASS] RX turnaround guard, post-SACK yield, and DATA busy-hold clear")
 
 
+def test_set_narrow_slots_live_and_strict_validation() -> None:
+    import types
+    import numpy as np
+    from open_hf_l2.api_server import L2ApiClient
+    from open_hf_l2.rig_io import AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ, MultiSlotBurstDetector, busy_levels
+
+    # 1. Detector rebuild preserves busy_detector adaptive state
+    det = MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=(), scan_interval_sec=0.25)
+    assert det.narrow_slots_hz == ()
+    assert len(det._detectors) == 1
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0.0, 0.005, size=int(AUDIO_FS_HZ))
+    for i in range(0, len(noise), 2400):
+        det.push(noise[i : i + 2400], skip_idle_scan=True)
+    busy_before = busy_levels(types.SimpleNamespace(_detector=det))
+
+    applied = det.set_narrow_slots(DEFAULT_NARROW_SLOTS_HZ)
+    assert applied == list(DEFAULT_NARROW_SLOTS_HZ)
+    assert len(det._detectors) == 6
+    assert busy_levels(types.SimpleNamespace(_detector=det)) == busy_before
+
+    cleared = det.set_narrow_slots([])
+    assert cleared == []
+    assert len(det._detectors) == 1
+
+    # 2. API SET_NARROW_SLOTS live updates status key and enforces strict validation
+    srv, eng = _make_api()
+    k0 = srv._status_change_key(eng.get_status())
+    r_on = _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "enabled": True})
+    assert r_on["ok"] is True, r_on
+    assert r_on["enabled"] is True
+    assert r_on["narrow_slots_hz"] == list(DEFAULT_NARROW_SLOTS_HZ)
+    assert srv._status_change_key(eng.get_status()) != k0
+
+    r_custom = _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "slots_hz": [700.0, 1500.0]})
+    assert r_custom["ok"] is True, r_custom
+    assert r_custom["narrow_slots_hz"] == [700.0, 1500.0]
+
+    for bad in (
+        {"cmd": "SET_NARROW_SLOTS"},
+        {"cmd": "SET_NARROW_SLOTS", "enabled": "true"},
+        {"cmd": "SET_NARROW_SLOTS", "slots_hz": "default"},
+        {"cmd": "SET_NARROW_SLOTS", "slots_hz": ["600"]},
+        {"cmd": "SET_NARROW_SLOTS", "slots_hz": [100.0]},
+        {"cmd": "SET_NARROW_SLOTS", "slots_hz": [3200.0]},
+        {"cmd": "SET_NARROW_SLOTS", "enabled": False, "slots_hz": [600.0]},
+        {"cmd": "SET_NARROW_SLOTS", "enabled": True, "slots_hz": []},
+    ):
+        resp = _cmd(srv, bad)
+        assert resp["ok"] is False, f"expected error for {bad}: {resp}"
+    assert eng.get_status()["narrow_slots_hz"] == [700.0, 1500.0]
+
+    # Issue #69 review: never drop the slot a live session is using (link would go deaf).
+    _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "enabled": True})
+    eng.state = "CONNECTED"
+    eng.session_carrier_hz = 600.0
+    r_deaf = _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "enabled": False})
+    assert r_deaf["ok"] is False and r_deaf["narrow_slots_hz"] == list(DEFAULT_NARROW_SLOTS_HZ), r_deaf
+    assert _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "slots_hz": [1150.0]})["ok"] is False
+    assert _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "slots_hz": [600.0, 1700.0]})["ok"] is True
+    eng.session_carrier_hz = 1500.0
+    assert _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "enabled": False})["ok"] is True
+    eng.state = "IDLE"
+
+    # Issue #69 review: the UDP audio backend starts receiving and (like Rust) refuses live slot changes.
+    from open_hf_l2.rig_io import UdpAudioBackend
+
+    udp = UdpAudioBackend("127.0.0.1", 0, "127.0.0.1", 9)
+    try:
+        assert udp._rx_thread.is_alive()
+        assert udp.set_narrow_slots_hz(DEFAULT_NARROW_SLOTS_HZ) is None
+        assert udp.get_narrow_slots_hz() == []
+    finally:
+        udp.close()
+
+    # Issue #69 review: --narrow-slots reports what the detector would drop (Rust parse_narrow_slots_arg).
+    from open_hf_l2.cli import parse_narrow_slots_arg
+
+    assert parse_narrow_slots_arg("") == ((), [])
+    assert parse_narrow_slots_arg("Default") == ((600.0, 1150.0, 1700.0, 2250.0), [])
+    assert parse_narrow_slots_arg("600, 1150,1150.5,1700,3250,abc,100") == (
+        (600.0, 1150.0, 1700.0),
+        ["1150.5", "3250", "abc", "100"],
+    )
+    kept9, dropped9 = parse_narrow_slots_arg(",".join(str(300 + i * 250) for i in range(9)))
+    assert len(kept9) == 8 and dropped9 == ["2300"]
+
+    r_off = _cmd(srv, {"cmd": "SET_NARROW_SLOTS", "enabled": False})
+    assert r_off["ok"] is True, r_off
+    assert r_off["enabled"] is False
+    assert r_off["narrow_slots_hz"] == []
+    print("[PASS] SET_NARROW_SLOTS live switching and strict validation")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -349,4 +443,5 @@ if __name__ == "__main__":
     test_winlink_ctrl_line_buffer_is_capped()
     test_ssid_peer_receives_harq_nack_on_crc_fail()
     test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear()
+    test_set_narrow_slots_live_and_strict_validation()
     print("[PASS] All M3 review hardening tests passed!")

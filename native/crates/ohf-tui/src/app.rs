@@ -1062,8 +1062,9 @@ impl TuiApp {
                 self.setup_dirty = true;
             }
             SetupField::NarrowOnly => {
-                st.config.narrow_only = !st.config.narrow_only;
-                self.setup_dirty = true;
+                let next = !st.config.narrow_only;
+                drop(st);
+                self.ctrl.set_narrow_only_setup(next);
             }
             SetupField::BandplanProfile => {
                 let ids: Vec<String> = st
@@ -1089,12 +1090,14 @@ impl TuiApp {
                 self.ctrl.set_enforce_bandplan(next);
             }
             SetupField::NarrowSlotsEnabled => {
-                st.config.narrow_slots_enabled = !st.config.narrow_slots_enabled;
-                self.setup_dirty = true;
+                let next = !st.config.narrow_slots_enabled;
+                drop(st);
+                self.ctrl.set_narrow_slots_live(next);
             }
             SetupField::CwIdEnabled => {
-                st.config.cw_id_enabled = !st.config.cw_id_enabled;
-                self.setup_dirty = true;
+                let next = !st.config.cw_id_enabled;
+                drop(st);
+                self.ctrl.set_cw_id_live(next);
             }
             SetupField::QsyAutoSameBand => {
                 let next = !st.config.qsy_auto_same_band;

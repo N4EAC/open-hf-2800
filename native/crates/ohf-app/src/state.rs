@@ -2659,6 +2659,226 @@ impl AppController {
         });
     }
 
+    /// Issue #69: toggle 4-Slot 500 Hz RX live on the running daemon and persist to client.toml.
+    pub fn set_narrow_slots_live(&self, enabled: bool) {
+        let edit = move |cfg: &mut ClientConfig| cfg.narrow_slots_enabled = enabled;
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_NARROW_SLOTS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_NARROW_SLOTS_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = if enabled {
+                "4-Slot 500 Hz RX enabled"
+            } else {
+                "4-Slot 500 Hz RX disabled (1500 Hz single-carrier RX)"
+            };
+            let saved_note = if saved.is_ok() { "" } else { " (saving client.toml failed)" };
+            let notice = match conn {
+                None => format!("{label} and saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetNarrowSlots {
+                    enabled: Some(enabled),
+                    slots_hz: None,
+                }) {
+                    Ok(resp) if resp.ok => {
+                        let applied: Vec<f32> = resp
+                            .extra
+                            .get("narrow_slots_hz")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| {
+                                if enabled {
+                                    ohf_proto::DEFAULT_NARROW_SLOTS_HZ.to_vec()
+                                } else {
+                                    Vec::new()
+                                }
+                            });
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.narrow_slots_hz = applied;
+                            }
+                        }
+                        format!("{label} on the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not answer ({e}); restart the modem to apply."
+                    ),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
+    /// Toggle Monitor All QSOs live on the running daemon and persist to client.toml.
+    pub fn set_monitor_dgrams_live(&self, enabled: bool) {
+        let edit = move |cfg: &mut ClientConfig| cfg.monitor_dgrams = enabled;
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_MONITOR_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_MONITOR_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = if enabled {
+                "Monitor All QSOs enabled"
+            } else {
+                "Monitor All QSOs disabled"
+            };
+            let saved_note = if saved.is_ok() { "" } else { " (saving client.toml failed)" };
+            let notice = match conn {
+                None => format!("{label} and saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetMonitor { enabled }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.monitor_dgrams = resp
+                                    .extra
+                                    .get("monitor_dgrams")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(enabled);
+                            }
+                        }
+                        format!("{label} on the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not answer ({e}); restart the modem to apply."
+                    ),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
+    /// Toggle audio CW ID live on the running daemon and persist to client.toml.
+    pub fn set_cw_id_live(&self, enabled: bool) {
+        let edit = move |cfg: &mut ClientConfig| cfg.cw_id_enabled = enabled;
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_CW_ID_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_CW_ID_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = if enabled {
+                "CW ID enabled"
+            } else {
+                "CW ID disabled"
+            };
+            let saved_note = if saved.is_ok() { "" } else { " (saving client.toml failed)" };
+            let notice = match conn {
+                None => format!("{label} and saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetCwId { enabled }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.cw_id_enabled = resp
+                                    .extra
+                                    .get("cw_id_enabled")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(enabled);
+                            }
+                        }
+                        format!("{label} on the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not apply it ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not answer ({e}); restart the modem to apply."
+                    ),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
+    /// Persist Setup's permanent `500 Hz Narrow Only` option and apply it live when the running
+    /// daemon permits (a daemon started with `--narrow-only` stays locked until restarted).
+    pub fn set_narrow_only_setup(&self, enabled: bool) {
+        let edit = move |cfg: &mut ClientConfig| cfg.narrow_only = enabled;
+        let (profile, fallback) = self.stage_settings_fields(&edit);
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        let seq = LIVE_NARROW_ONLY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::spawn(move || {
+            let _guard = LIVE_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if LIVE_NARROW_ONLY_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let saved = persist_settings_fields(profile.as_deref(), &fallback, &edit);
+            let label = if enabled {
+                "500 Hz Narrow Only enabled"
+            } else {
+                "500 Hz Narrow Only disabled"
+            };
+            let saved_note = if saved.is_ok() { "" } else { " (saving client.toml failed)" };
+            let notice = match conn {
+                None => format!("{label} and saved; applies on the next modem start{saved_note}."),
+                Some(c) => match c.send_cmd(&ControlCmd::SetNarrowOnly { enabled }) {
+                    Ok(resp) if resp.ok => {
+                        if let Ok(mut s) = st_c.lock() {
+                            if let Some(ls) = s.link_status.as_mut() {
+                                ls.narrow_only = resp
+                                    .extra
+                                    .get("narrow_only")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(enabled);
+                            }
+                        }
+                        format!("{label} on the running modem and saved{saved_note}.")
+                    }
+                    Ok(resp) => format!(
+                        "{label} and saved{saved_note}, but the running modem refused ({}); restart the modem to apply.",
+                        resp.error.unwrap_or_else(|| "rejected".into())
+                    ),
+                    Err(e) => format!(
+                        "{label} and saved{saved_note}, but the running modem did not answer ({e}); restart the modem to apply."
+                    ),
+                },
+            };
+            if let Ok(mut s) = st_c.lock() {
+                s.last_notice = Some(notice);
+            }
+            wake();
+        });
+    }
+
     pub fn ptt_test(&self, duration_ms: u16) {
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
     }
@@ -4236,6 +4456,10 @@ impl Default for TelemetryWakePacer {
 static LIVE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static LIVE_BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
 static LIVE_EXPIRE_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_NARROW_SLOTS_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_MONITOR_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_CW_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_NARROW_ONLY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// fix11: write only the edited fields into the profile file as it is on disk (blocking file I/O; call it from
 /// a worker thread, never with the state mutex held).
