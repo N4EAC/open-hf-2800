@@ -32,8 +32,9 @@ edges_hz = [1800000, 2000000]
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
+  note = "Above 1.840–1.843 FT8"
 
 [[bands]]
 band = "80m"
@@ -194,8 +195,9 @@ edges_hz = [18068000, 18168000]
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
+  note = "Below 18.100 FT8 & 18.105 ACDS"
 
 [[bands]]
 band = "15m"
@@ -263,8 +265,9 @@ edges_hz = [24890000, 24990000]
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24908000
   mode = "wide"
+  note = "Below 24.915 FT8 & 24.925 ACDS"
 
 [[bands]]
 band = "10m"

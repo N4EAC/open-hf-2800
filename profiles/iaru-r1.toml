@@ -62,9 +62,9 @@ power_note = "Check national limits above 1.850 MHz"
 
   [[bands.calling]]
   label = "160m Wide"
-  dial_hz = 1840000
+  dial_hz = 1845000
   mode = "wide"
-  note = "R1 2.7k digi (shared w/ FT8)"
+  note = "R1 2.7k (above 1.840–1.843 FT8)"
 
   [[bands.calling]]
   label = "160m N"

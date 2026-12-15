@@ -2239,18 +2239,25 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
                     preset.dial_hz,
                     preset.mode
                 );
-                // In UK RSGB 2026, no HF (160m..10m) attended calling preset may land in an unattended ACDS segment.
-                if pid == "uk-rsgb" && !matches!(band.band.as_str(), "6m" | "4m") {
+                // No HF (160m..10m) attended calling preset may land in an unattended ACDS segment: in UK RSGB
+                // 2026 any segment with an unattended rule; in US FCC the § 97.221(b) wide ACDS subbands
+                // (its `narrow_interrogation` rule covers whole data segments, so only `wide` marks ACDS).
+                // R1/R2/R3 and unrestricted mark broad segments, so they are checked by explicit presets instead.
+                let acds = |rule: ohf_proto::UnattendedRule| match pid {
+                    "uk-rsgb" => rule != ohf_proto::UnattendedRule::None,
+                    "us-fcc" => rule == ohf_proto::UnattendedRule::Wide,
+                    _ => false,
+                };
+                if !matches!(band.band.as_str(), "6m" | "4m") {
                     let center = preset.dial_hz + 1500;
                     let half = if preset.mode.is_narrow() { 250 } else { 1250 };
                     let lo = center - half;
                     let hi = center + half;
                     for seg in &band.segments {
                         if seg.lo_hz < hi && lo < seg.hi_hz {
-                            assert_eq!(
-                                seg.unattended,
-                                ohf_proto::UnattendedRule::None,
-                                "uk-rsgb HF preset '{}' ({} Hz) overlaps unattended ACDS segment {}..{} Hz ({})",
+                            assert!(
+                                !acds(seg.unattended),
+                                "{pid} HF preset '{}' ({} Hz) overlaps unattended ACDS segment {}..{} Hz ({})",
                                 preset.label,
                                 preset.dial_hz,
                                 seg.lo_hz,

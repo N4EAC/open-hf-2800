@@ -34,9 +34,9 @@ edges_hz = [1800000, 2000000]
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "R2 160m calling"
+  note = "R2 160m calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"
@@ -261,9 +261,9 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
-  note = "R2 17m calling"
+  note = "R2 17m calling (below 18.100 FT8 & 18.105–18.109 ACDS)"
 
 [[bands]]
 band = "15m"
@@ -356,7 +356,7 @@ power_note = "WARC band (no contests)"
   label = "12m"
   dial_hz = 24926000
   mode = "wide"
-  note = "R2 12m calling"
+  note = "R2 12m calling (no clear 2.7 kHz slot: 24.915–24.925 is FT8/FT4, 24.925–24.929 ACDS)"
 
 [[bands]]
 band = "10m"

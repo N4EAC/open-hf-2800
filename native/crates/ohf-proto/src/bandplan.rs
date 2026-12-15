@@ -1109,6 +1109,16 @@ mod tests {
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("60m ch3"), Some((5_357_000.0, CallingMode::Wide)));
+        // US / R2 / unrestricted 17m and US / unrestricted 12m sit below FT8 and the ACDS subbands
+        // (18.105-18.110, 24.925-24.930 MHz). R2 12m has no clear 2.7 kHz data slot and stays at 24.926.
+        for id in ["us-fcc", "iaru-r2", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("17m"), Some((18_095_000.0, CallingMode::Wide)), "{id} 17m");
+        }
+        for id in ["us-fcc", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_908_000.0, CallingMode::Wide)), "{id} 12m");
+        }
         for id in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
             let prof = builtin_profile(id).unwrap();
             assert_eq!(
@@ -1125,6 +1135,12 @@ mod tests {
                 prof.resolve_calling_preset("6m"),
                 Some((50_330_000.0, CallingMode::Wide)),
                 "{id} must resolve 6m to 50.330 MHz"
+            );
+            // 160m Wide sits above the 1.840-1.843 MHz FT8 slot, not on it.
+            assert_eq!(
+                prof.resolve_calling_preset("160m"),
+                Some((1_845_000.0, CallingMode::Wide)),
+                "{id} must resolve 160m to 1.845 MHz (clear of FT8)"
             );
             assert_eq!(
                 prof.default_dial_hz(),

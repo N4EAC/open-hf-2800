@@ -474,6 +474,12 @@ Audited all 12 bands across all 6 shipped profiles against RSGB 2026 / IARU R1/R
 - Updated `profiles/manifest.json` SHA-256s, Rust/Python `BAND_CALLING_FREQS_HZ` (`15m` = `21.165`, `6m` = `50.330`), tests, and `docs/08-operator-setup-guide.md`.
 
 
+
+Claude's review of `c74a900` (2026-12-15) found two remaining collisions, fixed on the PR branch:
+- **US / R2 / unrestricted 17m and US / unrestricted 12m Wide presets sat in the § 97.221 ACDS subbands (important).** `18.106` and `24.926 MHz` put the signal inside `18.105–18.110` / `24.925–24.930` (the `us-fcc` profile's own `unattended = "wide"` segments). Moved to **`18.095 MHz`** (below `18.100` FT8) and **`24.908 MHz`** (below `24.915` FT8), in the profiles and in the profile-less fallbacks (`ohf-rig` and Python `BAND_CALLING_FREQS_HZ`, `ohf-app/src/adif.rs`). **R2 12m stays at `24.926`**: its data segment starts at `24.915`, FT8/FT4 fill `24.915–24.9225`, so there is no clear 2.7 kHz wide slot below the ACDS; the preset note says so. Decide whether R2 12m should be narrow-only instead.
+- **160m Wide sat on FT8 (nit).** `1.840` (uk-rsgb, iaru-r1) and `1.842` (others) overlapped the `1.840–1.843` FT8 slot; all six profiles and the fallbacks now use **`1.845 MHz`**.
+- **Tests:** the ACDS-overlap check in `l2_engine_tests.rs` now also covers `us-fcc` (its `wide` segments are the precise § 97.221 subbands; R1/R2/R3/unrestricted mark broad segments, so they are covered by explicit preset asserts). `bandplan.rs` asserts 160m = `1.845` for all six profiles, 17m = `18.095` for us-fcc/iaru-r2/unrestricted and 12m = `24.908` for us-fcc/unrestricted. Profile revisions stay `2026-12-15` (unpublished); manifest digests updated.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

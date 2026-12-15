@@ -5754,14 +5754,14 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("20m"), Some(14_145_000.0));
         assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
-        assert_eq!(parse_qsy_input_hz("160m"), Some(1_842_000.0));
+        assert_eq!(parse_qsy_input_hz("160m"), Some(1_845_000.0));
         assert_eq!(parse_qsy_input_hz("80m"), Some(3_581_000.0));
         assert_eq!(parse_qsy_input_hz("60m"), Some(5_357_000.0));
         assert_eq!(parse_qsy_input_hz("60m ch1"), Some(5_330_500.0));
         assert_eq!(parse_qsy_input_hz("60m5"), Some(5_403_500.0));
-        assert_eq!(parse_qsy_input_hz("17m"), Some(18_106_000.0));
+        assert_eq!(parse_qsy_input_hz("17m"), Some(18_095_000.0));
         assert_eq!(parse_qsy_input_hz("15m"), Some(21_165_000.0));
-        assert_eq!(parse_qsy_input_hz("12m"), Some(24_926_000.0));
+        assert_eq!(parse_qsy_input_hz("12m"), Some(24_908_000.0));
         assert_eq!(parse_qsy_input_hz("6m"), Some(50_330_000.0));
         assert_eq!(parse_qsy_input_hz(""), None);
         assert_eq!(parse_qsy_input_hz("abc"), None);

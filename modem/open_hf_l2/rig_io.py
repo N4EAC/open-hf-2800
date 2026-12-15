@@ -91,7 +91,7 @@ class RxBurstPacket:
 
 
 BAND_CALLING_FREQS_HZ: dict[str, float] = {
-    "160m": 1_842_000.0,
+    "160m": 1_845_000.0,
     "80m": 3_581_000.0,  # fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
     "60m": 5_357_000.0,       # US 60m Ch 3 USB dial (center 5358.5 kHz)
     "60m1": 5_330_500.0,      # US 60m Ch 1 USB dial (center 5332.0 kHz)
@@ -107,9 +107,9 @@ BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "40m": 7_088_000.0,
     "30m": 10_133_000.0,
     "20m": 14_145_000.0,
-    "17m": 18_106_000.0,
+    "17m": 18_095_000.0,
     "15m": 21_165_000.0,
-    "12m": 24_926_000.0,
+    "12m": 24_908_000.0,
     "10m": 28_110_000.0,
     "6m": 50_330_000.0,
 }

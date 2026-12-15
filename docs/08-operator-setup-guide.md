@@ -319,15 +319,15 @@ The table below lists the default **`us-fcc` (US FCC Part 97)** suppressed-carri
 
 | Band | Suggested Dial (`USB-D`) | Occupied RF Footprint | US License Scope | Best Use & Neighbor Notes |
 | :---: | :---: | :---: | :---: | :--- |
-| **160m** | **`1.842 MHz`** | `1.84225 – 1.84475` | General / Extra | Top-band regional NVIS / nighttime experiments. |
+| **160m** | **`1.845 MHz`** | `1.84525 – 1.84775` | General / Extra | Top-band regional NVIS / nighttime experiments. |
 | **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). *(IARU R1/RSGB: use 500 Hz Narrow at `3.581` or Wide at `3.635 MHz`.)* |
 | **60m** | **`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035 MHz`** | 5 US channels (2.8 kHz, § 97.303(h)) | General / Extra (100 W ERP) | Channelized USB-D; secondary to government users, 2.8 kHz max centered 1.5 kHz above USB dial. *(UK: `uk-rsgb` uses Ofcom 5 MHz bandlets.)* |
 | **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). *(IARU R1/RSGB: Wide `7.055` / Narrow `7.044 MHz`.)* |
 | **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 80–720 bps) here. |
 | **20m** | **`14.145 MHz`** | `14.14525 – 14.14775` | General / Extra | **Unified global skywave / DX wide calling channel** (fits US FCC § 97.305(c) `≤14.150`, UK RSGB `14.125–14.350`, and IARU R1/R2/R3; clear of `14.100` NCDXF beacons and `14.101–14.112` Winlink/VarAC ACDS; QSY off-channel for long sessions). *(500 Hz Narrow: `14.085 MHz`.)* |
-| **17m** | **`18.106 MHz`** | `18.10625 – 18.10875` | General / Extra | Daytime skywave inside US ACDS wide subband, below the `18.110` IBP beacon. *(IARU R1/RSGB: Wide `18.122` / Narrow `18.097 MHz`.)* |
+| **17m** | **`18.095 MHz`** | `18.09525 – 18.09775` | General / Extra | Daytime skywave below `18.100` FT8 and the `18.105–18.110` § 97.221 ACDS subband. *(IARU R1/RSGB: Wide `18.122` / Narrow `18.097 MHz`.)* |
 | **15m** | **`21.165 MHz`** | `21.16525 – 21.16775` | General / Extra | **Unified global 15m wide calling channel** (US FCC `≤21.200` data + IARU R1/RSGB/R2/R3 `21.151–21.450` all-modes, clear of `21.110–21.120` ACDS, `21.150` IBP beacon, and `21.180` DV CoA). *(500 Hz Narrow: `21.085 MHz`.)* |
-| **12m** | **`24.926 MHz`** | `24.92625 – 24.92875` | General / Extra | Quiet upper-HF propagation slot below the `24.930` IBP beacon. *(IARU R1/RSGB: Wide `24.942` / Narrow `24.923 MHz`.)* |
+| **12m** | **`24.908 MHz`** | `24.90825 – 24.91075` | General / Extra | Quiet upper-HF slot below `24.915` FT8 and the `24.925–24.930` § 97.221 ACDS subband. *(IARU R1/RSGB: Wide `24.942` / Narrow `24.923 MHz`.)* |
 | **10m** | **`28.110 MHz`** | `28.11025 – 28.11275` | **Tech** / General / Extra | Open to **Technician** licensees too (200 W PEP); sits cleanly between RTTY and ACDS (`28.120–28.189`). *(IARU R1/RSGB: Narrow `28.110` / Wide `28.322 MHz`.)* |
 | **6m** | **`50.330 MHz`** *(above 50.1 MHz)* | `50.33025 – 50.33275` | **Tech** / General / Extra | Sporadic-E / local VHF testing (clear of `50.313` FT8, `50.318` FT4/JS8, and `50.323` FT8 DX); `50.0–50.1 MHz` is CW-only under § 97.305(c) (enforced by `ohf-modemd`). |
 

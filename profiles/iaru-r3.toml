@@ -44,9 +44,9 @@ power_note = "Verify national 160m subband allocations across Region 3"
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "R3 160m calling"
+  note = "R3 160m calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"

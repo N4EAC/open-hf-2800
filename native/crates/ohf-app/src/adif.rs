@@ -64,7 +64,7 @@ pub fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
         return None;
     }
     let band_hz = match clean.as_str() {
-        "160m" => Some(1_842_000.0),
+        "160m" => Some(1_845_000.0),
         "80m" => Some(3_581_000.0),
         "60m" | "60m3" | "60mch3" => Some(5_357_000.0),
         "60m1" | "60mch1" => Some(5_330_500.0),
@@ -74,9 +74,9 @@ pub fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
         "40m" => Some(7_088_000.0),
         "30m" | "30mn" => Some(10_133_000.0),
         "20m" => Some(14_145_000.0),
-        "17m" => Some(18_106_000.0),
+        "17m" => Some(18_095_000.0),
         "15m" => Some(21_165_000.0),
-        "12m" => Some(24_926_000.0),
+        "12m" => Some(24_908_000.0),
         "10m" => Some(28_110_000.0),
         "6m" => Some(50_330_000.0),
         _ => None,

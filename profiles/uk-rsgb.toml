@@ -66,9 +66,9 @@ power_note = "1.810–1.850 MHz primary (1.810–1.830 non-interference outside 
 
   [[bands.calling]]
   label = "160m Wide"
-  dial_hz = 1840000
+  dial_hz = 1845000
   mode = "wide"
-  note = "RSGB 2.7k digi (shared w/ FT8)"
+  note = "RSGB 2.7k (above 1.840–1.843 FT8)"
 
   [[bands.calling]]
   label = "160m N"

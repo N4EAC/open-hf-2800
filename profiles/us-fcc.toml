@@ -36,9 +36,9 @@ power_note = "1500 W PEP (General/Extra); shared phone & data across 1.8–2.0 M
 
   [[bands.calling]]
   label = "160m"
-  dial_hz = 1842000
+  dial_hz = 1845000
   mode = "wide"
-  note = "US 160m digital calling"
+  note = "US 160m digital calling (above 1.840–1.843 FT8)"
 
 [[bands]]
 band = "80m"
@@ -354,9 +354,9 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
 
   [[bands.calling]]
   label = "17m"
-  dial_hz = 18106000
+  dial_hz = 18095000
   mode = "wide"
-  note = "US 17m calling"
+  note = "US 17m calling (below 18.100 FT8 & 18.105–18.110 § 97.221 ACDS)"
 
 [[bands]]
 band = "15m"
@@ -478,9 +478,9 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24908000
   mode = "wide"
-  note = "US 12m calling"
+  note = "US 12m calling (below 24.915 FT8 & 24.925–24.930 § 97.221 ACDS)"
 
 [[bands]]
 band = "10m"
