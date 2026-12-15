@@ -170,6 +170,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
                 Color::Yellow,
             ));
         }
+        if !l.accept_inbound_connects {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(badge("LISTEN OFF", Color::White, Color::Red));
+        }
         if l.csma_backoff_sec > 0.05 {
             top_spans.push(Span::raw(" "));
             top_spans.push(badge(
@@ -1550,6 +1554,17 @@ mod tests {
             out.contains("NEWEST-REPLY-MARKER"),
             "newest chat line hidden below the box when earlier lines wrap:\n{out}"
         );
+    }
+
+    #[test]
+    fn header_shows_listen_off_while_a_tnc_client_has_paused_the_modem() {
+        let app = seeded_app();
+        assert!(!render_to_string(&app, 160, 30).contains("LISTEN OFF"));
+        if let Some(ls) = app.ctrl.state.lock().unwrap().link_status.as_mut() {
+            ls.accept_inbound_connects = false;
+        }
+        let out = render_to_string(&app, 160, 30);
+        assert!(out.contains("LISTEN OFF"), "LISTEN OFF badge missing from header:\n{out}");
     }
 
     #[test]

@@ -79,6 +79,10 @@ pub const FLAG_WIDE_N1_BRIDGE: u8 = crate::frames::FLAG_FIN;
 
 pub const PEER_SILENT_PROBE_SEC: f64 = 30.0;
 pub const PEER_PROBE_ATTEMPTS: u32 = 3;
+/// Cap HARQ retries on consecutive zero-response timeout cycles (no NACK / no RV0 heard)
+/// to RV0 + RV3 (2 bursts) so a vanished/aborted narrow peer drops in ~60-90 s while live weak
+/// peers that send HARQ NACKs still get full `max_harq_attempts`.
+pub const SILENT_CYCLE_HARQ_ATTEMPTS: u32 = 2;
 pub const CONN_BUSY_COOLDOWN_SEC: f64 = 4.0;
 pub const ID_DROP_RETRY_SEC: f64 = 15.0;
 pub const DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
@@ -168,6 +172,9 @@ pub enum EngineError {
     InvalidArgument(String),
     #[error("PHY error: {0}")]
     Phy(String),
+    /// A session is already Connecting/Connected: `connect()` never takes it over silently.
+    #[error("link busy: {0}")]
+    Busy(String),
 }
 
 /// Link layer FSM state.
@@ -538,6 +545,12 @@ struct PendingControl {
     is_interrogation_reply: bool,
     /// True when sending this SACK expects an immediate peer burst (mid-file DATA_BURST or HARQ NACK).
     expect_peer_followup: bool,
+    /// True when completing/dropping this control frame finishes a `Disconnecting -> Idle` transition
+    /// (local `DISCONNECT` or remote-disconnect EOT `ID_FRAME`).
+    ends_disconnect: bool,
+    /// True for periodic 9-minute `ID_FRAME`s queued during an active link (stripped on teardown so
+    /// they never key PTT after transitioning to `Idle`).
+    is_periodic_id: bool,
     held_since: Option<MonoTime>,
     ctx_dial_hz: Option<f64>,
     ctx_ignore_busy: bool,
@@ -627,6 +640,9 @@ struct PendingCwId {
     text: String,
     not_before: MonoTime,
     expires: MonoTime,
+    /// True when completing/expiring/cancelling this CW ID finishes `Disconnecting -> Idle`.
+    /// Inherited if `send_cw_id_now()` overwrites an in-flight disconnect CW ID so manual ID never wedges teardown.
+    ends_disconnect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1024,6 +1040,100 @@ impl EngineState {
         }
     }
 
+    /// Remove session-owned control frames and any non-manual CW ID so teardown transitions never
+    /// leak a queued `SACK`, duplicate `DISCONNECT`, or stale `periodic` ID after `IDLE`.
+    fn purge_session_control_tx_locked(&mut self) {
+        self.pending_control_tx
+            .retain(|c| !c.session_bound && !c.ends_disconnect && !c.is_periodic_id);
+        if let Some(cw) = &self.pending_cw_id {
+            if cw.reason != "manual" {
+                self.pending_cw_id = None;
+            }
+        }
+    }
+
+    fn finish_disconnect_to_idle_locked(&mut self) -> Option<String> {
+        let old_p = self.reset_session_state_locked(false);
+        self.purge_session_control_tx_locked();
+        self.link_state = LinkState::Idle;
+        self.peer_addr = None;
+        self.active_called_addr = None;
+        self.connect_originator.clear();
+        self.session_carrier_hz = USB_CARRIER_HZ as f64;
+        self.restore_base_narrow_mode_locked();
+        self.id_tracker.clear_pending_id();
+        self.id_retry_after = None;
+        old_p
+    }
+
+    /// Queue the end-of-communication station ID (47 CFR § 97.119(a)) this session still owes:
+    /// audio CW ID when enabled, else an EOT `ID_FRAME` marked `ends_disconnect`. Returns `false`
+    /// when no ID is owed or TX is held. Must run while `peer_addr` / `session_id` / `connect_originator`
+    /// are still set. CW uses the `peer_disconnect` reason so it waits for a clear channel (bounded by its TTL).
+    fn queue_eot_id_locked(&mut self, now: MonoTime, cw_delay_sec: f64, dial_hz: Option<f64>) -> bool {
+        if self.tx_hold {
+            return false;
+        }
+        if self.cw_id_enabled {
+            if self.session_had_tx || self.id_tracker.id_due_eot() {
+                self.queue_cw_id_locked(now, "peer_disconnect", "", cw_delay_sec, 15.0);
+                return true;
+            }
+            return false;
+        }
+        if !self.id_tracker.id_due_eot() {
+            return false;
+        }
+        let dst = self
+            .peer_addr
+            .clone()
+            .unwrap_or_else(|| CallsignAddress::parse("CQ").unwrap());
+        let is_reply = self.connect_originator == "remote";
+        let seq = self.alloc_seq();
+        let mut id_f = L2Frame::new(FrameType::IdFrame, self.local_addr.clone(), dst);
+        id_f.seq = seq;
+        id_f.session_id = self.session_id;
+        id_f.flags = FrameFlags {
+            eot_id: true,
+            ..Default::default()
+        }
+        .to_u8();
+        id_f.meta = vec![cbor_kv(
+            "id",
+            CborValue::Text(format!("DE {} 73", self.local_addr.format_call())),
+        )];
+        let ctrl_g = self.control_gear;
+        let c_hz = self.session_carrier_hz;
+        let id = self.queue_control_tx_with_reply_locked(id_f, ctrl_g, c_hz, false, is_reply, dial_hz);
+        if let Some(item) = self.pending_control_tx.iter_mut().find(|c| c.id == id) {
+            item.ends_disconnect = true;
+        }
+        true
+    }
+
+    /// End the session. When an end-of-communication ID is owed, send it first: stay in
+    /// `Disconnecting` (peer already cleared) until it goes out, is dropped or expires, so a
+    /// shared-radio host does not see DISCONNECTED while PTT is still about to key.
+    fn end_session_after_eot_locked(
+        &mut self,
+        now: MonoTime,
+        cw_delay_sec: f64,
+        dial_hz: Option<f64>,
+    ) -> Option<String> {
+        self.purge_session_control_tx_locked();
+        if self.queue_eot_id_locked(now, cw_delay_sec, dial_hz) {
+            let old_p = self.reset_session_state_locked(false);
+            self.link_state = LinkState::Disconnecting;
+            self.peer_addr = None;
+            self.active_called_addr = None;
+            self.connect_originator.clear();
+            self.session_carrier_hz = USB_CARRIER_HZ as f64;
+            old_p
+        } else {
+            self.finish_disconnect_to_idle_locked()
+        }
+    }
+
     fn queue_cw_id_locked(&mut self, now: MonoTime, reason: &str, text: &str, delay_sec: f64, ttl_sec: f64) {
         let trimmed = text.trim();
         let msg = if trimmed.is_empty() {
@@ -1034,11 +1144,15 @@ impl EngineState {
         };
         let not_before = now + Duration::from_secs_f64(delay_sec.max(0.0));
         let expires = not_before + Duration::from_secs_f64(ttl_sec.max(2.0));
+        let ends_disconnect = reason == "disconnect"
+            || reason == "peer_disconnect"
+            || self.pending_cw_id.as_ref().is_some_and(|c| c.ends_disconnect);
         self.pending_cw_id = Some(PendingCwId {
             reason: reason.to_owned(),
             text: msg,
             not_before,
             expires,
+            ends_disconnect,
         });
     }
 
@@ -1078,6 +1192,8 @@ impl EngineState {
             session_bound,
             is_interrogation_reply,
             expect_peer_followup: false,
+            ends_disconnect: false,
+            is_periodic_id: false,
             held_since: None,
             ctx_dial_hz: dial_hz,
             ctx_ignore_busy: self.ignore_busy,
@@ -2147,17 +2263,24 @@ impl OpenHFLinkEngine {
             consider(rel.ready_at);
         }
         if let Some(cw) = &st.pending_cw_id {
-            consider(cw.not_before);
+            let now = self.core.clock.now();
+            if now < cw.not_before {
+                consider(cw.not_before);
+            } else {
+                consider(cw.expires);
+            }
         }
         if let Some(retry_t) = st.id_retry_after {
             consider(retry_t);
         }
-        if st.beacon_cfg.enabled {
+        if st.beacon_cfg.enabled && st.accept_inbound_connects {
             if let Some(nt) = st.beacon_cfg.next_tx_mono {
                 consider(nt);
             }
         }
-        if st.id_tracker.tx_since_last_id {
+        if matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
+            && st.id_tracker.tx_since_last_id
+        {
             if let Some(last_id) = st.id_tracker.last_id_monotonic {
                 consider(last_id + Duration::from_secs_f64(st.id_tracker.max_interval_sec));
             }
@@ -2192,7 +2315,18 @@ impl OpenHFLinkEngine {
     }
 
     pub fn set_accept_inbound_connects(&self, accept: bool) {
-        self.core.state.lock().unwrap().accept_inbound_connects = accept;
+        let changed = {
+            let mut st = self.core.state.lock().unwrap();
+            let prev = st.accept_inbound_connects;
+            st.accept_inbound_connects = accept;
+            if !accept {
+                st.pending_auto_relays.clear();
+            }
+            prev != accept
+        };
+        if changed {
+            self.core.emit_status();
+        }
     }
 
     pub fn set_tx_expire_sec(&self, sec: f64) {
@@ -2400,11 +2534,21 @@ impl OpenHFLinkEngine {
         let peer_addr = CallsignAddress::parse(peer_callsign)?;
         let old_peer = {
             let mut st = self.core.state.lock().unwrap();
+            if matches!(st.link_state, LinkState::Connecting | LinkState::Connected) {
+                // Issue #62: taking over a live session would leave the old peer repeating DATA with no
+                // DISCONNECT. The caller must DISCONNECT (or ABORT) first.
+                let cur = st.peer_addr.as_ref().map(|p| p.format_call()).unwrap_or_default();
+                return Err(EngineError::Busy(format!(
+                    "{} with {cur}; disconnect first",
+                    st.link_state.as_str()
+                )));
+            }
             if let Some(cw) = &st.pending_cw_id {
-                if cw.reason == "disconnect" || cw.reason == "peer_disconnect" {
+                if cw.ends_disconnect {
                     st.pending_cw_id = None;
                 }
             }
+            st.pending_control_tx.retain(|c| !c.ends_disconnect);
             st.restore_base_narrow_mode_locked();
             let keep_q = st.peer_addr.is_none();
             let old_p = st.reset_session_state_locked(keep_q);
@@ -2466,32 +2610,52 @@ impl OpenHFLinkEngine {
 
     pub fn disconnect(&self) {
         let dial_hz = self.core.backend.cached_dial_freq_hz();
-        let mut st = self.core.state.lock().unwrap();
-        let Some(peer) = st.peer_addr.clone() else {
-            st.link_state = LinkState::Idle;
-            return;
+        let (emit_s, old_peer) = {
+            let mut st = self.core.state.lock().unwrap();
+            if st.link_state == LinkState::Disconnecting {
+                // Already tearing down (queued DISCONNECT or EOT ID in flight): ignore duplicate call.
+                return;
+            }
+            if let Some(peer) = st.peer_addr.clone() {
+                st.purge_session_control_tx_locked();
+                st.link_state = LinkState::Disconnecting;
+                if st.session_id != 0 {
+                    st.last_disconnected_session = Some((peer.format_call(), st.session_id, self.core.clock.now()));
+                }
+                let seq = st.alloc_seq();
+                let mut frame = L2Frame::new(FrameType::Disconnect, st.session_local_addr(), peer);
+                frame.seq = seq;
+                frame.session_id = st.session_id;
+                frame.flags = FrameFlags {
+                    eot_id: true,
+                    ..Default::default()
+                }
+                .to_u8();
+                frame.meta = vec![cbor_kv(
+                    "id",
+                    CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
+                )];
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                let id = st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, false, false, dial_hz);
+                if let Some(item) = st.pending_control_tx.iter_mut().find(|c| c.id == id) {
+                    item.ends_disconnect = true;
+                }
+                st.in_flight = None;
+                (false, None)
+            } else if st.link_state != LinkState::Idle {
+                let op = st.finish_disconnect_to_idle_locked();
+                (true, op)
+            } else {
+                (false, None)
+            }
         };
-        st.link_state = LinkState::Disconnecting;
-        if st.session_id != 0 {
-            st.last_disconnected_session = Some((peer.format_call(), st.session_id, self.core.clock.now()));
+        if let Some(old_cs) = old_peer {
+            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
         }
-        let seq = st.alloc_seq();
-        let mut frame = L2Frame::new(FrameType::Disconnect, st.session_local_addr(), peer);
-        frame.seq = seq;
-        frame.session_id = st.session_id;
-        frame.flags = FrameFlags {
-            eot_id: true,
-            ..Default::default()
+        if emit_s {
+            self.core.emit_state();
         }
-        .to_u8();
-        frame.meta = vec![cbor_kv(
-            "id",
-            CborValue::Text(format!("DE {} SK", st.local_addr.format_call())),
-        )];
-        let ctrl_g = st.control_gear;
-        let c_hz = st.session_carrier_hz;
-        st.queue_control_tx_locked(frame, ctrl_g, c_hz, false, dial_hz);
-        st.in_flight = None;
     }
 
     pub fn abort(&self) {
@@ -2508,14 +2672,9 @@ impl OpenHFLinkEngine {
             st.pending_beacons_tx.clear();
             st.pending_auto_relays.clear();
             st.pending_cw_id = None;
-            let old_p = st.reset_session_state_locked(false);
+            st.last_disconnected_session = None;
+            let old_p = st.finish_disconnect_to_idle_locked();
             st.last_disconnect_reason = "aborted".to_owned();
-            st.link_state = LinkState::Idle;
-            st.peer_addr = None;
-            st.active_called_addr = None;
-            st.connect_originator.clear();
-            st.session_carrier_hz = USB_CARRIER_HZ as f64;
-            st.restore_base_narrow_mode_locked();
             st.tx_event_seq += 1;
             old_p
         };
@@ -2528,18 +2687,31 @@ impl OpenHFLinkEngine {
     }
 
     pub fn set_cw_id_enabled(&self, enabled: bool) -> bool {
-        let cur = {
+        let (cur, emit_s, old_peer) = {
             let mut st = self.core.state.lock().unwrap();
             st.cw_id_enabled = enabled;
+            let mut emit = false;
+            let mut old_p = None;
             if !st.cw_id_enabled {
                 if let Some(cw) = &st.pending_cw_id {
                     if cw.reason != "manual" {
+                        let is_disc_cw = cw.ends_disconnect;
                         st.pending_cw_id = None;
+                        if is_disc_cw && st.link_state == LinkState::Disconnecting {
+                            old_p = st.finish_disconnect_to_idle_locked();
+                            emit = true;
+                        }
                     }
                 }
             }
-            st.cw_id_enabled
+            (st.cw_id_enabled, emit, old_p)
         };
+        if let Some(old_cs) = old_peer {
+            self.core.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if emit_s {
+            self.core.emit_state();
+        }
         self.core.trace(&format!(
             "[ID] Audio CW ID {}",
             if cur { "enabled" } else { "disabled" }
@@ -4596,6 +4768,7 @@ impl EngineCore {
             nav_remaining_sec: round1(st.mac.nav_remaining_sec(now)) as f32,
             nav_source: st.mac.nav_source(now).map(str::to_owned),
             csma_backoff_sec: round1(st.mac.csma_remaining_sec(now)) as f32,
+            accept_inbound_connects: st.accept_inbound_connects,
             joined_talkgroups: st.joined_talkgroups.iter().cloned().collect(),
             relay_enabled: st.relay_enabled && !st.unattended,
             relay_tx_count: st.relay_tx_count,
@@ -4859,19 +5032,14 @@ impl EngineCore {
                 let mut old_p = None;
                 {
                     let mut st = self.state.lock().unwrap();
-                    if c.frame.ftype == FrameType::IdFrame {
-                        let retry_at = now + Duration::from_secs_f64(ID_DROP_RETRY_SEC);
-                        st.id_retry_after = Some(st.id_retry_after.map_or(retry_at, |p| p.max(retry_at)));
-                    } else if c.frame.ftype == FrameType::Disconnect
+                    if (c.frame.ftype == FrameType::Disconnect || c.ends_disconnect)
                         && st.link_state == LinkState::Disconnecting
                     {
-                        old_p = st.reset_session_state_locked(false);
-                        st.link_state = LinkState::Idle;
-                        st.peer_addr = None;
-                        st.connect_originator.clear();
-                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                        st.restore_base_narrow_mode_locked();
+                        old_p = st.finish_disconnect_to_idle_locked();
                         emit_s = true;
+                    } else if c.frame.ftype == FrameType::IdFrame {
+                        let retry_at = now + Duration::from_secs_f64(ID_DROP_RETRY_SEC);
+                        st.id_retry_after = Some(st.id_retry_after.map_or(retry_at, |p| p.max(retry_at)));
                     }
                 }
                 (
@@ -4925,6 +5093,8 @@ impl EngineCore {
         let dial = self.backend.cached_dial_freq_hz();
         let mut drops: Vec<(DroppedItem, &'static str, String)> = Vec::new();
         let mut wait_logs: Vec<(TxHistoryItem, Option<f64>)> = Vec::new();
+        let mut cw_disc_emit_state = false;
+        let mut cw_disc_old_peer: Option<String> = None;
 
         {
             let mut st = self.state.lock().unwrap();
@@ -5057,7 +5227,7 @@ impl EngineCore {
                     item.ctx_narrow = cur_narrow;
                     st.tx_event_seq += 1;
                 }
-                let is_disc = item.frame.ftype == FrameType::Disconnect;
+                let is_disc = item.frame.ftype == FrameType::Disconnect || item.ends_disconnect;
                 if let Some((drop_st, reason)) = check_drop_condition(
                     now,
                     item.held_since,
@@ -5077,8 +5247,26 @@ impl EngineCore {
                 }
             }
             st.pending_control_tx = keep_c;
+
+            // 4. Expire pending CW ID (even under tx_hold so Disconnecting never wedges).
+            if let Some(cw) = &st.pending_cw_id {
+                if now > cw.expires {
+                    let is_disc_cw = cw.ends_disconnect;
+                    st.pending_cw_id = None;
+                    if is_disc_cw && st.link_state == LinkState::Disconnecting {
+                        cw_disc_old_peer = st.finish_disconnect_to_idle_locked();
+                        cw_disc_emit_state = true;
+                    }
+                }
+            }
         }
 
+        if let Some(old_cs) = cw_disc_old_peer {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if cw_disc_emit_state {
+            self.emit_state();
+        }
         for (rec, exp) in wait_logs {
             self.log_tx_item(&rec, exp);
         }
@@ -5647,7 +5835,11 @@ impl EngineCore {
         pkt: &RxBurstPacket,
         dial_hz: Option<f64>,
     ) -> Option<String> {
-        if st.link_state != LinkState::Idle || st.tx_hold || frame.session_id == 0 {
+        if st.link_state != LinkState::Idle
+            || st.tx_hold
+            || !st.accept_inbound_connects
+            || frame.session_id == 0
+        {
             return None;
         }
         let (peer_str, disc_sid, disc_mono) = st.last_disconnected_session.clone()?;
@@ -5867,13 +6059,14 @@ impl EngineCore {
             }
         }
 
-        // 2. Enforce § 97.119 periodic 10-minute ID timer
+        // 2. Enforce § 97.119 periodic 10-minute ID timer (active links only — never key up while IDLE)
         let now = self.clock.now();
         {
             let dial_hz = self.backend.cached_dial_freq_hz();
             let mut st = self.state.lock().unwrap();
             let retry_ok = st.id_retry_after.is_none_or(|t| now >= t);
-            if st.id_tracker.id_due_periodic(now) && retry_ok {
+            let link_active = matches!(st.link_state, LinkState::Connecting | LinkState::Connected);
+            if link_active && st.id_tracker.id_due_periodic(now) && retry_ok {
                 if st.cw_id_enabled {
                     if st.pending_cw_id.is_none() {
                         st.queue_cw_id_locked(now, "periodic", "", 0.0, 30.0);
@@ -5906,7 +6099,10 @@ impl EngineCore {
                     )];
                     let ctrl_g = st.control_gear;
                     let c_hz = st.session_carrier_hz;
-                    st.queue_control_tx_locked(frame, ctrl_g, c_hz, false, dial_hz);
+                    let id = st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, false, false, dial_hz);
+                    if let Some(item) = st.pending_control_tx.iter_mut().find(|c| c.id == id) {
+                        item.is_periodic_id = true;
+                    }
                 }
             }
         }
@@ -5927,6 +6123,7 @@ impl EngineCore {
             let item_id = ctrl_item.id;
             let session_bound = ctrl_item.session_bound;
             let expect_peer_followup = ctrl_item.expect_peer_followup;
+            let ends_disconnect = ctrl_item.ends_disconnect;
             let is_id = matches!(
                 frm.ftype,
                 FrameType::IdFrame
@@ -6010,21 +6207,34 @@ impl EngineCore {
                 self.maybe_complete_qsy_tune_after_accept(item_id);
             }
 
-            if frm.ftype == FrameType::Disconnect && !held_mid_encode && (passed || !deferred) {
+            if (frm.ftype == FrameType::Disconnect || ends_disconnect)
+                && !held_mid_encode
+                && (passed || !deferred)
+            {
                 let now_disc = self.clock.now();
                 let (emit_s, old_p) = {
                     let mut st = self.state.lock().unwrap();
                     if st.link_state == LinkState::Disconnecting {
-                        let op = st.reset_session_state_locked(false);
-                        st.link_state = LinkState::Idle;
-                        st.peer_addr = None;
-                        st.connect_originator.clear();
-                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                        st.restore_base_narrow_mode_locked();
-                        if st.cw_id_enabled && sent_ctrl && !stopping_now && !st.tx_hold {
+                        if frm.ftype == FrameType::Disconnect
+                            && st.cw_id_enabled
+                            && sent_ctrl
+                            && !stopping_now
+                            && !st.tx_hold
+                        {
+                            let op = st.reset_session_state_locked(false);
+                            st.purge_session_control_tx_locked();
+                            st.peer_addr = None;
+                            st.active_called_addr = None;
+                            st.connect_originator.clear();
+                            st.session_carrier_hz = USB_CARRIER_HZ as f64;
                             st.queue_cw_id_locked(now_disc, "disconnect", "", 0.0, 15.0);
+                            // Hold Disconnecting until the EOT CW ID completes so shared-radio hosts
+                            // (e.g. linbpq) do not see DISCONNECTED while PTT is still about to key.
+                            (false, op)
+                        } else {
+                            let op = st.finish_disconnect_to_idle_locked();
+                            (true, op)
                         }
-                        (true, op)
                     } else {
                         (false, None)
                     }
@@ -6040,29 +6250,56 @@ impl EngineCore {
         }
 
         // 3a. Drain queued audio CW ID
-        let cw_job: Option<PendingCwId> = {
+        let (cw_job, cw_expired_emit, cw_expired_old_p): (Option<PendingCwId>, bool, Option<String>) = {
             let now_cw = self.clock.now();
             let held_cw = self.is_tx_held();
             let mut st = self.state.lock().unwrap();
             if let Some(cw) = st.pending_cw_id.clone() {
                 if now_cw > cw.expires {
+                    let is_disc_cw = cw.ends_disconnect;
                     st.pending_cw_id = None;
-                    None
+                    if is_disc_cw && st.link_state == LinkState::Disconnecting {
+                        (None, true, st.finish_disconnect_to_idle_locked())
+                    } else {
+                        (None, false, None)
+                    }
                 } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !held_cw) {
                     st.pending_cw_id = None;
-                    Some(cw)
+                    (Some(cw), false, None)
                 } else {
-                    None
+                    (None, false, None)
                 }
             } else {
-                None
+                (None, false, None)
             }
         };
+        if let Some(old_cs) = cw_expired_old_p {
+            self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+        }
+        if cw_expired_emit {
+            self.emit_state();
+        }
         if let Some(cw) = cw_job {
             let sent_cw = self.transmit_cw_id(&cw.reason, &cw.text);
             if !sent_cw && cw.reason == "periodic" && !self.state.lock().unwrap().tx_hold {
                 self.state.lock().unwrap().id_retry_after =
                     Some(self.clock.now() + Duration::from_secs_f64(5.0));
+            }
+            if cw.ends_disconnect {
+                let (emit_s, old_p) = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.link_state == LinkState::Disconnecting {
+                        (true, st.finish_disconnect_to_idle_locked())
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(old_cs) = old_p {
+                    self.phy.lock().unwrap().clear_peer_entries(&old_cs);
+                }
+                if emit_s {
+                    self.emit_state();
+                }
             }
             return;
         }
@@ -6071,6 +6308,7 @@ impl EngineCore {
         {
             let now = self.clock.now();
             let held_now = self.is_tx_held();
+            let dial_eot = self.backend.cached_dial_freq_hz();
             let mut watchdog_fired: Option<(String, f64, Option<String>)> = None;
             {
                 let mut st = self.state.lock().unwrap();
@@ -6089,12 +6327,8 @@ impl EngineCore {
                             .as_ref()
                             .map(CallsignAddress::format_call)
                             .unwrap_or_else(|| "peer".to_owned());
-                        let old_p = st.reset_session_state_locked(false);
-                        st.link_state = LinkState::Idle;
-                        st.peer_addr = None;
-                        st.connect_originator.clear();
-                        st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                        st.restore_base_narrow_mode_locked();
+                        let old_p = st.end_session_after_eot_locked(now, 0.0, dial_eot);
+                        st.last_disconnect_reason = "timeout".to_owned();
                         watchdog_fired = Some((peer_s, elapsed, old_p));
                     }
                 } else {
@@ -6133,7 +6367,7 @@ impl EngineCore {
             let now = self.clock.now();
             let matured: Vec<LastRelayableMsg> = {
                 let mut st = self.state.lock().unwrap();
-                if st.unattended || !st.relay_enabled || st.tx_hold {
+                if st.unattended || !st.relay_enabled || st.tx_hold || !st.accept_inbound_connects {
                     st.pending_auto_relays.clear();
                     Vec::new()
                 } else {
@@ -6165,7 +6399,7 @@ impl EngineCore {
                         let rate_ok = st.last_auto_relay_mono.is_none_or(|t| {
                             now.saturating_duration_since(t).as_secs_f64() >= RELAY_MIN_INTERVAL_SEC
                         });
-                        if rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold {
+                        if rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold && st.accept_inbound_connects {
                             let use_seq = st.alloc_seq();
                             let mut frame =
                                 L2Frame::new(FrameType::Dgram, st.local_addr.clone(), dst_addr);
@@ -6198,7 +6432,7 @@ impl EngineCore {
                                 "[RELAY] Auto-relaying 1-hop {} (seq={}) to {}",
                                 msg.orig, msg.seq, msg.group
                             ));
-                        } else if !rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold {
+                        } else if !rate_ok && !st.unattended && st.relay_enabled && !st.tx_hold && st.accept_inbound_connects {
                             // Rate-limited: defer (never drop) until the minimum relay spacing has
                             // passed. Another station's relay of the same message still cancels it.
                             let next_at = st
@@ -6414,6 +6648,7 @@ impl EngineCore {
             if st.in_flight.is_none() && !st.pending_beacons_tx.is_empty() {
                 (Some(st.pending_beacons_tx[0].clone()), true)
             } else if st.link_state == LinkState::Idle
+                && st.accept_inbound_connects
                 && st.in_flight.is_none()
                 && st.beacon_cfg.enabled
                 && st.beacon_cfg.next_tx_mono.is_some_and(|t| now >= t)
@@ -6606,6 +6841,7 @@ impl EngineCore {
             carrier_hz: f64,
         }
         let mut watchdog_drop: Option<(String, u32, GearId, Option<String>)> = None;
+        let dial_eot = self.backend.cached_dial_freq_hz();
         let to_tx: Option<ScheduledTx> = {
             let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
@@ -6638,9 +6874,21 @@ impl EngineCore {
                         inf_snapshot.frame.ftype,
                         FrameType::Data | FrameType::DataBurst
                     );
-                    if probe_failed || inf_snapshot.attempts >= st.max_harq_attempts {
+                    let attempt_limit = if is_data_like
+                        && !inf_snapshot.is_probe
+                        && st.consecutive_link_timeouts > 0
+                        && !inf_snapshot.had_harq_nack
+                        && !inf_snapshot.peer_has_rv0
+                    {
+                        st.max_harq_attempts.min(SILENT_CYCLE_HARQ_ATTEMPTS)
+                    } else {
+                        st.max_harq_attempts
+                    };
+                    if probe_failed || inf_snapshot.attempts >= attempt_limit {
                         st.consecutive_link_timeouts += 1;
                         let min_gear_id = st.acm.ladder()[st.acm.min_idx].gear_id;
+                        // DATA only gives up after a cycle at the survival floor (#4); the final
+                        // cycle below jumps straight there, so this costs at most one extra cycle.
                         let at_survival_floor = !is_data_like || inf_snapshot.gear_id == min_gear_id;
                         if probe_failed
                             || (at_survival_floor && st.consecutive_link_timeouts >= st.max_link_timeouts)
@@ -6652,16 +6900,18 @@ impl EngineCore {
                                 .unwrap_or_else(|| "peer".to_owned());
                             let cycles = st.consecutive_link_timeouts;
                             let last_g = inf_snapshot.gear_id;
-                            let old_p = st.reset_session_state_locked(false);
+                            let old_p = st.end_session_after_eot_locked(now, 0.0, dial_eot);
                             st.last_disconnect_reason = "timeout".to_owned();
-                            st.link_state = LinkState::Idle;
-                            st.peer_addr = None;
-                            st.connect_originator.clear();
-                            st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                            st.restore_base_narrow_mode_locked();
                             watchdog_drop = Some((peer_s, cycles, last_g, old_p));
                         } else {
-                            let new_gear = st.acm.update_from_feedback(None, None, None, false, 0);
+                            let final_cycle =
+                                st.consecutive_link_timeouts >= st.max_link_timeouts.saturating_sub(1);
+                            let new_gear = if final_cycle {
+                                st.acm.reset_to(min_gear_id);
+                                min_gear_id
+                            } else {
+                                st.acm.update_from_feedback(None, None, None, false, 0)
+                            };
                             if is_data_like {
                                 if !st.rechunk_in_flight_for_current_gear_locked() {
                                     let new_seq = st.alloc_seq();
@@ -6679,7 +6929,7 @@ impl EngineCore {
                                 }
                             } else {
                                 let new_seq = st.alloc_seq();
-                                let use_g = if st.consecutive_link_timeouts >= st.max_link_timeouts.saturating_sub(1) {
+                                let use_g = if final_cycle {
                                     min_gear_id
                                 } else {
                                     st.control_gear
@@ -6792,12 +7042,7 @@ impl EngineCore {
                             let inf = st.in_flight.as_mut().unwrap();
                             inf.attempts = inf.attempts.saturating_sub(1);
                         } else if ftype == FrameType::Connect {
-                            old_p = st.reset_session_state_locked(false);
-                            st.link_state = LinkState::Idle;
-                            st.peer_addr = None;
-                            st.connect_originator.clear();
-                            st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                            st.restore_base_narrow_mode_locked();
+                            old_p = st.finish_disconnect_to_idle_locked();
                             emit_s = true;
                         } else {
                             let now_b = self.clock.now();
@@ -6817,12 +7062,8 @@ impl EngineCore {
                                 reg_abort_trace = Some(format!(
                                     "[REGULATORY] Session with {peer_s} aborted: TX remained blocked for {elapsed_b:.1}s"
                                 ));
-                                old_p = st.reset_session_state_locked(false);
-                                st.link_state = LinkState::Idle;
-                                st.peer_addr = None;
-                                st.connect_originator.clear();
-                                st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                                st.restore_base_narrow_mode_locked();
+                                old_p = st.finish_disconnect_to_idle_locked();
+                                st.last_disconnect_reason = "regulatory_abort".to_owned();
                                 emit_s = true;
                             }
                         }
@@ -7352,6 +7593,7 @@ impl EngineCore {
 
                 let want_ack = frame.is_ack_req()
                     && !st.tx_hold
+                    && st.accept_inbound_connects
                     && (addressed_to_us || (frame.dst.broadcast && st.auto_ack_anycast_dgrams));
                 let mut fn_flag = hdr.narrow_mode || st.narrow_only || st.narrow_locked;
                 if want_ack {
@@ -7499,7 +7741,12 @@ impl EngineCore {
                             };
                             st.last_relayable_msg = Some(rel_msg.clone());
                             // Queue attended-only 1-hop auto-relay with randomized backoff for suppression
-                            if !st.unattended && st.relay_enabled && !st.tx_hold && is_joined {
+                            if !st.unattended
+                                && st.relay_enabled
+                                && !st.tx_hold
+                                && st.accept_inbound_connects
+                                && is_joined
+                            {
                                 let delay = st.rng.gen_uniform(
                                     RELAY_BACKOFF_MIN_SEC,
                                     RELAY_BACKOFF_MIN_SEC + RELAY_BACKOFF_SPAN_SEC,
@@ -9117,11 +9364,8 @@ impl EngineCore {
                     && ((frame.session_id != 0 && frame.session_id == st.session_id)
                         || (frame.session_id == 0 && st.last_connect_seq == Some(frame.seq)));
 
-                if !is_dup_connect {
-                    st.restore_base_narrow_mode_locked();
-                }
-
                 let mut reg_blocked = false;
+                let mut force_session_narrow = false;
                 if st.unattended {
                     if (!has_live_cat && st.profile.rules.unattended_requires_cat)
                         || dial_hz.is_none_or(|d| d <= 0.0)
@@ -9146,26 +9390,41 @@ impl EngineCore {
                                 ));
                                 reg_blocked = true;
                             } else {
-                                st.session_forced_narrow = true;
-                                st.narrow_only = true;
-                                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
-                                st.control_gear = GearId::N1;
+                                force_session_narrow = true;
                             }
                         }
                     }
-                } else if (st.narrow_only
-                    || st.narrow_locked
-                    || frame.is_narrow()
-                    || (hdr.narrow_mode && (rx_slot_hz - USB_CARRIER_HZ as f64).abs() > 50.0))
-                    && !st.narrow_only
-                {
-                    st.session_forced_narrow = true;
-                    st.narrow_only = true;
-                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
-                    st.control_gear = GearId::N1;
+                } else {
+                    let effective_base_narrow = if is_dup_connect {
+                        st.narrow_only
+                    } else {
+                        st.base_narrow_only
+                    };
+                    if (st.narrow_locked
+                        || frame.is_narrow()
+                        || (hdr.narrow_mode && (rx_slot_hz - USB_CARRIER_HZ as f64).abs() > 50.0))
+                        && !effective_base_narrow
+                    {
+                        force_session_narrow = true;
+                    }
                 }
 
                 if !reg_blocked {
+                    if !is_dup_connect {
+                        if let Some(cw) = &st.pending_cw_id {
+                            if cw.ends_disconnect {
+                                st.pending_cw_id = None;
+                            }
+                        }
+                        st.pending_control_tx.retain(|c| !c.ends_disconnect);
+                        st.restore_base_narrow_mode_locked();
+                    }
+                    if force_session_narrow && !st.narrow_only {
+                        st.session_forced_narrow = true;
+                        st.narrow_only = true;
+                        st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                        st.control_gear = GearId::N1;
+                    }
                     if !is_dup_connect {
                         let crossed_id = if st.link_state == LinkState::Connecting
                             && st.peer_addr.as_ref() == Some(&frame.src)
@@ -9392,40 +9651,9 @@ impl EngineCore {
                     st.session_id
                 ));
             } else {
-                let had_tx = st.session_had_tx || st.id_tracker.id_due_eot();
-                if st.cw_id_enabled {
-                    if had_tx {
-                        st.queue_cw_id_locked(self.clock.now(), "peer_disconnect", "", 0.15, 15.0);
-                    }
-                } else if st.id_tracker.id_due_eot() {
-                    let dst = st
-                        .peer_addr
-                        .clone()
-                        .unwrap_or_else(|| CallsignAddress::parse("CQ").unwrap());
-                    let seq = st.alloc_seq();
-                    let mut id_f = L2Frame::new(FrameType::IdFrame, st.local_addr.clone(), dst);
-                    id_f.seq = seq;
-                    id_f.session_id = st.session_id;
-                    id_f.flags = FrameFlags {
-                        eot_id: true,
-                        ..Default::default()
-                    }
-                    .to_u8();
-                    id_f.meta = vec![cbor_kv(
-                        "id",
-                        CborValue::Text(format!("DE {} 73", st.local_addr.format_call())),
-                    )];
-                    let ctrl_g = st.control_gear;
-                    let c_hz = st.session_carrier_hz;
-                    st.queue_control_tx_locked(id_f, ctrl_g, c_hz, false, dial_hz);
-                }
-                old_peer = st.reset_session_state_locked(false);
+                // Holds Disconnecting until the final EOT ID goes out (see end_session_after_eot_locked).
+                old_peer = st.end_session_after_eot_locked(self.clock.now(), 0.15, dial_hz);
                 st.last_disconnect_reason = "peer_disconnect".to_owned();
-                st.link_state = LinkState::Idle;
-                st.peer_addr = None;
-                st.connect_originator.clear();
-                st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                st.restore_base_narrow_mode_locked();
                 emit_s = true;
             }
         }
@@ -10870,5 +11098,680 @@ mod tests {
         for ft in [FrameType::Data, FrameType::DataBurst, FrameType::Sack] {
             assert!(is_qsy_commit_evidence(ft), "{ft:?} is session traffic");
         }
+    }
+
+    #[test]
+    fn periodic_id_does_not_fire_while_idle_or_after_abort_issue_62() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        cfg.id_interval_sec = 0.05;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+
+        // 1. Even if id_tracker looks overdue while IDLE (e.g. after a stray TX or PING),
+        // run_tick() must NEVER key the radio with an autonomous ID_FRAME.
+        eng.force_periodic_id_due();
+        eng.core.run_tick(Duration::ZERO);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng.get_status().frames_tx,
+            0,
+            "periodic ID_FRAME must never fire while IDLE"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().pending_control_tx.is_empty(),
+            "no ID_FRAME may be queued while IDLE"
+        );
+
+        // 2. Same with CW ID enabled while IDLE.
+        eng.set_cw_id_enabled(true);
+        eng.force_periodic_id_due();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng.get_status().cw_id_tx_count,
+            0,
+            "periodic CW ID must never fire while IDLE"
+        );
+
+        // 3. During an active CONNECTED session, periodic ID DOES fire (both CW and digital ID_FRAME),
+        // and calling abort() clears pending ID debt so it stays silent afterward.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x1234;
+        }
+        eng.set_cw_id_enabled(false);
+        eng.force_periodic_id_due();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng.get_status().frames_tx,
+            1,
+            "periodic ID_FRAME must fire while CONNECTED"
+        );
+
+        // Record un-ID'd DATA TX during session, then abort -> tx_since_last_id must be cleared!
+        eng.force_periodic_id_due();
+        eng.abort();
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(
+            !eng.core.state.lock().unwrap().id_tracker.id_due_eot(),
+            "abort() must clear tx_since_last_id so no delayed ID fires after abort"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().last_disconnected_session.is_none(),
+            "abort() must stay strictly silent and not arm stale-DATA DISCONNECT replies"
+        );
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.get_status().frames_tx, 1, "no TX allowed after abort()");
+    }
+
+    #[test]
+    fn disconnect_holds_idle_until_eot_id_finishes_issue_62() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+
+        let states: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st_log = Arc::clone(&states);
+        eng.set_callbacks(EngineCallbacks {
+            on_state_change: Some(Arc::new(move |s, _| {
+                st_log.lock().unwrap().push(s.to_owned());
+            })),
+            ..Default::default()
+        });
+
+        // 1. Peer DISCONNECT with cw_id_enabled=false and un-ID'd TX:
+        // must hold Disconnecting until the EOT ID_FRAME finishes, THEN emit IDLE.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x4321;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(eng.core.clock.now(), false);
+        }
+        let mut disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        disc.session_id = 0x4321;
+        eng.core.handle_disconnect(&disc);
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Disconnecting,
+            "peer DISCONNECT must hold Disconnecting until queued EOT ID_FRAME transmits"
+        );
+        assert_eq!(states.lock().unwrap().as_slice(), &["DISCONNECTING"]);
+        assert_eq!(eng.get_status().frames_tx, 0);
+
+        // Next run_tick() transmits the EOT ID_FRAME and THEN transitions to IDLE.
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.get_status().frames_tx, 1, "EOT ID_FRAME must transmit before IDLE");
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert_eq!(states.lock().unwrap().as_slice(), &["DISCONNECTING", "IDLE"]);
+
+        // 2. Local disconnect() with cw_id_enabled=true:
+        // DISCONNECT burst keeps state in Disconnecting while EOT CW ID is queued;
+        // IDLE is emitted only after CW ID finishes (or is disabled via set_cw_id_enabled(false)).
+        states.lock().unwrap().clear();
+        eng.set_cw_id_enabled(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x5678;
+            st.session_had_tx = true;
+        }
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.core.run_tick(Duration::ZERO); // sends DISCONNECT burst, queues EOT CW ID
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Disconnecting,
+            "local disconnect() with CW ID enabled must stay Disconnecting until CW ID completes"
+        );
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "IDLE must not be emitted before disconnect CW ID finishes"
+        );
+        eng.core.run_tick(Duration::ZERO); // sends EOT CW ID, then transitions to IDLE
+        assert_eq!(eng.get_status().cw_id_tx_count, 1);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert_eq!(states.lock().unwrap().as_slice(), &["IDLE"]);
+
+        // 3. Disabling CW ID while waiting in Disconnecting must not wedge the engine.
+        states.lock().unwrap().clear();
+        eng.set_cw_id_enabled(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x7777;
+            st.session_had_tx = true;
+        }
+        eng.disconnect();
+        eng.core.run_tick(Duration::ZERO); // sends DISCONNECT, queues CW ID, holds Disconnecting
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.set_cw_id_enabled(false);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert_eq!(states.lock().unwrap().as_slice(), &["IDLE"]);
+    }
+
+    #[test]
+    fn dead_peer_timeout_caps_retries_and_jumps_to_g0_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("K5DAT-7");
+        let mut cfg = EngineConfig::new("K5DAT-7");
+        cfg.narrow_only = true;
+        cfg.initial_gear = GearId::N3;
+        cfg.min_gear = GearId::G0;
+        cfg.max_gear = GearId::N3;
+        cfg.control_gear = GearId::N1;
+        cfg.ack_timeout_sec = 4.0;
+        cfg.max_harq_attempts = 5;
+        cfg.max_link_timeouts = 3;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+
+        // Simulate a narrow N3 connected session whose peer has vanished (no SACK/NACK ever arrives).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("KG9NI-1").unwrap());
+            st.session_id = 0x9999;
+            st.connect_originator = "local".into();
+            st.acm.reset_to(GearId::N3);
+        }
+        eng.open_stream(StreamId::Winlink as u8, "winlink-b2f", false, false, 0);
+        eng.send_stream_data(
+            StreamId::Winlink as u8,
+            b"*** Disconnected from BBS\r\n",
+            false,
+            None,
+            Some(false),
+        )
+        .unwrap();
+
+        let mut gears_tried = Vec::new();
+        let mut session_tx: Option<u64> = None;
+        let mut states_seen = Vec::new();
+        for _ in 0..40 {
+            let ls = eng.link_state();
+            if states_seen.last() != Some(&ls) {
+                states_seen.push(ls);
+            }
+            if ls != LinkState::Connected && session_tx.is_none() {
+                session_tx = Some(eng.get_status().frames_tx);
+            }
+            if ls == LinkState::Idle {
+                break;
+            }
+            if let Some(inf) = eng.core.state.lock().unwrap().in_flight.as_ref() {
+                gears_tried.push(inf.gear_id);
+            }
+            eng.core.run_tick(Duration::ZERO);
+            clock.advance(Duration::from_secs(5));
+        }
+
+        assert_eq!(eng.link_state(), LinkState::Idle, "vanished peer must time out cleanly");
+        assert_eq!(
+            eng.get_status().last_disconnect_reason.as_deref(),
+            Some("timeout")
+        );
+        // Cycle 1 (N3): 5 attempts + Cycle 2 (N1, zero-response): 2 attempts (RV0+RV3) + Cycle 3 (G0): 2 attempts = 9 TX max (~80-90s narrow)
+        let total_tx = session_tx.expect("session ended");
+        assert!(
+            total_tx <= 9,
+            "vanished narrow N3 peer must stop in <=9 TX bursts (not 20!), got {total_tx}"
+        );
+        // § 97.119(a): the un-ID'd session DATA is followed by exactly one EOT ID_FRAME, sent while
+        // still Disconnecting (so a shared-radio host never sees IDLE before PTT is done).
+        assert_eq!(
+            eng.get_status().frames_tx,
+            total_tx + 1,
+            "a timed-out session must send its end-of-communication ID"
+        );
+        assert_eq!(eng.get_status().id_count, 1);
+        assert!(
+            states_seen.contains(&LinkState::Disconnecting),
+            "timeout must hold Disconnecting until the EOT ID is sent: {states_seen:?}"
+        );
+        assert!(
+            gears_tried.contains(&GearId::G0),
+            "final cycle must probe survival floor G0 before dropping, tried {gears_tried:?}"
+        );
+        assert!(
+            !eng.core.state.lock().unwrap().id_tracker.id_due_eot(),
+            "dead-peer timeout must clear pending ID debt so no delayed idle ID fires"
+        );
+    }
+
+    #[test]
+    fn dead_peer_with_one_link_timeout_still_tries_the_survival_floor() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("K5DAT-7");
+        let mut cfg = EngineConfig::new("K5DAT-7");
+        cfg.narrow_only = true;
+        cfg.initial_gear = GearId::N3;
+        cfg.min_gear = GearId::G0;
+        cfg.max_gear = GearId::N3;
+        cfg.control_gear = GearId::N1;
+        cfg.ack_timeout_sec = 4.0;
+        cfg.max_harq_attempts = 3;
+        cfg.max_link_timeouts = 1;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("KG9NI-1").unwrap());
+            st.session_id = 0x9998;
+            st.connect_originator = "local".into();
+            st.acm.reset_to(GearId::N3);
+        }
+        eng.open_stream(StreamId::Winlink as u8, "winlink-b2f", false, false, 0);
+        eng.send_stream_data(StreamId::Winlink as u8, b"*** Disconnected\r\n", false, None, Some(false))
+            .unwrap();
+        let mut gears_tried = Vec::new();
+        for _ in 0..40 {
+            if eng.link_state() != LinkState::Connected {
+                break;
+            }
+            if let Some(inf) = eng.core.state.lock().unwrap().in_flight.as_ref() {
+                gears_tried.push(inf.gear_id);
+            }
+            eng.core.run_tick(Duration::ZERO);
+            clock.advance(Duration::from_secs(5));
+        }
+        assert_ne!(eng.link_state(), LinkState::Connected, "vanished peer must time out");
+        assert!(
+            gears_tried.contains(&GearId::G0),
+            "--max-link-timeouts 1 must still try the survival floor before dropping: {gears_tried:?}"
+        );
+    }
+
+    #[test]
+    fn listen_off_suppresses_stale_disconnect_and_auto_beacons_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+
+        // Arm a recently disconnected session (from graceful disconnect) + periodic auto-beacon.
+        eng.configure_beacon("EN52jw", 40, 10.0, 0, true, 1500.0);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.last_disconnected_session = Some(("K5DAT-7".to_owned(), 0x2222, clock.now()));
+        }
+
+        // LISTEN OFF -> neither stale-DATA DISCONNECT reply nor periodic auto-beacon may transmit,
+        // and changing accept_inbound_connects immediately pushes a status update so HUD badges flip.
+        let status_flags: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let sf = Arc::clone(&status_flags);
+        eng.set_callbacks(EngineCallbacks {
+            on_status_update: Some(Arc::new(move |s| {
+                sf.lock().unwrap().push(s.accept_inbound_connects);
+            })),
+            ..Default::default()
+        });
+        eng.set_accept_inbound_connects(false);
+        assert_eq!(status_flags.lock().unwrap().as_slice(), &[false]);
+        clock.advance(Duration::from_secs(20));
+        let mut stale = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        stale.session_id = 0x2222;
+        stale.seq = 4050;
+        let rx_ok = HarqRxResult {
+            detected: true,
+            header_ok: true,
+            payload_ok: true,
+            header: Some(BurstHeader {
+                gear_id: GearId::N1,
+                narrow_mode: true,
+                n_payload_blocks: 1,
+                payload_len: 30,
+                callsign: "K5DAT-7".into(),
+                seq_num: 4050,
+                version: 2,
+                rv: 0,
+                is_beacon: false,
+                beacon: None,
+            }),
+            payload: Vec::new(),
+            rv: 0,
+            harq_combined: false,
+            harq_rv_count: 1,
+            next_rv_needed: 0,
+            total_cfo_hz: 0.0,
+            sro_ppm: 0.0,
+            est_snr_db: 20.0,
+            evm_db: -18.0,
+            hum_freq_hz: 0.0,
+            hum_gain_db: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.99,
+            est_doppler_hz: 0.1,
+            ch_h_profile_db: Vec::new(),
+            est_noise_var: 0.001,
+            blanked_fraction: 0.0,
+            carrier_hz: 1500.0,
+            sync: None,
+            tracking: None,
+            raw_decoded_bytes: Vec::new(),
+            eq_symbols: Vec::new(),
+        };
+        let pkt = RxBurstPacket::from_baseband(vec![], 1500.0, ohf_phy::DecodeMode::Narrow);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let msg = EngineCore::maybe_reply_stale_disconnect_locked(
+                &mut st,
+                clock.now(),
+                &stale,
+                &rx_ok,
+                &pkt,
+                None,
+            );
+            assert!(msg.is_none(), "LISTEN OFF must suppress stale-DATA DISCONNECT reply");
+            assert!(st.pending_control_tx.is_empty());
+        }
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng.get_status().frames_tx,
+            0,
+            "LISTEN OFF must suppress periodic auto-beacons"
+        );
+
+        // LISTEN OFF must also suppress stateless PING / ACK_REQ datagram SACK replies.
+        let mut ping = L2Frame::new(
+            FrameType::Dgram,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        ping.seq = 500;
+        ping.stream_id = StreamId::RawCq as u8;
+        ping.flags = FrameFlags {
+            ack_req: true,
+            ..Default::default()
+        }
+        .to_u8();
+        ping.payload = b"PING".to_vec();
+        let tx_ping = eng
+            .core
+            .phy
+            .lock()
+            .unwrap()
+            .encode_harq_burst(&pack_l2_frame(&ping).unwrap(), GearId::G1, "K5DAT-7", 500, 0, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_ping.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            eng.core.state.lock().unwrap().pending_control_tx.is_empty(),
+            "LISTEN OFF must suppress ACK_REQ datagram / PING auto-replies"
+        );
+
+        // LISTEN OFF must also suppress attended 1-hop auto-relay enqueueing & clear pending relays.
+        eng.join_talkgroup("#PNWNET").unwrap();
+        eng.set_relay_enabled(true).unwrap();
+        let mut tg_msg = L2Frame::new(
+            FrameType::Dgram,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("#PNWNET").unwrap(),
+        );
+        tg_msg.seq = 501;
+        tg_msg.stream_id = StreamId::Chat as u8;
+        tg_msg.payload = b"hello net".to_vec();
+        let tx_tg = eng
+            .core
+            .phy
+            .lock()
+            .unwrap()
+            .encode_harq_burst(&pack_l2_frame(&tg_msg).unwrap(), GearId::G1, "K5DAT-7", 501, 0, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_tg.baseband_iq.clone(),
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert!(
+            eng.core.state.lock().unwrap().pending_auto_relays.is_empty(),
+            "LISTEN OFF must suppress 1-hop auto-relay enqueue"
+        );
+        // If a relay was queued while LISTEN ON and then LISTEN OFF arrives, it is cleared immediately.
+        eng.set_accept_inbound_connects(true);
+        tg_msg.seq = 502;
+        let tx_tg2 = eng
+            .core
+            .phy
+            .lock()
+            .unwrap()
+            .encode_harq_burst(&pack_l2_frame(&tg_msg).unwrap(), GearId::G1, "K5DAT-7", 502, 0, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_tg2.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert_eq!(eng.core.state.lock().unwrap().pending_auto_relays.len(), 1);
+        eng.set_accept_inbound_connects(false);
+        assert!(
+            eng.core.state.lock().unwrap().pending_auto_relays.is_empty(),
+            "LISTEN OFF must immediately clear queued auto-relays"
+        );
+
+        // LISTEN ON restores stale-DATA DISCONNECT reply for graceful disconnects.
+        eng.set_accept_inbound_connects(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let msg = EngineCore::maybe_reply_stale_disconnect_locked(
+                &mut st,
+                clock.now(),
+                &stale,
+                &rx_ok,
+                &pkt,
+                None,
+            );
+            assert!(msg.is_some(), "LISTEN ON must allow stale-DATA DISCONNECT reply");
+            assert_eq!(st.pending_control_tx.len(), 1);
+            assert_eq!(st.pending_control_tx[0].frame.ftype, FrameType::Disconnect);
+        }
+    }
+
+    #[test]
+    fn simultaneous_and_duplicate_disconnect_never_leak_tx_or_wedge_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+
+        let states: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st_log = Arc::clone(&states);
+        eng.set_callbacks(EngineCallbacks {
+            on_state_change: Some(Arc::new(move |s, _| {
+                st_log.lock().unwrap().push(s.to_owned());
+            })),
+            ..Default::default()
+        });
+
+        // 1. Simultaneous disconnect + leftover session_bound SACK:
+        // local disconnect() queues DISCONNECT; peer DISCONNECT arrives before it transmits ->
+        // must purge local DISCONNECT and leftover SACK, send at most 1 EOT ID_FRAME, and leave
+        // pending_control_tx empty upon IDLE (zero post-IDLE PTT leaks).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x1111;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+            let sack = L2Frame::new(
+                FrameType::Sack,
+                CallsignAddress::parse("KG9NI-1").unwrap(),
+                CallsignAddress::parse("K5DAT-7").unwrap(),
+            );
+            st.queue_control_tx_locked(sack, GearId::G1, 1500.0, true, None);
+        }
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        // Duplicate disconnect() while peer_addr is still Some must be a no-op (no second DISCONNECT).
+        eng.disconnect();
+        assert_eq!(eng.core.state.lock().unwrap().pending_control_tx.len(), 1);
+
+        let mut peer_disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        peer_disc.session_id = 0x1111;
+        eng.core.handle_disconnect(&peer_disc);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.len(),
+            1,
+            "simultaneous disconnect must replace local DISCONNECT with single EOT ID_FRAME"
+        );
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx[0].frame.ftype,
+            FrameType::IdFrame
+        );
+
+        // Duplicate disconnect() while holding Disconnecting with peer_addr==None must stay Disconnecting.
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+
+        // One tick transmits the single EOT ID_FRAME and transitions to IDLE with empty control queue.
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert_eq!(eng.get_status().frames_tx, 1);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.get_status().frames_tx, 1, "no post-IDLE TX leak allowed");
+
+        // 2. Manual send_cw_id_now() during Disconnecting CW hold must inherit ends_disconnect (no wedge),
+        // and next_timer_deadline() must advance to cw.expires once now >= cw.not_before.
+        states.lock().unwrap().clear();
+        eng.set_cw_id_enabled(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x2222;
+            st.session_had_tx = true;
+        }
+        eng.disconnect();
+        eng.core.run_tick(Duration::ZERO); // sends DISCONNECT, queues disconnect CW ID
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        let cw_expires = eng.core.state.lock().unwrap().pending_cw_id.as_ref().unwrap().expires;
+        assert_eq!(
+            eng.next_timer_deadline(),
+            Some(cw_expires),
+            "next_timer_deadline must report cw.expires once now >= cw.not_before"
+        );
+        eng.send_cw_id_now("DE KG9NI-1");
+        assert!(
+            eng.core.state.lock().unwrap().pending_cw_id.as_ref().unwrap().ends_disconnect,
+            "manual CW ID overwriting disconnect CW ID must preserve ends_disconnect"
+        );
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle, "manual CW ID during Disconnecting must not wedge");
+        assert_eq!(states.lock().unwrap().as_slice(), &["IDLE"]);
+
+        // 3. abort() after disconnect() must clear last_disconnected_session (no post-ABORT stale reply).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x3333;
+        }
+        eng.disconnect();
+        assert!(eng.core.state.lock().unwrap().last_disconnected_session.is_some());
+        eng.abort();
+        assert!(
+            eng.core.state.lock().unwrap().last_disconnected_session.is_none(),
+            "abort() after disconnect() must clear last_disconnected_session"
+        );
+    }
+
+    #[test]
+    fn unattended_rejected_connect_during_disconnecting_and_eot_reply_flag_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.unattended = true;
+        cfg.cw_id_enabled = false;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+
+        // Remote-originated session ends via peer DISCONNECT -> EOT ID_FRAME must be flagged
+        // is_interrogation_reply=true so >10-min unattended sessions can still ID in § 97.221(c)(2).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x4444;
+            st.connect_originator = "remote".to_owned();
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        let mut disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        disc.session_id = 0x4444;
+        eng.core.handle_disconnect(&disc);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.pending_control_tx.len(), 1);
+            assert!(
+                st.pending_control_tx[0].is_interrogation_reply,
+                "EOT ID_FRAME for remote-originated session must keep is_interrogation_reply=true"
+            );
+        }
+
+        // Now an inbound CONNECT arrives while Disconnecting, with CAT offline (unattended rejects it).
+        // The rejected CONNECT must NOT wipe the queued EOT ID_FRAME or wedge Disconnecting.
+        let mut conn = L2Frame::new(
+            FrameType::Connect,
+            CallsignAddress::parse("W7AW").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        conn.seq = 77;
+        conn.session_id = 0x5555;
+        let tx_conn = eng
+            .core
+            .phy
+            .lock()
+            .unwrap()
+            .encode_harq_burst(&pack_l2_frame(&conn).unwrap(), GearId::G1, "W7AW", 77, 0, 1500.0, 0.0)
+            .unwrap();
+        eng.core.handle_rx_packet(RxBurstPacket::from_baseband(
+            tx_conn.baseband_iq,
+            1500.0,
+            ohf_phy::DecodeMode::Wide,
+        ));
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        assert_eq!(
+            eng.core.state.lock().unwrap().pending_control_tx.len(),
+            1,
+            "rejected unattended inbound CONNECT must not destroy queued EOT ID_FRAME"
+        );
     }
 }

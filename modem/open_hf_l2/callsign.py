@@ -170,6 +170,10 @@ class StationIDTracker:
         self.tx_since_last_id = False
         self.id_count += 1
 
+    def clear_pending_id(self) -> None:
+        """Clear pending periodic/EOT station-ID debt without claiming an explicit ID was sent."""
+        self.tx_since_last_id = False
+
     def id_due_periodic(self, now: float | None = None) -> bool:
         """True if station has transmitted and >= max_interval_sec elapsed since last explicit ID."""
         if not self.tx_since_last_id or self.last_id_monotonic is None:

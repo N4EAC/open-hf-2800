@@ -149,6 +149,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         nav_remaining_sec: 0.0,
         nav_source: None,
         csma_backoff_sec: 0.0,
+        accept_inbound_connects: true,
         joined_talkgroups: vec!["#PNWNET".into(), "#ARES".into()],
         relay_enabled: true,
         relay_tx_count: 2,

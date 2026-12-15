@@ -113,6 +113,14 @@ class ACMController:
     def current_gear(self) -> GearProfile:
         return self.ladder[self.current_idx]
 
+    def reset_to(self, gear_id: str) -> None:
+        if gear_id in self.index_map:
+            self.current_idx = max(self.min_idx, min(self.max_idx, self.index_map[gear_id]))
+        self.snr_ewma_db = None
+        self.evm_ewma_db = None
+        self.consecutive_rv0_acks = 0
+        self.consecutive_failures = 0
+
     def recommend_gear_for_snr(
         self,
         snr_db: float,

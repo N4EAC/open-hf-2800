@@ -88,26 +88,38 @@ def test_cw_id_disconnect_periodic_and_opt_out() -> None:
         ea.stop()
         eb.stop()
 
-    # Periodic max-ID timer expiry triggers CW ID when enabled
+    # Periodic max-ID timer must NOT fire while IDLE (issue #62), and MUST fire during an active link
     hub2 = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.01))
     b1 = hub2.register("NT7S-1")
     e1 = OpenHFLinkEngine("NT7S-1", b1, id_interval_sec=0.25, cw_id_enabled=True)
     e1.start()
     try:
-        # Arm ID timer via a keyed TX without explicit ID credit
+        # While IDLE, stale tx_since_last_id must never autonomously key the transmitter
         e1.id_tracker.record_tx(now=time.monotonic() - 1.0, included_explicit_id=False)
+        time.sleep(0.35)
+        assert b1.cw_id_count == 0 and e1.cw_id_tx_count == 0, "Periodic CW ID must not fire while IDLE"
+
+        # Once a link is active (CONNECTED), periodic CW ID triggers cleanly
+        with e1._lock:
+            e1.state = "CONNECTED"
+            e1.peer_addr = e1.local_addr
         assert _wait_until(lambda: b1.cw_id_count == 1 and e1.cw_id_tx_count == 1, timeout=3.0)
         assert not e1.id_tracker.tx_since_last_id, "CW ID must credit id_tracker"
     finally:
         e1.stop()
 
-    # Opt-out (cw_id_enabled=False) sends zero CW IDs
+    # Opt-out (cw_id_enabled=False) sends zero CW IDs and uses digital ID_FRAME while CONNECTED
     hub3 = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.01))
     b2 = hub3.register("NT7S-2")
     e2 = OpenHFLinkEngine("NT7S-2", b2, id_interval_sec=0.25, cw_id_enabled=False)
     e2.start()
     try:
         e2.id_tracker.record_tx(now=time.monotonic() - 1.0, included_explicit_id=False)
+        time.sleep(0.35)
+        assert e2.frames_tx == 0, "Periodic ID_FRAME must not fire while IDLE"
+        with e2._lock:
+            e2.state = "CONNECTED"
+            e2.peer_addr = e2.local_addr
         assert _wait_until(lambda: e2.frames_tx >= 1, timeout=3.0)
         assert b2.cw_id_count == 0 and e2.cw_id_tx_count == 0
     finally:

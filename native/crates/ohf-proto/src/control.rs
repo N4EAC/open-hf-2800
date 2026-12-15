@@ -573,6 +573,12 @@ pub struct LinkStatus {
     /// Remaining CSMA/CA contention backoff window in seconds (`0.0` when clear).
     #[serde(default)]
     pub csma_backoff_sec: f32,
+    /// `false` while a Winlink/VARA TNC client has sent `LISTEN OFF` (e.g. a shared-radio host such
+    /// as linbpq holding the radio for another modem). The modem then answers no inbound CONNECT and
+    /// sends nothing on its own: no auto-beacons, datagram SACKs, auto-relays or stale-session
+    /// DISCONNECT replies. Restored when the last TNC control client disconnects.
+    #[serde(default = "default_true")]
+    pub accept_inbound_connects: bool,
     /// Joined `#TALKGROUP` roundtable channel names (uppercase with leading `#`).
     #[serde(default)]
     pub joined_talkgroups: Vec<String>,

@@ -26,7 +26,7 @@ import threading
 import time
 
 from .frames import StreamID
-from .link_engine import OpenHFLinkEngine
+from .link_engine import LinkBusyError, OpenHFLinkEngine
 
 
 #: Longest accepted VARA control-port command line (shared with Rust `MAX_TNC_CTRL_LINE_BYTES` in winlink.rs).
@@ -64,18 +64,23 @@ class WinlinkTncShim:
         self._last_busy: bool = False
         self._last_state: str = engine.state
         self._rx_pending: bool = False
+        self._tx_pending: bool = False
         self._rx_pending_since: float | None = None
         self._rx_burst_cleared_at: float | None = None
         self._rx_pending_suppressed_until_clear: bool = False
         self._last_snr_sent: float | None = None
         self._last_bps_sent: int | None = None
         self._pending_ping_seqs: set[int] = set()
+        self._winlink_session_active: bool = False
 
         self._ctrl_srv: socket.socket | None = None
         self._data_srv: socket.socket | None = None
         self._ctrl_clients: list[socket.socket] = []
         self._data_clients: list[socket.socket] = []
         self._lock = threading.Lock()
+        # Serializes TNC-initiated engine transitions (LISTEN, CONNECT, client teardown) so a departing
+        # control thread cannot overwrite a reconnecting client's LISTEN OFF or abort its new CONNECT.
+        self._tnc_action_lock = threading.Lock()
         self._running = False
 
         self._prev_on_stream_data = engine.on_stream_data
@@ -268,17 +273,18 @@ class WinlinkTncShim:
         lines: list[str] = []
         emit_buf = False
         with self._lock:
-            prev = self._last_state
             self._last_state = state
             if state == "CONNECTING":
                 was_rx_pending = self._rx_pending
                 self._rx_pending = False
+                self._tx_pending = True
                 self._rx_pending_since = None
                 self._rx_burst_cleared_at = None
                 if not was_rx_pending:
                     lines.append("PENDING")
             elif state == "CONNECTED" and peer:
                 self._rx_pending = False
+                self._tx_pending = False
                 self._rx_pending_since = None
                 self._rx_burst_cleared_at = None
                 local = (
@@ -288,6 +294,9 @@ class WinlinkTncShim:
                 )
                 # VARA/Pat convention: CONNECTED <caller> <callee> <bw>
                 if self.engine.connect_originator == "remote":
+                    # An inbound call is the TNC client's only if it is listening for one.
+                    if self._ctrl_clients and self.listen_enabled:
+                        self._winlink_session_active = True
                     caller, callee = peer, local
                 else:
                     caller, callee = local, peer
@@ -295,12 +304,15 @@ class WinlinkTncShim:
                 lines.append(f"CONNECTED {caller} {callee} {self.bw_mode}")
                 emit_buf = True
             elif state == "IDLE":
+                self._winlink_session_active = False
                 self._last_buffer_sent = None
                 was_rx_pending = self._rx_pending
+                was_tx_pending = self._tx_pending
                 self._rx_pending = False
+                self._tx_pending = False
                 self._rx_pending_since = None
                 self._rx_burst_cleared_at = None
-                if prev == "CONNECTING" or was_rx_pending:
+                if was_tx_pending or was_rx_pending:
                     lines.append("CANCELPENDING")
                 lines.append("DISCONNECTED")
         for line in lines:
@@ -402,13 +414,28 @@ class WinlinkTncShim:
         except OSError:
             pass
         finally:
-            with self._lock:
-                if conn in self._ctrl_clients:
-                    self._ctrl_clients.remove(conn)
             try:
                 conn.close()
             except OSError:
                 pass
+            with self._tnc_action_lock:
+                should_abort = False
+                restore_listen = False
+                with self._lock:
+                    if conn in self._ctrl_clients:
+                        self._ctrl_clients.remove(conn)
+                    if not self._ctrl_clients:
+                        # The last client leaving ends its session ownership and its LISTEN OFF.
+                        should_abort = self._winlink_session_active
+                        self._winlink_session_active = False
+                        restore_listen = not self.listen_enabled
+                        self.listen_enabled = True
+                if restore_listen:
+                    self.engine.set_accept_inbound_connects(True)
+                # A DISCONNECT already under way is allowed to finish (bounded by DISCONNECT_MAX_HOLD_SEC / CW TTL):
+                # aborting it would leave the peer repeating DATA and skip the § 97.119 end-of-communication ID.
+                if should_abort and self.engine.state in ("CONNECTING", "CONNECTED"):
+                    self.engine.abort()
 
     def _exec_tnc_command(self, line: str) -> tuple[str, object]:
         parts = line.split()
@@ -429,14 +456,15 @@ class WinlinkTncShim:
             arg = parts[1].upper() if len(parts) >= 2 else "ON"
             en = (arg != "OFF")
             cancel_pending = False
-            with self._lock:
-                self.listen_enabled = en
-                if not en and self._rx_pending:
-                    self._rx_pending = False
-                    self._rx_pending_since = None
-                    self._rx_burst_cleared_at = None
-                    cancel_pending = True
-            self.engine.accept_inbound_connects = en
+            with self._tnc_action_lock:
+                with self._lock:
+                    self.listen_enabled = en
+                    if not en and self._rx_pending:
+                        self._rx_pending = False
+                        self._rx_pending_since = None
+                        self._rx_burst_cleared_at = None
+                        cancel_pending = True
+                self.engine.set_accept_inbound_connects(en)
             if arg == "CQ":
                 self.engine.set_monitor_dgrams(True)
             post = (lambda: self._send_ctrl_line("CANCELPENDING")) if cancel_pending else None
@@ -458,7 +486,18 @@ class WinlinkTncShim:
             seq = self.engine.send_datagram(dst, b"PING", stream_id=int(StreamID.RAW_CQ), ack_req=True)
             self._pending_ping_seqs.add(seq)
             return ("OK", None)
-        if cmd in ("CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "TUNE", "CQFRAME"):
+        if cmd == "CWID":
+            if len(parts) < 2:
+                return ("OK", None)
+            arg = parts[1].upper()
+            if arg in ("ON", "TRUE", "1"):
+                self.engine.set_cw_id_enabled(True)
+                return ("OK", None)
+            if arg in ("OFF", "FALSE", "0"):
+                self.engine.set_cw_id_enabled(False)
+                return ("OK", None)
+            return ("WRONG", None)
+        if cmd in ("CHAT", "PUBLIC", "WINLINK", "P2P", "TUNE", "CQFRAME"):
             return ("OK", None)
         if cmd == "BW500":
             self.bw_mode = 500
@@ -476,8 +515,26 @@ class WinlinkTncShim:
             dst = parts[2] if len(parts) >= 3 else (parts[1] if len(parts) == 2 else "")
             if not dst:
                 return ("WRONG", None)
+            from .callsign import CallsignAddress
+            try:
+                CallsignAddress.parse(dst)
+            except ValueError:
+                return ("WRONG", None)
+            if self.engine.state in ("CONNECTING", "CONNECTED"):
+                # Issue #62: a session (e.g. the GUI operator's) is already up; never take it over.
+                return ("WRONG", None)
             self.engine.open_stream(self.STREAM_ID, name="winlink-b2f", compressible=self.compression_enabled, urgent=False)
-            return ("OK", lambda: self.engine.connect(dst))
+
+            def _do_connect() -> None:
+                with self._tnc_action_lock:
+                    try:
+                        self.engine.connect(dst)
+                    except (ValueError, LinkBusyError):
+                        return  # lost a race with another session: ownership stays as it was
+                    with self._lock:
+                        self._winlink_session_active = True
+
+            return ("OK", _do_connect)
         if cmd == "DISCONNECT":
             return ("OK", self.engine.disconnect)
         if cmd == "ABORT":

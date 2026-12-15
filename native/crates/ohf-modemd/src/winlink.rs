@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ohf_l2::OpenHFLinkEngine;
+use ohf_l2::{CallsignAddress, LinkState, OpenHFLinkEngine};
 use ohf_proto::StreamId;
 
 struct WinlinkState {
@@ -21,12 +21,18 @@ struct WinlinkState {
     last_busy: bool,
     last_state: String,
     rx_pending: bool,
+    tx_pending: bool,
     rx_pending_since: Option<Instant>,
     rx_burst_cleared_at: Option<Instant>,
     rx_pending_suppressed_until_clear: bool,
     last_snr_sent: Option<f64>,
     last_bps_sent: Option<u32>,
     pending_ping_seqs: HashSet<u16>,
+    winlink_session_active: bool,
+    /// Serializes TNC-initiated engine transitions (`LISTEN`, `CONNECT`, disconnect teardown) so a
+    /// departing control client cannot overwrite a newly-reconnected client's `LISTEN OFF` or abort
+    /// its new `CONNECT`. Never acquired inside engine callbacks (lock order: `tnc_action_mu` -> `engine` -> `state`).
+    tnc_action_mu: Arc<Mutex<()>>,
     ctrl_clients: Vec<TcpStream>,
     data_clients: Vec<TcpStream>,
 }
@@ -82,12 +88,15 @@ impl WinlinkTncShim {
             last_busy: false,
             last_state: engine.link_state().as_str().to_owned(),
             rx_pending: false,
+            tx_pending: false,
             rx_pending_since: None,
             rx_burst_cleared_at: None,
             rx_pending_suppressed_until_clear: false,
             last_snr_sent: None,
             last_bps_sent: None,
             pending_ping_seqs: HashSet::new(),
+            winlink_session_active: false,
+            tnc_action_mu: Arc::new(Mutex::new(())),
             ctrl_clients: Vec::new(),
             data_clients: Vec::new(),
         }));
@@ -121,9 +130,10 @@ impl WinlinkTncShim {
                     let mut lines = Vec::new();
                     {
                         let mut st = st_state.lock().unwrap();
-                        let prev = std::mem::replace(&mut st.last_state, new_state.to_owned());
+                        let _prev = std::mem::replace(&mut st.last_state, new_state.to_owned());
                         if new_state == "CONNECTING" {
                             let was_rx_pending = std::mem::take(&mut st.rx_pending);
+                            st.tx_pending = true;
                             st.rx_pending_since = None;
                             st.rx_burst_cleared_at = None;
                             if !was_rx_pending {
@@ -131,12 +141,17 @@ impl WinlinkTncShim {
                             }
                         } else if new_state == "CONNECTED" {
                             st.rx_pending = false;
+                            st.tx_pending = false;
                             st.rx_pending_since = None;
                             st.rx_burst_cleared_at = None;
                             if let Some(peer_s) = peer {
                                 let local = eng_state.active_called_callsign();
                                 let (caller, callee) = if eng_state.connect_originator() == "remote"
                                 {
+                                    // An inbound call is the TNC client's only if it is listening for one.
+                                    if !st.ctrl_clients.is_empty() && st.listen_enabled {
+                                        st.winlink_session_active = true;
+                                    }
                                     (peer_s.to_owned(), local)
                                 } else {
                                     (local, peer_s.to_owned())
@@ -148,11 +163,13 @@ impl WinlinkTncShim {
                                 lines.push(format!("BUFFER {unacked}"));
                             }
                         } else if new_state == "IDLE" {
+                            st.winlink_session_active = false;
                             st.last_buffer_sent = None;
                             let was_rx_pending = std::mem::take(&mut st.rx_pending);
+                            let was_tx_pending = std::mem::take(&mut st.tx_pending);
                             st.rx_pending_since = None;
                             st.rx_burst_cleared_at = None;
-                            if prev == "CONNECTING" || was_rx_pending {
+                            if was_tx_pending || was_rx_pending {
                                 lines.push("CANCELPENDING".to_owned());
                             }
                             lines.push("DISCONNECTED".to_owned());
@@ -457,14 +474,26 @@ impl WinlinkTncShim {
 
     /// Drop this connection's writer clone from the broadcast list and close the socket (Python's `finally`):
     /// otherwise a disconnected or rejected client stays open until a later broadcast write happens to fail.
-    fn forget_client(state: &Arc<Mutex<WinlinkState>>, stream: &TcpStream, data: bool) {
+    /// When the last control client leaves, returns `(abort, restore_listen)`: `abort` if it owned
+    /// the current over-the-air session (orphaned link/retries must stop), and `restore_listen` if it
+    /// had sent `LISTEN OFF` (which must not outlive the client that set it).
+    fn forget_client(state: &Arc<Mutex<WinlinkState>>, stream: &TcpStream, data: bool) -> (bool, bool) {
         let key = (stream.peer_addr().ok(), stream.local_addr().ok());
-        {
+        let out = {
             let mut st = state.lock().unwrap();
             let list = if data { &mut st.data_clients } else { &mut st.ctrl_clients };
             list.retain(|c| (c.peer_addr().ok(), c.local_addr().ok()) != key);
-        }
+            if !data && st.ctrl_clients.is_empty() {
+                let abort = std::mem::take(&mut st.winlink_session_active);
+                let restore_listen = !st.listen_enabled;
+                st.listen_enabled = true;
+                (abort, restore_listen)
+            } else {
+                (false, false)
+            }
+        };
         let _ = stream.shutdown(std::net::Shutdown::Both);
+        out
     }
 
     fn handle_ctrl_client(
@@ -514,7 +543,18 @@ impl WinlinkTncShim {
                 Err(_) => break,
             }
         }
-        Self::forget_client(&state, &stream, false);
+        let action_mu = Arc::clone(&state.lock().unwrap().tnc_action_mu);
+        let _action_guard = action_mu.lock().unwrap();
+        let (abort, restore_listen) = Self::forget_client(&state, &stream, false);
+        if restore_listen {
+            engine.set_accept_inbound_connects(true);
+        }
+        // A DISCONNECT already under way (frame or EOT ID waiting for a clear channel, bounded by
+        // DISCONNECT_MAX_HOLD_SEC / the CW TTL) is allowed to finish: aborting it would leave the peer
+        // repeating DATA and skip the § 97.119 end-of-communication ID.
+        if abort && matches!(engine.link_state(), LinkState::Connecting | LinkState::Connected) {
+            engine.abort();
+        }
     }
 
     fn exec_cmd(
@@ -544,6 +584,8 @@ impl WinlinkTncShim {
             "LISTEN" => {
                 let arg = parts.get(1).copied().unwrap_or("ON").to_ascii_uppercase();
                 let en = arg != "OFF";
+                let action_mu = Arc::clone(&state.lock().unwrap().tnc_action_mu);
+                let _action_guard = action_mu.lock().unwrap();
                 let cancel_pending = {
                     let mut g = state.lock().unwrap();
                     g.listen_enabled = en;
@@ -611,7 +653,24 @@ impl WinlinkTncShim {
                     Err(_) => ("WRONG".into(), None),
                 }
             }
-            "CHAT" | "PUBLIC" | "CWID" | "WINLINK" | "P2P" | "TUNE" | "CQFRAME" => {
+            "CWID" => {
+                if parts.len() < 2 {
+                    ("OK".into(), None)
+                } else {
+                    match parts[1].to_ascii_uppercase().as_str() {
+                        "ON" | "TRUE" | "1" => {
+                            engine.set_cw_id_enabled(true);
+                            ("OK".into(), None)
+                        }
+                        "OFF" | "FALSE" | "0" => {
+                            engine.set_cw_id_enabled(false);
+                            ("OK".into(), None)
+                        }
+                        _ => ("WRONG".into(), None),
+                    }
+                }
+            }
+            "CHAT" | "PUBLIC" | "WINLINK" | "P2P" | "TUNE" | "CQFRAME" => {
                 ("OK".into(), None)
             }
             "BW500" => {
@@ -635,17 +694,29 @@ impl WinlinkTncShim {
                 } else {
                     ""
                 };
-                if dst.is_empty() {
+                if dst.is_empty() || CallsignAddress::parse(dst).is_err() {
                     return ("WRONG".into(), None);
                 }
-                let comp = state.lock().unwrap().compression_enabled;
+                if matches!(engine.link_state(), LinkState::Connecting | LinkState::Connected) {
+                    // Issue #62: a session (e.g. the GUI operator's) is already up; never take it over.
+                    return ("WRONG".into(), None);
+                }
+                let (comp, action_mu) = {
+                    let g = state.lock().unwrap();
+                    (g.compression_enabled, Arc::clone(&g.tnc_action_mu))
+                };
                 engine.open_stream(Self::STREAM_ID, "winlink-b2f", comp, false, 0);
                 let eng = Arc::clone(engine);
+                let st_c = Arc::clone(state);
                 let dst_owned = dst.to_owned();
                 (
                     "OK".into(),
                     Some(Box::new(move || {
-                        let _ = eng.connect(&dst_owned, None, None);
+                        let _action_guard = action_mu.lock().unwrap();
+                        // On Err (lost a race with another session) ownership stays as it was.
+                        if eng.connect(&dst_owned, None, None).is_ok() {
+                            st_c.lock().unwrap().winlink_session_active = true;
+                        }
                     })),
                 )
             }
@@ -758,12 +829,15 @@ mod tests {
             last_busy: false,
             last_state: engine.link_state().as_str().to_owned(),
             rx_pending: false,
+            tx_pending: false,
             rx_pending_since: None,
             rx_burst_cleared_at: None,
             rx_pending_suppressed_until_clear: false,
             last_snr_sent: None,
             last_bps_sent: None,
             pending_ping_seqs: HashSet::new(),
+            winlink_session_active: false,
+            tnc_action_mu: Arc::new(Mutex::new(())),
             ctrl_clients: Vec::new(),
             data_clients: Vec::new(),
         }));
@@ -1084,5 +1158,228 @@ mod tests {
         tnc_b.stop();
         eng_a.stop();
         eng_b.stop();
+    }
+
+    #[test]
+    fn winlink_ctrl_hangup_aborts_session_and_cwid_command_wires_engine_issue_62() {
+        // 1. CWID ON / OFF / invalid arguments wire directly to engine CW ID state.
+        let (eng_u, st_u) = make_winlink_fixture(false);
+        assert!(eng_u.get_status().cw_id_enabled);
+        assert_eq!(WinlinkTncShim::exec_cmd("CWID OFF", &eng_u, &st_u).0, "OK");
+        assert!(!eng_u.get_status().cw_id_enabled);
+        assert_eq!(WinlinkTncShim::exec_cmd("CWID ON", &eng_u, &st_u).0, "OK");
+        assert!(eng_u.get_status().cw_id_enabled);
+        assert_eq!(WinlinkTncShim::exec_cmd("CWID", &eng_u, &st_u).0, "OK");
+        assert_eq!(WinlinkTncShim::exec_cmd("CWID MAYBE", &eng_u, &st_u).0, "WRONG");
+
+        // 2. Closing the last control TCP socket during a Winlink-owned session aborts immediately.
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        cfg.ack_timeout_sec = 5.0;
+        let eng = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
+        let tnc = WinlinkTncShim::start(Arc::clone(&eng), "127.0.0.1", 0, 0).unwrap();
+
+        let mut ctrl = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        ctrl.write_all(b"CONNECT KG9NI-1 K5DAT-7\r").unwrap();
+        let mut buf = Vec::new();
+        let lines = read_ctrl_lines_until(&mut ctrl, &mut buf, Duration::from_millis(500), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+        assert!(lines.iter().any(|x| x == "OK"));
+        // `OK` is written before the deferred `engine.connect()` runs on the control thread.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && eng.link_state() == LinkState::Idle {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+
+        // Host hangs up TCP control socket without sending ABORT/DISCONNECT -> engine must abort!
+        drop(ctrl);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && eng.link_state() != LinkState::Idle {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Idle,
+            "dropping the last Winlink control socket must abort an orphaned session"
+        );
+
+        // 3. A transient control client querying STATUS on a non-Winlink session must NOT abort it.
+        eng.connect("W7AW", None, None).unwrap();
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+        {
+            let mut probe = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            probe.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            probe.write_all(b"STATUS\r").unwrap();
+            let mut pbuf = Vec::new();
+            let plines = read_ctrl_lines_until(&mut probe, &mut pbuf, Duration::from_millis(500), |l| {
+                l.iter().any(|x| x.starts_with("STATUS "))
+            });
+            assert!(plines.iter().any(|x| x.starts_with("STATUS ")));
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Connecting,
+            "closing a read-only control probe must not abort a native non-Winlink session"
+        );
+
+        // 4. Data a TNC client writes into a session it did not set up does not make that session
+        //    its own: hanging up afterwards must not abort the operator's session.
+        {
+            let mut c2 = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            c2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c2.write_all(b"STATUS\r").unwrap();
+            let mut b2 = Vec::new();
+            read_ctrl_lines_until(&mut c2, &mut b2, Duration::from_millis(500), |l| {
+                l.iter().any(|x| x.starts_with("STATUS "))
+            });
+            let mut d = TcpStream::connect(("127.0.0.1", tnc.bound_data_port())).unwrap();
+            d.write_all(b"hello").unwrap();
+            thread::sleep(Duration::from_millis(150));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Connecting,
+            "a TNC client that only wrote data into a GUI session must not abort it on hangup"
+        );
+        eng.abort();
+
+        // 5. LISTEN OFF must not outlive the client that sent it (it also pauses beacons, SACKs, relays).
+        {
+            let mut c3 = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            c3.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c3.write_all(b"LISTEN OFF\r").unwrap();
+            let mut b3 = Vec::new();
+            read_ctrl_lines_until(&mut c3, &mut b3, Duration::from_millis(500), |l| {
+                l.iter().any(|x| x == "OK")
+            });
+            assert!(!eng.get_status().accept_inbound_connects, "LISTEN OFF reaches the engine and status");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !eng.get_status().accept_inbound_connects {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            eng.get_status().accept_inbound_connects,
+            "LISTEN OFF must be cleared when the last TNC control client disconnects"
+        );
+
+        // 6. Malformed CONNECT returns WRONG and does not leak Winlink session ownership on hangup.
+        eng.connect("W7AW", None, None).unwrap();
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+        {
+            let mut c4 = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            c4.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c4.write_all(b"CONNECT KG9NI-1 BAD!!CALL\r").unwrap();
+            let mut b4 = Vec::new();
+            let lines = read_ctrl_lines_until(&mut c4, &mut b4, Duration::from_millis(500), |l| {
+                l.iter().any(|x| x == "WRONG")
+            });
+            assert!(lines.iter().any(|x| x == "WRONG"));
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Connecting,
+            "invalid CONNECT must not claim ownership or abort an operator session on hangup"
+        );
+
+        // 6b. A valid CONNECT while the operator's session is up is refused: no silent takeover
+        //     (the old peer would repeat DATA with no DISCONNECT) and no ownership on hangup.
+        {
+            let mut c6 = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            c6.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c6.write_all(b"CONNECT KG9NI-1 K5DAT-7\r").unwrap();
+            let mut b6 = Vec::new();
+            let lines = read_ctrl_lines_until(&mut c6, &mut b6, Duration::from_millis(500), |l| {
+                l.iter().any(|x| x == "WRONG" || x == "OK")
+            });
+            assert!(lines.iter().any(|x| x == "WRONG"), "CONNECT during a live session must be refused, got {lines:?}");
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(eng.link_state(), LinkState::Connecting);
+        assert_eq!(eng.get_status().peer.as_deref(), Some("W7AW"), "the operator's session must be untouched");
+        assert!(
+            matches!(eng.connect("K5DAT-7", None, None), Err(ohf_l2::EngineError::Busy(_))),
+            "engine connect() must refuse while a session is up"
+        );
+        eng.abort();
+
+        // 8. Host sends DISCONNECT then hangs up while the DISCONNECT is still waiting to go out: teardown
+        //    must finish (peer told, EOT ID sent) instead of being aborted.
+        {
+            let mut c7 = TcpStream::connect(("127.0.0.1", tnc.bound_ctrl_port())).unwrap();
+            c7.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c7.write_all(b"CONNECT KG9NI-1 K5DAT-7\r").unwrap();
+            let mut b7 = Vec::new();
+            read_ctrl_lines_until(&mut c7, &mut b7, Duration::from_millis(500), |l| l.iter().any(|x| x == "OK"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && eng.link_state() == LinkState::Idle {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(eng.link_state(), LinkState::Connecting);
+            eng.set_tx_hold(true);
+            c7.write_all(b"DISCONNECT\r").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && eng.link_state() != LinkState::Disconnecting {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Disconnecting,
+            "hanging up during DISCONNECTING must let the queued DISCONNECT go out, not ABORT it"
+        );
+        // Run the engine so the held DISCONNECT is actually transmitted once TX Hold is released.
+        let tx_before = eng.get_status().frames_tx;
+        eng.start();
+        eng.set_tx_hold(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && eng.link_state() != LinkState::Idle {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(eng.get_status().frames_tx > tx_before, "the held DISCONNECT must actually be sent");
+        eng.stop();
+
+        // 7. Outbound CONNECT timeout with CW ID enabled transitions CONNECTING -> DISCONNECTING -> IDLE
+        //    and must still emit CANCELPENDING followed by DISCONNECTED.
+        let hub_to = SimChannelHub::new();
+        let rig_to = hub_to.attach("KG9NI-2");
+        let mut cfg_to = EngineConfig::new("KG9NI-2");
+        cfg_to.cw_id_enabled = true;
+        cfg_to.ack_timeout_sec = 0.05;
+        cfg_to.max_harq_attempts = 1;
+        cfg_to.max_link_timeouts = 1;
+        let eng_to = Arc::new(OpenHFLinkEngine::new(cfg_to, rig_to, None, None).unwrap());
+        let tnc_to = WinlinkTncShim::start(Arc::clone(&eng_to), "127.0.0.1", 0, 0).unwrap();
+        eng_to.start();
+        let mut c5 = TcpStream::connect(("127.0.0.1", tnc_to.bound_ctrl_port())).unwrap();
+        c5.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        c5.write_all(b"CONNECT KG9NI-2 K5DAT-7\r").unwrap();
+        let mut b5 = Vec::new();
+        let ev5 = read_ctrl_lines_until(&mut c5, &mut b5, Duration::from_secs(6), |l| {
+            l.iter().any(|x| x == "DISCONNECTED")
+        });
+        assert!(ev5.iter().any(|x| x == "PENDING"), "expected PENDING, got {ev5:?}");
+        assert!(
+            ev5.iter().any(|x| x == "CANCELPENDING"),
+            "CONNECT timeout through DISCONNECTING (EOT CW ID) must still emit CANCELPENDING, got {ev5:?}"
+        );
+        assert!(ev5.iter().any(|x| x == "DISCONNECTED"), "expected DISCONNECTED, got {ev5:?}");
+        drop(c5);
+        tnc_to.stop();
+        eng_to.stop();
+
+        tnc.stop();
+        eng.abort();
     }
 }
