@@ -89,6 +89,18 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
   - **Auto-accept clean same-band QSY (<= 25 kHz):** Enabled by default; lets a connected peer smoothly shift you ±3 to ±25 kHz off a calling channel when CAT is live and no bandplan advisory applies.
   - **Auto-QSY Antenna Bands (`auto_bands`):** Leave blank (default) to always require explicit operator confirmation before any **cross-band** QSY. Only list bands (e.g., `40m, 20m`) if your antenna/ATU switches between them automatically without manual tuning. Both QSY settings push live to a running daemon immediately.
 
+### PSKReporter Spotting (Opt-In)
+- **Off by Default (Opt-In):** Check **Report stations I decode to PSKReporter (and show this station as a monitor)** in Step 1 to enable reporting. While unchecked, no reporter thread is started and no UDP packets are sent.
+- **Receiver-Only:** PSKReporter spotting never transmits on RF; it only uploads reception reports over UDP.
+- **What Is Sent:** Your station callsign, Maidenhead grid, optional antenna and rig descriptions, decoder software string (`open-hf-2800 <version>`), and decoded spots (sender callsign, RF frequency, SNR, mode, sender grid when present, and UTC timestamp).
+- **Requirements:** Set both your **Callsign** and a valid 4- or 6-character **Maidenhead Grid** (reporting pauses without them), plus live **CAT** or a **manual dial frequency** so decoded spots have an RF frequency.
+- **Optional Antenna & Rig Fields:** Leave blank to use automatic fallbacks — **Antenna** falls back to **QSL Antenna** (`qsl_ant`); **Rig** falls back to **QSL Rig** (`qsl_rig`), then the matching managed `rigctld` radio preset name (if configured).
+- **Collector & Applying Changes:** Defaults to `report.pskreporter.info:4739` (mode `HF2800`). Changes take effect when you click **Save & Start / Restart Modem**.
+- **Cadence & Deduplication:** Batches flush about every **5 minutes** plus up to **60 s** of random jitter. Repeat spots for the same station on the same band are rate-limited (at least 5 minutes between reports, 1 hour when frequency and mode are unchanged, or earlier after 5 minutes on a `≥ 500 Hz` shift).
+- **Verifying in the Daemon Log:** Open the **Daemon Log** drawer with the **`Logs`** toggle in the Top HUD to confirm activity:
+  - On startup: `[ohf-modemd] PSKReporter: reporting enabled for <CALL> / <GRID> to <host>:<port> (mode <mode>, rig <rig>)`
+  - After each flush: `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port> (receiver-only)` or `[ohf-modemd] PSKReporter: sent 0 spots to <host>:<port> (receiver-only monitor report)`
+
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
 - Pick your radio's input and output from the **RX Audio Input** and **TX Audio Output** dropdowns (saved by device name and audio API, e.g. `USB Audio CODEC (IC-7300) — ALSA`, so USB re-indexing won't shift your choice), or type a unique name substring in **or type a name**.
