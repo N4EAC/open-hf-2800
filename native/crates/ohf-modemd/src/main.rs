@@ -1473,6 +1473,8 @@ mod tests {
     #[test]
     fn pskreporter_callback_chains_existing_on_spot_rx() {
         use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
         use ohf_l2::{EngineConfig, L2RigBackend, OpenHFLinkEngine, SimChannelHub};
         use serde_json::{json, Value as JsonValue};
 
@@ -1518,7 +1520,10 @@ mod tests {
             &[spot],
             "existing SPOT_RX callback must still receive the spot"
         );
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         psk.stop();
         assert!(
             !sent.lock().unwrap().is_empty(),
