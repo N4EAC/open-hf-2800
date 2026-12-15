@@ -2885,6 +2885,27 @@ impl OhfGuiApp {
                                     .hint_text(ant_hint),
                             );
                         });
+                        ui.horizontal(|ui| {
+                            ui.label("Rig (optional):");
+                            let rig_hint = if !cfg.qsl_rig.trim().is_empty() {
+                                format!("Fallback: {} (from QSL Rig)", cfg.qsl_rig.trim())
+                            } else if let Some(preset) =
+                                ohf_app::config::RIGCTLD_PRESETS.iter().find(|p| {
+                                    p.model == cfg.rigctld_model
+                                        && p.rig_path == cfg.rigctld_rig_path.trim()
+                                        && p.serial_speed == cfg.rigctld_serial_speed
+                                })
+                            {
+                                preset.label.to_owned()
+                            } else {
+                                "e.g. Flex 6400".to_owned()
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cfg.pskreporter_rig)
+                                    .desired_width(260.0)
+                                    .hint_text(rig_hint),
+                            );
+                        });
                         if cfg.pskreporter_enabled {
                             if cfg.callsign.trim().is_empty() || cfg.grid.trim().is_empty() {
                                 ui.label(

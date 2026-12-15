@@ -862,6 +862,25 @@ impl PskReporter {
             }
         };
 
+        let call_display = if receiver.callsign.is_empty() {
+            "(unset)"
+        } else {
+            receiver.callsign.as_str()
+        };
+        let grid_display = if receiver.locator.is_empty() {
+            "(unset)"
+        } else {
+            receiver.locator.as_str()
+        };
+        let rig_display = if receiver.rig.is_empty() {
+            "(none)"
+        } else {
+            receiver.rig.as_str()
+        };
+        println!(
+            "[ohf-modemd] PSKReporter: reporting enabled for {call_display} / {grid_display} to {host}:{port} (mode {mode}, rig {rig_display})"
+        );
+
         let (tx, rx) = mpsc::sync_channel::<ReporterMsg>(CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -913,6 +932,8 @@ impl PskReporter {
                         }
 
                         if !receiver.callsign.is_empty() && !receiver.locator.is_empty() {
+                            let mut sent_datagrams = 0usize;
+                            let mut sent_spots = 0usize;
                             for packet_idx in 0..MAX_OVERFLOW_PACKETS_PER_FLUSH {
                                 if stop_worker.load(Ordering::Relaxed) {
                                     break;
@@ -934,6 +955,8 @@ impl PskReporter {
                                 match transport.send_datagram(&host, port, &prepared.bytes) {
                                     Ok(()) => {
                                         encoder.commit_sent(&prepared, now_mono);
+                                        sent_datagrams += 1;
+                                        sent_spots += prepared.reports_included;
                                         if prepared.reports_included > 0 {
                                             let sent_meta: Vec<(DedupeKey, u64, String)> = snapshot
                                                 [..prepared.reports_included]
@@ -961,6 +984,16 @@ impl PskReporter {
                                         break;
                                     }
                                 }
+                            }
+                            if sent_spots > 0 {
+                                let noun = if sent_spots == 1 { "spot" } else { "spots" };
+                                println!(
+                                    "[ohf-modemd] PSKReporter: sent {sent_spots} {noun} to {host}:{port} (receiver-only)"
+                                );
+                            } else if sent_datagrams > 0 {
+                                println!(
+                                    "[ohf-modemd] PSKReporter: sent 0 spots to {host}:{port} (receiver-only monitor report)"
+                                );
                             }
                         }
 

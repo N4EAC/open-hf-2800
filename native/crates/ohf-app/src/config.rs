@@ -514,6 +514,16 @@ pub fn format_tx_expire_input(v: Option<f32>) -> String {
     }
 }
 
+fn strip_trailing_paren(s: &str) -> &str {
+    let trimmed = s.trim_end();
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        if let Some(idx) = without_close.rfind('(') {
+            return without_close[..idx].trim_end();
+        }
+    }
+    trimmed
+}
+
 impl ClientConfig {
     /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`).
     pub fn effective_pskreporter_antenna(&self) -> &str {
@@ -525,14 +535,26 @@ impl ClientConfig {
         }
     }
 
-    /// Effective PSKReporter rig description (`pskreporter_rig`, falling back to `qsl_rig`).
+    /// Effective PSKReporter rig description (`pskreporter_rig`, falling back to `qsl_rig`,
+    /// then the matching `RIGCTLD_PRESETS` radio preset label without any trailing parenthetical).
     pub fn effective_pskreporter_rig(&self) -> &str {
         let r = self.pskreporter_rig.trim();
         if !r.is_empty() {
-            r
-        } else {
-            self.qsl_rig.trim()
+            return r;
         }
+        let q = self.qsl_rig.trim();
+        if !q.is_empty() {
+            return q;
+        }
+        let path = self.rigctld_rig_path.trim();
+        if let Some(preset) = RIGCTLD_PRESETS.iter().find(|p| {
+            p.model == self.rigctld_model
+                && p.rig_path == path
+                && p.serial_speed == self.rigctld_serial_speed
+        }) {
+            return strip_trailing_paren(preset.label);
+        }
+        ""
     }
 
     /// Effective PSKReporter UDP collector hostname.
@@ -795,7 +817,11 @@ mod tests {
         assert_eq!(cfg.pskreporter_mode, "HF2800");
         assert!(!cfg.pskreporter_include_hdr_only);
         assert_eq!(cfg.effective_pskreporter_antenna(), "");
-        assert_eq!(cfg.effective_pskreporter_rig(), "");
+        assert_eq!(cfg.effective_pskreporter_rig(), "FlexRadio SmartSDR CAT");
+
+        // When no preset matches and both pskreporter_rig and qsl_rig are blank, rig falls back to ""
+        let unmatched = ClientConfig { rigctld_model: 3073, ..Default::default() };
+        assert_eq!(unmatched.effective_pskreporter_rig(), "");
 
         // Existing client.toml without pskreporter_* keys must remain opted out
         let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\nqsl_ant = \"Dipole\"\nqsl_rig = \"IC-7300\"\n").unwrap();
