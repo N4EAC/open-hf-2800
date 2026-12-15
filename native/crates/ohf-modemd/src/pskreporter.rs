@@ -9,7 +9,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -679,22 +679,54 @@ trait DatagramTransport: Send {
 
 struct UdpTransport {
     socket: UdpSocket,
+    cached_target: Option<(String, u16, SocketAddr)>,
 }
 
 impl UdpTransport {
     fn bind() -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            cached_target: None,
+        })
+    }
+
+    fn resolve_target(&mut self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        if let Some(addr) = self
+            .cached_target
+            .as_ref()
+            .filter(|(h, p, _)| h == host && *p == port)
+            .map(|(_, _, addr)| *addr)
+        {
+            return Ok(addr);
+        }
+        let target = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => SocketAddr::from((v4, port)),
+            Ok(IpAddr::V6(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no IPv4 address",
+                ));
+            }
+            Err(_) => {
+                let mut addrs = (host, port).to_socket_addrs()?;
+                addrs.find(SocketAddr::is_ipv4).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address")
+                })?
+            }
+        };
+        self.cached_target = Some((host.to_owned(), port, target));
+        Ok(target)
     }
 }
 
 impl DatagramTransport for UdpTransport {
     fn send_datagram(&mut self, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
-        let mut addrs = (host, port).to_socket_addrs()?;
-        let target: SocketAddr = addrs
-            .find(SocketAddr::is_ipv4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address"))?;
-        self.socket.send_to(payload, target)?;
+        let target = self.resolve_target(host, port)?;
+        if let Err(e) = self.socket.send_to(payload, target) {
+            self.cached_target = None;
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -1854,5 +1886,40 @@ mod tests {
                 "valid receiver callsign {raw} should emit datagrams"
             );
         }
+    }
+
+    #[test]
+    fn udp_transport_caches_literal_ipv4_and_sends_to_loopback() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind loopback receiver");
+        let port = receiver.local_addr().unwrap().port();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        let mut transport = UdpTransport::bind().expect("bind UdpTransport");
+        assert!(transport.cached_target.is_none());
+
+        transport
+            .send_datagram("127.0.0.1", port, b"first")
+            .expect("first send");
+        let expected: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert_eq!(
+            transport.cached_target.as_ref().map(|(_, _, a)| *a),
+            Some(expected)
+        );
+
+        transport
+            .send_datagram("127.0.0.1", port, b"second")
+            .expect("second send reuses cache");
+        assert_eq!(
+            transport.cached_target.as_ref().map(|(_, _, a)| *a),
+            Some(expected)
+        );
+
+        let mut buf = [0u8; 16];
+        let (n1, _) = receiver.recv_from(&mut buf).expect("recv first");
+        assert_eq!(&buf[..n1], b"first");
+        let (n2, _) = receiver.recv_from(&mut buf).expect("recv second");
+        assert_eq!(&buf[..n2], b"second");
     }
 }

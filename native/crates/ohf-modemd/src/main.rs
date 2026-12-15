@@ -235,6 +235,7 @@ struct Cli {
     pskreporter_antenna: String,
     #[arg(long, default_value = "")]
     pskreporter_rig: String,
+    /// Also spot L1 header-only bursts (L1 headers use a 16-bit CRC and can occasionally false-decode on noise at low SNR).
     #[arg(long)]
     pskreporter_include_hdr_only: bool,
 }

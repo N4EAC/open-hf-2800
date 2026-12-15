@@ -309,6 +309,16 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
   - `--talkgroup <#GROUP>` (repeatable, up to 8 auto-joined `#TALKGROUP` channels) and `--relay` (enable attended-only 1-hop skip-zone relay; **refused with exit 2** if combined with `--unattended`).
   - `--auto-bands <40m,20m,...>` (antenna/ATU whitelist for unattended or prompt-free cross-band coordinated CAT QSY) and `--no-qsy-auto-same-band` (require explicit approval even for same-band ≤ 25 kHz QSY proposals).
 
+### G. Optional PSKReporter Spotting (Headless & systemd Monitors)
+- **Opt-In & Receiver-Only:** Pass `--pskreporter` along with `--callsign` and a valid 4- or 6-character `--grid` (plus live CAT or `--freq-hz`) to report decoded stations and active monitor presence to PSKReporter over UDP. Reporting is off by default and never transmits on RF.
+- **Headless CLI Flags:**
+  - `--pskreporter` (or `--no-pskreporter`) — enable/disable spotting.
+  - `--pskreporter-host <HOST>` / `--pskreporter-port <PORT>` — collector address (defaults to `report.pskreporter.info:4739`).
+  - `--pskreporter-mode <MODE>` — optional mode override (by default, spots report their own mode: `OHF2800` wide or `OHF500` narrow).
+  - `--pskreporter-antenna <TEXT>` / `--pskreporter-rig <TEXT>` — optional station antenna and rig descriptions.
+- **systemd & `ohf-tui`:** On Linux systemd monitors, add the flags to `EXTRA_ARGS` in `/etc/open-hf-2800/modemd.env` (see `packaging/linux/modemd.env.example`; status lines appear in `journalctl -u ohf-modemd -f`). In `ohf-tui`, the **Setup** tab exposes the same **PSKReporter Spotting** toggle and **Antenna** / **Rig** rows.
+- For full details on SNR normalization, deduplication, `BACKEND=udp` behavior, and log verification, see the **PSKReporter Spotting (Opt-In)** section in `docs/16-gui-operator-guide.md`.
+
 ---
 
 ## 6. Recommended Operating Frequencies & Regional Bandplan Profiles
