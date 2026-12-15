@@ -803,6 +803,39 @@ fn unix_now_secs() -> u32 {
         .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32)
 }
 
+fn shown_field(s: &str, empty: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        empty.to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+pub fn format_startup_log(
+    callsign: &str,
+    grid: &str,
+    host: &str,
+    port: u16,
+    mode: &str,
+    rig: &str,
+) -> String {
+    format!(
+        "[ohf-modemd] PSKReporter: started {}/{} -> {host}:{port} (mode {mode}, rig {})",
+        shown_field(callsign, "(unset)"),
+        shown_field(grid, "(unset)"),
+        shown_field(rig, "(none)")
+    )
+}
+
+pub fn format_flush_log(host: &str, port: u16, spots_sent: usize) -> String {
+    if spots_sent == 0 {
+        format!("[ohf-modemd] PSKReporter: sent 0 spot(s) to {host}:{port} (receiver-only)")
+    } else {
+        format!("[ohf-modemd] PSKReporter: sent {spots_sent} spot(s) to {host}:{port}")
+    }
+}
+
 /// Handle to the running PSKReporter background thread.
 pub struct PskReporter {
     tx: SyncSender<ReporterMsg>,
@@ -862,23 +895,9 @@ impl PskReporter {
             }
         };
 
-        let call_display = if receiver.callsign.is_empty() {
-            "(unset)"
-        } else {
-            receiver.callsign.as_str()
-        };
-        let grid_display = if receiver.locator.is_empty() {
-            "(unset)"
-        } else {
-            receiver.locator.as_str()
-        };
-        let rig_display = if receiver.rig.is_empty() {
-            "(none)"
-        } else {
-            receiver.rig.as_str()
-        };
-        println!(
-            "[ohf-modemd] PSKReporter: reporting enabled for {call_display} / {grid_display} to {host}:{port} (mode {mode}, rig {rig_display})"
+        eprintln!(
+            "{}",
+            format_startup_log(&receiver.callsign, &receiver.locator, &host, port, &mode, &receiver.rig)
         );
 
         let (tx, rx) = mpsc::sync_channel::<ReporterMsg>(CHANNEL_CAPACITY);
@@ -985,15 +1004,8 @@ impl PskReporter {
                                     }
                                 }
                             }
-                            if sent_spots > 0 {
-                                let noun = if sent_spots == 1 { "spot" } else { "spots" };
-                                println!(
-                                    "[ohf-modemd] PSKReporter: sent {sent_spots} {noun} to {host}:{port} (receiver-only)"
-                                );
-                            } else if sent_datagrams > 0 {
-                                println!(
-                                    "[ohf-modemd] PSKReporter: sent 0 spots to {host}:{port} (receiver-only monitor report)"
-                                );
+                            if sent_datagrams > 0 {
+                                eprintln!("{}", format_flush_log(&host, port, sent_spots));
                             }
                         }
 
@@ -1653,6 +1665,26 @@ mod tests {
         assert!(
             sent.lock().unwrap().is_empty(),
             "missing receiver locator must pause reporting"
+        );
+    }
+
+    #[test]
+    fn startup_and_flush_log_lines_name_the_target_and_spot_count() {
+        assert_eq!(
+            format_startup_log("K5PO", "EM26vl", "report.pskreporter.info", 4739, "HF2800", "Flex 6400"),
+            "[ohf-modemd] PSKReporter: started K5PO/EM26vl -> report.pskreporter.info:4739 (mode HF2800, rig Flex 6400)"
+        );
+        assert_eq!(
+            format_startup_log("  ", "", "127.0.0.1", 14739, "HF2800", ""),
+            "[ohf-modemd] PSKReporter: started (unset)/(unset) -> 127.0.0.1:14739 (mode HF2800, rig (none))"
+        );
+        assert_eq!(
+            format_flush_log("report.pskreporter.info", 4739, 0),
+            "[ohf-modemd] PSKReporter: sent 0 spot(s) to report.pskreporter.info:4739 (receiver-only)"
+        );
+        assert_eq!(
+            format_flush_log("127.0.0.1", 14739, 2),
+            "[ohf-modemd] PSKReporter: sent 2 spot(s) to 127.0.0.1:14739"
         );
     }
 }

@@ -94,12 +94,12 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Receiver-Only:** PSKReporter spotting never transmits on RF; it only uploads reception reports over UDP.
 - **What Is Sent:** Your station callsign, Maidenhead grid, optional antenna and rig descriptions, decoder software string (`open-hf-2800 <version>`), and decoded spots (sender callsign, RF frequency, SNR, mode, sender grid when present, and UTC timestamp).
 - **Requirements:** Set both your **Callsign** and a valid 4- or 6-character **Maidenhead Grid** (reporting pauses without them), plus live **CAT** or a **manual dial frequency** so decoded spots have an RF frequency.
-- **Optional Antenna & Rig Fields:** Leave blank to use automatic fallbacks — **Antenna** falls back to **QSL Antenna** (`qsl_ant`); **Rig** falls back to **QSL Rig** (`qsl_rig`), then the matching managed `rigctld` radio preset name (if configured).
+- **Optional Antenna & Rig Fields:** Leave blank to use automatic fallbacks. **Antenna** falls back to **QSL Antenna** (`qsl_ant`). **Rig** falls back to the selected radio preset's display name when **Start rigctld for me** matches a preset (for example **FlexRadio SmartSDR CAT (TCP)**), otherwise **QSL Rig** (`qsl_rig`), and is omitted when none of those are set.
 - **Collector & Applying Changes:** Defaults to `report.pskreporter.info:4739` (mode `HF2800`). Changes take effect when you click **Save & Start / Restart Modem**.
 - **Cadence & Deduplication:** Batches flush about every **5 minutes** plus up to **60 s** of random jitter. Repeat spots for the same station on the same band are rate-limited (at least 5 minutes between reports, 1 hour when frequency and mode are unchanged, or earlier after 5 minutes on a `≥ 500 Hz` shift).
-- **Verifying in the Daemon Log:** Open the **Daemon Log** drawer with the **`Logs`** toggle in the Top HUD to confirm activity:
-  - On startup: `[ohf-modemd] PSKReporter: reporting enabled for <CALL> / <GRID> to <host>:<port> (mode <mode>, rig <rig>)`
-  - After each flush: `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port> (receiver-only)` or `[ohf-modemd] PSKReporter: sent 0 spots to <host>:<port> (receiver-only monitor report)`
+- **Verifying in the Daemon Log:** These lines are written to `ohf-modemd` stderr. `ohf-gui` copies that stderr into the **Daemon Log** drawer (open it with the **`Logs`** toggle in the Top HUD), prefixed `[stderr]`. They are not written into the JSONL session log. A daemon started in a terminal shows the same lines on that terminal's stderr.
+  - On startup: `[ohf-modemd] PSKReporter: started <CALL>/<GRID> -> <host>:<port> (mode <mode>, rig <rig>)`
+  - After each flush: `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port>`, with ` (receiver-only)` appended when N is 0.
 
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.

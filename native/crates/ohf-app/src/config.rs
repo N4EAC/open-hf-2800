@@ -514,16 +514,6 @@ pub fn format_tx_expire_input(v: Option<f32>) -> String {
     }
 }
 
-fn strip_trailing_paren(s: &str) -> &str {
-    let trimmed = s.trim_end();
-    if let Some(without_close) = trimmed.strip_suffix(')') {
-        if let Some(idx) = without_close.rfind('(') {
-            return without_close[..idx].trim_end();
-        }
-    }
-    trimmed
-}
-
 impl ClientConfig {
     /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`).
     pub fn effective_pskreporter_antenna(&self) -> &str {
@@ -535,26 +525,38 @@ impl ClientConfig {
         }
     }
 
-    /// Effective PSKReporter rig description (`pskreporter_rig`, falling back to `qsl_rig`,
-    /// then the matching `RIGCTLD_PRESETS` radio preset label without any trailing parenthetical).
+    /// Display name of the radio preset the operator actually selected.
+    ///
+    /// Matches only while PTT is managed `rigctld` and the model, rig path, and baud
+    /// equal a [`RIGCTLD_PRESETS`] entry. Default model numbers on a VOX config are not a selection.
+    pub fn selected_rigctld_preset_label(&self) -> Option<&'static str> {
+        if self.ptt_kind != PttKind::Rigctld || !self.rigctld_managed {
+            return None;
+        }
+        let path = self.rigctld_rig_path.trim();
+        RIGCTLD_PRESETS
+            .iter()
+            .find(|p| {
+                p.model == self.rigctld_model
+                    && p.rig_path == path
+                    && p.serial_speed == self.rigctld_serial_speed
+            })
+            .map(|p| p.label)
+    }
+
+    /// Effective PSKReporter rig description.
+    ///
+    /// Uses `pskreporter_rig` when set. Otherwise the selected radio preset's display
+    /// name, then `qsl_rig`. Empty when none of those are set.
     pub fn effective_pskreporter_rig(&self) -> &str {
         let r = self.pskreporter_rig.trim();
         if !r.is_empty() {
             return r;
         }
-        let q = self.qsl_rig.trim();
-        if !q.is_empty() {
-            return q;
+        if let Some(label) = self.selected_rigctld_preset_label() {
+            return label;
         }
-        let path = self.rigctld_rig_path.trim();
-        if let Some(preset) = RIGCTLD_PRESETS.iter().find(|p| {
-            p.model == self.rigctld_model
-                && p.rig_path == path
-                && p.serial_speed == self.rigctld_serial_speed
-        }) {
-            return strip_trailing_paren(preset.label);
-        }
-        ""
+        self.qsl_rig.trim()
     }
 
     /// Effective PSKReporter UDP collector hostname.
@@ -817,11 +819,27 @@ mod tests {
         assert_eq!(cfg.pskreporter_mode, "HF2800");
         assert!(!cfg.pskreporter_include_hdr_only);
         assert_eq!(cfg.effective_pskreporter_antenna(), "");
-        assert_eq!(cfg.effective_pskreporter_rig(), "FlexRadio SmartSDR CAT");
+        // Default model numbers are the Flex preset, but VOX with managed rigctld off is not a selection.
+        assert!(cfg.selected_rigctld_preset_label().is_none());
+        assert_eq!(cfg.effective_pskreporter_rig(), "");
 
-        // When no preset matches and both pskreporter_rig and qsl_rig are blank, rig falls back to ""
-        let unmatched = ClientConfig { rigctld_model: 3073, ..Default::default() };
-        assert_eq!(unmatched.effective_pskreporter_rig(), "");
+        let mut selected = ClientConfig {
+            ptt_kind: PttKind::Rigctld,
+            rigctld_managed: true,
+            qsl_rig: "IC-7300".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            selected.selected_rigctld_preset_label(),
+            Some(RIGCTLD_PRESETS[0].label)
+        );
+        assert_eq!(selected.effective_pskreporter_rig(), RIGCTLD_PRESETS[0].label);
+        selected.pskreporter_rig = "Flex 6400".into();
+        assert_eq!(selected.effective_pskreporter_rig(), "Flex 6400");
+        selected.pskreporter_rig.clear();
+        selected.rigctld_model = 3073;
+        assert!(selected.selected_rigctld_preset_label().is_none());
+        assert_eq!(selected.effective_pskreporter_rig(), "IC-7300");
 
         // Existing client.toml without pskreporter_* keys must remain opted out
         let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\nqsl_ant = \"Dipole\"\nqsl_rig = \"IC-7300\"\n").unwrap();

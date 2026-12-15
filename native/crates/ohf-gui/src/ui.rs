@@ -2887,18 +2887,12 @@ impl OhfGuiApp {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Rig (optional):");
-                            let rig_hint = if !cfg.qsl_rig.trim().is_empty() {
+                            let rig_hint = if let Some(label) = cfg.selected_rigctld_preset_label() {
+                                format!("Fallback: {label} (radio preset)")
+                            } else if !cfg.qsl_rig.trim().is_empty() {
                                 format!("Fallback: {} (from QSL Rig)", cfg.qsl_rig.trim())
-                            } else if let Some(preset) =
-                                ohf_app::config::RIGCTLD_PRESETS.iter().find(|p| {
-                                    p.model == cfg.rigctld_model
-                                        && p.rig_path == cfg.rigctld_rig_path.trim()
-                                        && p.serial_speed == cfg.rigctld_serial_speed
-                                })
-                            {
-                                preset.label.to_owned()
                             } else {
-                                "e.g. Flex 6400".to_owned()
+                                "e.g. IC-7300 (radio preset, else QSL Rig)".to_owned()
                             };
                             ui.add(
                                 egui::TextEdit::singleline(&mut cfg.pskreporter_rig)
