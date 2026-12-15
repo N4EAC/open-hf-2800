@@ -83,6 +83,9 @@ pub const CHANNEL_CAPACITY: usize = 256;
 /// Max overflow datagrams sent in a single flush cycle to prevent spin loops.
 const MAX_OVERFLOW_PACKETS_PER_FLUSH: usize = 16;
 
+/// Maximum time `PskReporter::stop()` waits for the worker thread before detaching it.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 // ---------------------------------------------------------------------------
 // Pure IPFIX Encoder (no I/O)
 // ---------------------------------------------------------------------------
@@ -1120,13 +1123,24 @@ impl PskReporter {
         }
     }
 
-    /// Stop the reporter thread and wait for it to exit cleanly.
+    /// Stop the reporter thread and wait up to `STOP_WAIT_TIMEOUT` for it to exit cleanly,
+    /// detaching it if it is still blocked in a slow DNS lookup or UDP send.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = self.tx.try_send(ReporterMsg::Shutdown);
-        if let Ok(mut guard) = self.worker.lock() {
-            if let Some(handle) = guard.take() {
+        let handle = self.worker.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+            if handle.is_finished() {
                 let _ = handle.join();
+            } else {
+                eprintln!(
+                    "[ohf-modemd] PSKReporter: worker did not stop within 2 s (slow DNS or send); detaching it"
+                );
+                drop(handle);
             }
         }
     }
@@ -1921,5 +1935,63 @@ mod tests {
         assert_eq!(&buf[..n1], b"first");
         let (n2, _) = receiver.recv_from(&mut buf).expect("recv second");
         assert_eq!(&buf[..n2], b"second");
+    }
+
+    #[test]
+    fn stop_detaches_worker_when_send_blocks_beyond_timeout() {
+        struct SlowTransport {
+            entered: Arc<AtomicBool>,
+        }
+
+        impl DatagramTransport for SlowTransport {
+            fn send_datagram(&mut self, _host: &str, _port: u16, _payload: &[u8]) -> io::Result<()> {
+                self.entered.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(4));
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_c = Arc::clone(&entered);
+        let cfg = PskReporterConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 14739,
+            receiver_callsign: "K5PO".into(),
+            receiver_locator: "EM12ab".into(),
+            ..Default::default()
+        };
+        let reporter = PskReporter::start_with_transport(
+            cfg,
+            Duration::from_millis(20),
+            0,
+            move || Ok(Box::new(SlowTransport { entered: entered_c })),
+        )
+        .expect("slow mock reporter starts");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "mock send_datagram should be in progress before stop()"
+        );
+
+        let t0 = Instant::now();
+        reporter.stop();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stop() should bound wait and detach blocked worker, took {elapsed:?}"
+        );
+
+        // Calling stop() a second time must be a safe, immediate no-op.
+        let t1 = Instant::now();
+        reporter.stop();
+        assert!(
+            t1.elapsed() < Duration::from_millis(100),
+            "second stop() should return immediately"
+        );
     }
 }

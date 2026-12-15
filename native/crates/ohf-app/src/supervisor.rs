@@ -430,6 +430,23 @@ fn udp_backend_blocks_live_pskreporter(backend: &str, host: &str, port: u16) -> 
     norm_host.is_empty() || norm_host.eq_ignore_ascii_case(crate::config::DEFAULT_PSKREPORTER_HOST)
 }
 
+fn pskreporter_udp_skip_notice(cfg: &ClientConfig) -> Option<String> {
+    if cfg.pskreporter_enabled
+        && udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            cfg.effective_pskreporter_host(),
+            cfg.effective_pskreporter_port(),
+        )
+    {
+        Some(
+            "[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
@@ -685,6 +702,11 @@ impl SupervisedDaemon {
         let registry = ProfileRegistry::load_from_dir(&default_profiles_dir());
         let (cfg_eff, profile_note) = with_resolvable_profile(cfg, &registry);
         if let Some(note) = profile_note {
+            if let Ok(mut l) = logs.lock() {
+                l.push_back(note);
+            }
+        }
+        if let Some(note) = pskreporter_udp_skip_notice(&cfg_eff) {
             if let Ok(mut l) = logs.lock() {
                 l.push_back(note);
             }
@@ -1219,6 +1241,30 @@ mod tests {
         assert!(loopback_args
             .windows(2)
             .any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
+    }
+
+    #[test]
+    fn pskreporter_udp_skip_notice_emitted_only_when_udp_blocks_live_target() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            pskreporter_udp_skip_notice(&cfg).as_deref(),
+            Some("[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test")
+        );
+
+        cfg.pskreporter_enabled = false;
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_enabled = true;
+        cfg.pskreporter_host = "127.0.0.1".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_host.clear();
+        cfg.audio_backend = "sounddevice".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
     }
 
 }
