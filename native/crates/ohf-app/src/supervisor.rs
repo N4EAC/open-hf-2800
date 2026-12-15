@@ -414,6 +414,26 @@ fn with_resolvable_profile(
     (out, note)
 }
 
+use ohf_proto::pskreporter::udp_backend_blocks_live_reporting as udp_backend_blocks_live_pskreporter;
+
+fn pskreporter_udp_skip_notice(cfg: &ClientConfig) -> Option<String> {
+    let host = cfg.effective_pskreporter_host();
+    if cfg.pskreporter_enabled
+        && udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            &host,
+            cfg.effective_pskreporter_port(),
+        )
+    {
+        Some(
+            "[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
@@ -475,9 +495,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push("--beacon-interval".into());
         args.push(format!("{:.0}", cfg.beacon_interval_sec));
     }
-    let uses_cat = matches!(cfg.ptt_kind, PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood)
-        && cfg.audio_backend != "udp";
-    if !uses_cat && cfg.manual_freq_hz > 0.0 {
+    if !cfg.uses_cat_dial_freq() && cfg.manual_freq_hz.is_finite() && cfg.manual_freq_hz > 0.0 {
         args.push("--freq-hz".into());
         args.push(format!("{:.0}", cfg.manual_freq_hz));
     }
@@ -554,6 +572,37 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(cfg.log_dir.trim().into());
         if cfg.save_failed_wavs {
             args.push("--save-failed-wavs".into());
+        }
+    }
+    let psk_host = cfg.effective_pskreporter_host();
+    if cfg.pskreporter_enabled
+        && !udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            &psk_host,
+            cfg.effective_pskreporter_port(),
+        )
+    {
+        args.push("--pskreporter".into());
+        // Pass `--flag=value` so hyphen-leading text (e.g. `-3 dB loop`) is never parsed as a CLI option.
+        args.push(format!("--pskreporter-host={psk_host}"));
+        args.push(format!(
+            "--pskreporter-port={}",
+            cfg.effective_pskreporter_port()
+        ));
+        let mode = cfg.effective_pskreporter_mode();
+        if !mode.is_empty() {
+            args.push(format!("--pskreporter-mode={mode}"));
+        }
+        let ant = cfg.effective_pskreporter_antenna();
+        if !ant.is_empty() {
+            args.push(format!("--pskreporter-antenna={ant}"));
+        }
+        let rig = cfg.effective_pskreporter_rig();
+        if !rig.is_empty() {
+            args.push(format!("--pskreporter-rig={rig}"));
+        }
+        if cfg.pskreporter_include_hdr_only {
+            args.push("--pskreporter-include-hdr-only".into());
         }
     }
 
@@ -643,6 +692,11 @@ impl SupervisedDaemon {
         let registry = ProfileRegistry::load_from_dir(&default_profiles_dir());
         let (cfg_eff, profile_note) = with_resolvable_profile(cfg, &registry);
         if let Some(note) = profile_note {
+            if let Ok(mut l) = logs.lock() {
+                l.push_back(note);
+            }
+        }
+        if let Some(note) = pskreporter_udp_skip_notice(&cfg_eff) {
             if let Ok(mut l) = logs.lock() {
                 l.push_back(note);
             }
@@ -1118,6 +1172,90 @@ mod tests {
         cfg.audio_backend = "udp".into();
         let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+    }
+
+    #[test]
+    fn pskreporter_daemon_args_omitted_by_default_and_passed_when_enabled() {
+        let mut cfg = ClientConfig::default();
+        let default_args = build_daemon_args(&cfg, None);
+        assert!(
+            !default_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "default config must not enable PSKReporter: {default_args:?}"
+        );
+
+        // Enabling falls back to qsl_ant and qsl_rig when pskreporter_* are blank
+        cfg.pskreporter_enabled = true;
+        cfg.qsl_ant = "40/20m Dipole".into();
+        cfg.qsl_rig = "IC-7300".into();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.iter().any(|a| a == "--pskreporter"));
+        assert!(args.iter().any(|a| a == "--pskreporter-host=report.pskreporter.info"));
+        assert!(args.iter().any(|a| a == "--pskreporter-port=4739"));
+        assert!(!args.iter().any(|a| a.starts_with("--pskreporter-mode")));
+        assert!(args.iter().any(|a| a == "--pskreporter-antenna=40/20m Dipole"));
+        assert!(args.iter().any(|a| a == "--pskreporter-rig=IC-7300"));
+        assert!(!args.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+
+        // Explicit antenna/rig/host/port/mode and include_hdr_only override defaults & QSL fallbacks,
+        // and hyphen-leading / control-char text is sanitized and passed safely via `--flag=value`.
+        cfg.pskreporter_antenna = "-3 dB\r\nloop\0".into();
+        cfg.pskreporter_rig = "Flex 6400".into();
+        cfg.pskreporter_host = "127.0.0.1".into();
+        cfg.pskreporter_port = 14739;
+        cfg.pskreporter_mode = "OHF2800".into();
+        cfg.pskreporter_include_hdr_only = true;
+        let args2 = build_daemon_args(&cfg, None);
+        assert!(args2.iter().any(|a| a == "--pskreporter-host=127.0.0.1"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-port=14739"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-mode=OHF2800"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-antenna=-3 dB  loop"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-rig=Flex 6400"));
+        assert!(args2.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+    }
+
+    #[test]
+    fn pskreporter_omitted_for_udp_live_target_but_allowed_for_loopback() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        let live_args = build_daemon_args(&cfg, None);
+        assert!(
+            !live_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "udp backend with default live host must omit --pskreporter*: {live_args:?}"
+        );
+
+        cfg.pskreporter_host = "127.0.0.1".into();
+        let loopback_args = build_daemon_args(&cfg, None);
+        assert!(loopback_args.iter().any(|a| a == "--pskreporter"));
+        assert!(loopback_args
+            .iter()
+            .any(|a| a == "--pskreporter-host=127.0.0.1"));
+    }
+
+    #[test]
+    fn pskreporter_udp_skip_notice_emitted_only_when_udp_blocks_live_target() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            pskreporter_udp_skip_notice(&cfg).as_deref(),
+            Some("[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test")
+        );
+
+        cfg.pskreporter_enabled = false;
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_enabled = true;
+        cfg.pskreporter_host = "127.0.0.1".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_host.clear();
+        cfg.audio_backend = "sounddevice".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
     }
 
     #[test]

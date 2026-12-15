@@ -30,6 +30,7 @@ pub enum UiFeature {
     BandplanProfiles,
     RoundtableAndBulletins,
     CoordinatedCatQsy,
+    PskReporterSpotting,
 }
 
 impl UiFeature {
@@ -56,6 +57,7 @@ impl UiFeature {
         Self::BandplanProfiles,
         Self::RoundtableAndBulletins,
         Self::CoordinatedCatQsy,
+        Self::PskReporterSpotting,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -82,6 +84,7 @@ impl UiFeature {
             Self::BandplanProfiles => "Regional Bandplan Profiles & Verified Sync",
             Self::RoundtableAndBulletins => "#TALKGROUP Roundtable, 1-Hop Relay & FLAMP Bulletins",
             Self::CoordinatedCatQsy => "Fail-Safe Coordinated CAT QSY (QSY_REQ/ACK & Rollback)",
+            Self::PskReporterSpotting => "Opt-In PSKReporter Spotting (receiver-only)",
         }
     }
 }
@@ -175,7 +178,8 @@ mod tests {
                 | UiFeature::SafetyHotkeysAbortHoldId
                 | UiFeature::BandplanProfiles
                 | UiFeature::RoundtableAndBulletins
-                | UiFeature::CoordinatedCatQsy => seen.contains(&f),
+                | UiFeature::CoordinatedCatQsy
+                | UiFeature::PskReporterSpotting => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

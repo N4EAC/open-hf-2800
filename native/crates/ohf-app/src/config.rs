@@ -228,6 +228,22 @@ pub struct ClientConfig {
     // In-app software update checks (GitHub Releases)
     pub auto_check_updates: bool,
     pub update_include_prereleases: bool,
+
+    // Opt-in PSKReporter spotting & monitor presence (default OFF)
+    #[serde(default)]
+    pub pskreporter_enabled: bool,
+    #[serde(default)]
+    pub pskreporter_antenna: String,
+    #[serde(default)]
+    pub pskreporter_rig: String,
+    #[serde(default = "default_pskreporter_host")]
+    pub pskreporter_host: String,
+    #[serde(default = "default_pskreporter_port")]
+    pub pskreporter_port: u16,
+    #[serde(default = "default_pskreporter_mode")]
+    pub pskreporter_mode: String,
+    #[serde(default)]
+    pub pskreporter_include_hdr_only: bool,
 }
 
 impl Default for ClientConfig {
@@ -318,6 +334,13 @@ impl Default for ClientConfig {
             peak_hold: true,
             auto_check_updates: true,
             update_include_prereleases: crate::updater::default_include_prereleases(),
+            pskreporter_enabled: false,
+            pskreporter_antenna: String::new(),
+            pskreporter_rig: String::new(),
+            pskreporter_host: default_pskreporter_host(),
+            pskreporter_port: default_pskreporter_port(),
+            pskreporter_mode: default_pskreporter_mode(),
+            pskreporter_include_hdr_only: false,
         }
     }
 }
@@ -339,6 +362,22 @@ fn default_true() -> bool {
 
 fn default_bandplan_profile_id() -> String {
     ohf_proto::DEFAULT_PROFILE_ID.to_owned()
+}
+
+pub const DEFAULT_PSKREPORTER_HOST: &str = ohf_proto::pskreporter::DEFAULT_HOST;
+pub const DEFAULT_PSKREPORTER_PORT: u16 = ohf_proto::pskreporter::DEFAULT_PORT;
+pub const DEFAULT_PSKREPORTER_MODE: &str = "";
+
+fn default_pskreporter_host() -> String {
+    DEFAULT_PSKREPORTER_HOST.to_owned()
+}
+
+fn default_pskreporter_port() -> u16 {
+    DEFAULT_PSKREPORTER_PORT
+}
+
+fn default_pskreporter_mode() -> String {
+    DEFAULT_PSKREPORTER_MODE.to_owned()
 }
 
 /// Longest auto-expire accepted in Setup (24 hours).
@@ -480,6 +519,117 @@ pub fn format_tx_expire_input(v: Option<f32>) -> String {
 }
 
 impl ClientConfig {
+    /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`),
+    /// sanitized of control characters and newlines.
+    pub fn effective_pskreporter_antenna(&self) -> String {
+        let a = ohf_proto::pskreporter::sanitize_text_field(&self.pskreporter_antenna);
+        if !a.is_empty() {
+            a
+        } else {
+            ohf_proto::pskreporter::sanitize_text_field(&self.qsl_ant)
+        }
+    }
+
+    /// Display name of the radio preset the operator actually selected.
+    ///
+    /// Matches only while PTT is managed `rigctld` and the model, rig path, and baud
+    /// equal a [`RIGCTLD_PRESETS`] entry. Default model numbers on a VOX config are not a selection.
+    pub fn selected_rigctld_preset_label(&self) -> Option<&'static str> {
+        if self.ptt_kind != PttKind::Rigctld || !self.rigctld_managed {
+            return None;
+        }
+        let path = self.rigctld_rig_path.trim();
+        RIGCTLD_PRESETS
+            .iter()
+            .find(|p| {
+                p.model == self.rigctld_model
+                    && p.rig_path == path
+                    && p.serial_speed == self.rigctld_serial_speed
+            })
+            .map(|p| p.label)
+    }
+
+    /// Effective PSKReporter rig description, sanitized of control characters and newlines.
+    ///
+    /// Uses `pskreporter_rig` when set. Otherwise the selected radio preset's display
+    /// name, then `qsl_rig`. Empty when none of those are set.
+    pub fn effective_pskreporter_rig(&self) -> String {
+        let r = ohf_proto::pskreporter::sanitize_text_field(&self.pskreporter_rig);
+        if !r.is_empty() {
+            return r;
+        }
+        if let Some(label) = self.selected_rigctld_preset_label() {
+            return label.to_owned();
+        }
+        ohf_proto::pskreporter::sanitize_text_field(&self.qsl_rig)
+    }
+
+    /// Effective PSKReporter UDP collector hostname, sanitized of control characters and newlines.
+    pub fn effective_pskreporter_host(&self) -> String {
+        let h = ohf_proto::pskreporter::sanitize_text_field(&self.pskreporter_host);
+        if !h.is_empty() {
+            h
+        } else {
+            DEFAULT_PSKREPORTER_HOST.to_owned()
+        }
+    }
+
+    /// Effective PSKReporter UDP collector port.
+    pub fn effective_pskreporter_port(&self) -> u16 {
+        if self.pskreporter_port > 0 {
+            self.pskreporter_port
+        } else {
+            DEFAULT_PSKREPORTER_PORT
+        }
+    }
+
+    /// Effective PSKReporter mode override (empty = per-spot mode, `OHF2800`/`OHF500`).
+    pub fn effective_pskreporter_mode(&self) -> String {
+        ohf_proto::pskreporter::sanitize_text_field(&self.pskreporter_mode)
+    }
+
+    /// Whether the supervised daemon gets its dial frequency from CAT (so `--freq-hz` is not
+    /// passed). The simulated UDP backend never uses CAT.
+    pub fn uses_cat_dial_freq(&self) -> bool {
+        matches!(
+            self.ptt_kind,
+            PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
+        ) && !self.audio_backend.trim().eq_ignore_ascii_case("udp")
+    }
+
+    /// Why PSKReporter would send nothing with this config (empty when it is off or ready).
+    /// Shared by the GUI and TUI Setup tabs.
+    pub fn pskreporter_setup_warnings(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.pskreporter_enabled {
+            return out;
+        }
+        if self.daemon_mode == DaemonMode::Remote {
+            out.push("Remote daemon mode: configure PSKReporter on the remote host (--pskreporter / modemd.env); local Setup settings do not change a remote daemon.");
+            return out;
+        }
+        if ohf_proto::pskreporter::normalized_station_callsign(&self.callsign).is_none() {
+            out.push("Set a valid station callsign — PSKReporter pauses without one.");
+        }
+        if ohf_proto::pskreporter::normalize_grid(&self.grid).is_empty() {
+            out.push("Set a valid Maidenhead grid (e.g. CN85 or CN85kc) — PSKReporter pauses without it.");
+        }
+        if !self.uses_cat_dial_freq()
+            && !(self.manual_freq_hz.is_finite() && self.manual_freq_hz > 0.0)
+        {
+            out.push("PSKReporter needs CAT or a manual dial frequency to report spots.");
+        }
+        let host = self.effective_pskreporter_host();
+        if ohf_proto::pskreporter::udp_backend_blocks_live_reporting(
+            &self.audio_backend,
+            &host,
+            self.effective_pskreporter_port(),
+        ) {
+            out.push("Simulated UDP backend: live reporting is skipped (use a loopback host to test).");
+        }
+        out
+    }
+
     /// Auto-expire for pending TX in seconds, or `None` = never. Zero, negative and non-finite values count as never.
     pub fn effective_tx_expire_sec(&self) -> Option<f32> {
         // A hand-edited client.toml may hold a tiny positive value; never let it round to "0.0" (never).
@@ -700,5 +850,109 @@ mod tests {
         assert_eq!(format_auto_bands(&["40m".into(), "20m".into()]), "40m, 20m");
         assert!(parse_auto_bands_input("2m").is_err());
         assert!(parse_auto_bands_input("70cm").is_err());
+    }
+
+    #[test]
+    fn pskreporter_defaults_opt_in_off_and_falls_back_to_qsl_fields() {
+        let cfg = ClientConfig::default();
+        assert!(!cfg.pskreporter_enabled, "PSKReporter must default to off");
+        assert_eq!(cfg.pskreporter_host, "report.pskreporter.info");
+        assert_eq!(cfg.pskreporter_port, 4739);
+        assert_eq!(cfg.pskreporter_mode, "");
+        assert!(!cfg.pskreporter_include_hdr_only);
+        assert_eq!(cfg.effective_pskreporter_antenna(), "");
+        // Default model numbers are the Flex preset, but VOX with managed rigctld off is not a selection.
+        assert!(cfg.selected_rigctld_preset_label().is_none());
+        assert_eq!(cfg.effective_pskreporter_rig(), "");
+
+        let mut selected = ClientConfig {
+            ptt_kind: PttKind::Rigctld,
+            rigctld_managed: true,
+            qsl_rig: "IC-7300".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            selected.selected_rigctld_preset_label(),
+            Some(RIGCTLD_PRESETS[0].label)
+        );
+        assert_eq!(selected.effective_pskreporter_rig(), RIGCTLD_PRESETS[0].label);
+        selected.pskreporter_rig = "Flex 6400".into();
+        assert_eq!(selected.effective_pskreporter_rig(), "Flex 6400");
+        selected.pskreporter_rig.clear();
+        selected.rigctld_model = 3073;
+        assert!(selected.selected_rigctld_preset_label().is_none());
+        assert_eq!(selected.effective_pskreporter_rig(), "IC-7300");
+
+        // Existing client.toml without pskreporter_* keys must remain opted out
+        let old: ClientConfig = toml::from_str("callsign = \"K5PO\"\nqsl_ant = \"Dipole\"\nqsl_rig = \"IC-7300\"\n").unwrap();
+        assert!(!old.pskreporter_enabled);
+        assert_eq!(old.effective_pskreporter_antenna(), "Dipole");
+        assert_eq!(old.effective_pskreporter_rig(), "IC-7300");
+        assert_eq!(old.effective_pskreporter_host(), "report.pskreporter.info");
+        assert_eq!(old.effective_pskreporter_port(), 4739);
+        assert_eq!(old.effective_pskreporter_mode(), "");
+
+        // Explicit pskreporter_antenna / pskreporter_rig override QSL values
+        let mut custom = old;
+        custom.pskreporter_antenna = "Hexbeam".into();
+        custom.pskreporter_rig = "Flex 6400".into();
+        assert_eq!(custom.effective_pskreporter_antenna(), "Hexbeam");
+        assert_eq!(custom.effective_pskreporter_rig(), "Flex 6400");
+
+        // Named profiles also default to off
+        let prof = ClientConfig::default_for_profile(Some("v05"));
+        assert!(!prof.pskreporter_enabled);
+    }
+
+    #[test]
+    fn pskreporter_setup_warnings_cover_call_grid_freq_and_udp() {
+        let mut cfg = ClientConfig {
+            callsign: "K5PO".into(),
+            grid: "EM12ab".into(),
+            ptt_kind: PttKind::Rigctld,
+            ..Default::default()
+        };
+        assert!(cfg.pskreporter_setup_warnings().is_empty(), "off: no warnings");
+        cfg.pskreporter_enabled = true;
+        assert!(cfg.pskreporter_setup_warnings().is_empty(), "{:?}", cfg.pskreporter_setup_warnings());
+
+        // 8-character locators are fine (sent as 6); a malformed grid is not.
+        cfg.grid = "EM12ab34".into();
+        assert!(cfg.pskreporter_setup_warnings().is_empty());
+        cfg.grid = "EM1".into();
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("grid")));
+        cfg.grid = "EM12ab".into();
+
+        for bad_call in ["N0CALL", "N0CALL-7", "TEST", "CQ", "1234", "AB"] {
+            cfg.callsign = bad_call.into();
+            assert!(
+                cfg.pskreporter_setup_warnings()
+                    .iter()
+                    .any(|w| w.contains("callsign")),
+                "{bad_call} must produce a callsign warning"
+            );
+        }
+        cfg.callsign = "K5PO".into();
+
+        // VOX with no (or non-finite) manual dial frequency: spots would have no RF frequency.
+        cfg.ptt_kind = PttKind::Vox;
+        cfg.manual_freq_hz = f64::NAN;
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("CAT")));
+        cfg.manual_freq_hz = 0.0;
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("CAT")));
+        cfg.manual_freq_hz = 14_145_000.0;
+        assert!(cfg.pskreporter_setup_warnings().is_empty());
+
+        // Case-insensitive simulated UDP backend disables CAT and triggers UDP warning.
+        cfg.ptt_kind = PttKind::Rigctld;
+        cfg.audio_backend = "UDP".into();
+        assert!(!cfg.uses_cat_dial_freq());
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("UDP")));
+
+        // Remote daemon mode emits a clear remote-host warning instead of local audio/CAT checks.
+        cfg.daemon_mode = DaemonMode::Remote;
+        let rem_warnings = cfg.pskreporter_setup_warnings();
+        assert_eq!(rem_warnings.len(), 1);
+        assert!(rem_warnings[0].contains("Remote daemon mode"));
     }
 }

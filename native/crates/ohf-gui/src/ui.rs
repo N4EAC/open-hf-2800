@@ -2954,6 +2954,65 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
+                    ui.label("PSKReporter:");
+                    ui.vertical(|ui| {
+                        let psk_hover =
+                            "Off by default. Changes apply on Save & Start / Restart Modem (Managed Local mode).";
+                        ui.checkbox(
+                            &mut cfg.pskreporter_enabled,
+                            "Report stations I decode to PSKReporter (and show this station as a monitor)",
+                        )
+                        .on_hover_text(psk_hover);
+                        let psk_target_host = cfg.effective_pskreporter_host();
+                        ui.label(
+                            RichText::new(format!(
+                                "Opt-in. When enabled, sends your callsign, grid square, optional antenna/rig, \
+                                 and decoded spots (callsign, frequency, SNR, mode) to {psk_target_host} via UDP. \
+                                 Nothing is sent while unchecked. Changes apply on Save & Start / Restart Modem."
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(165, 178, 195)),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Antenna (optional):");
+                            let ant_hint = if !cfg.qsl_ant.trim().is_empty() {
+                                format!("Fallback: {} (from QSL Antenna)", cfg.qsl_ant.trim())
+                            } else {
+                                "e.g. 40/20m Dipole (falls back to QSL Antenna)".to_owned()
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cfg.pskreporter_antenna)
+                                    .desired_width(260.0)
+                                    .hint_text(ant_hint),
+                            )
+                            .on_hover_text(psk_hover);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Rig (optional):");
+                            let rig_hint = if let Some(label) = cfg.selected_rigctld_preset_label() {
+                                format!("Fallback: {label} (radio preset)")
+                            } else if !cfg.qsl_rig.trim().is_empty() {
+                                format!("Fallback: {} (from QSL Rig)", cfg.qsl_rig.trim())
+                            } else {
+                                "e.g. IC-7300 (radio preset, else QSL Rig)".to_owned()
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cfg.pskreporter_rig)
+                                    .desired_width(260.0)
+                                    .hint_text(rig_hint),
+                            )
+                            .on_hover_text(psk_hover);
+                        });
+                        for warning in cfg.pskreporter_setup_warnings() {
+                            ui.label(
+                                RichText::new(warning)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Auto-Join Talkgroups:");
                     ui.vertical(|ui| {
                         let resp = ui
@@ -6075,6 +6134,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::CoordinatedCatQsy => FeatureSupport::Supported(
                 "Chat & Files Coord QSY bar (+5/-5/target + cross-band confirm modal), incoming QSY approval dialog, HUD QSY pill, and Setup auto_bands whitelist",
+            ),
+            UiFeature::PskReporterSpotting => FeatureSupport::Supported(
+                "Setup & Calibration opt-in PSKReporter checkbox plus optional Antenna and Rig fields",
             ),
         }
     }
