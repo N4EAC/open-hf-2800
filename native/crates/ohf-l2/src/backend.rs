@@ -269,9 +269,16 @@ pub trait L2RigBackend: Send + Sync {
         false
     }
 
-    /// Active narrowband monitor slot center frequencies (Hz).
+    /// Active multi-slot narrowband monitor center frequencies (Hz), or empty for single-carrier 1500 Hz mode.
     fn get_narrow_slots_hz(&self) -> Vec<f32> {
-        vec![USB_CARRIER_HZ]
+        Vec::new()
+    }
+
+    /// Update active narrowband monitor slot center frequencies (Hz) live without resetting the
+    /// channel-busy adaptive baseline. Returns `Some(applied_slots)` if supported by this backend,
+    /// or `None` if unsupported.
+    fn set_narrow_slots_hz(&self, _slots_hz: &[f64]) -> Option<Vec<f32>> {
+        None
     }
 
     fn cat_status(&self) -> CatStatusSnapshot {
@@ -427,7 +434,7 @@ impl SimChannelHub {
                 live_cat: false,
                 tx_gain: 1.0,
                 tx_timeout_sec: 25.0,
-                narrow_slots_hz: vec![USB_CARRIER_HZ],
+                narrow_slots_hz: Vec::new(),
                 was_aborted: false,
                 was_keyed: false,
                 tx_burst_count: 0,
@@ -811,6 +818,26 @@ impl L2RigBackend for SimRigBackend {
 
     fn get_narrow_slots_hz(&self) -> Vec<f32> {
         self.state.lock().unwrap().narrow_slots_hz.clone()
+    }
+
+    fn set_narrow_slots_hz(&self, slots_hz: &[f64]) -> Option<Vec<f32>> {
+        let mut clean: Vec<f32> = Vec::new();
+        for &f in slots_hz {
+            if !f.is_finite() || !(250.0..=2800.0).contains(&f) {
+                continue;
+            }
+            let f32v = f as f32;
+            if clean.iter().any(|&x| (x - f32v).abs() < 1.0) {
+                continue;
+            }
+            clean.push(f32v);
+            if clean.len() >= 8 {
+                break;
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.narrow_slots_hz = clean.clone();
+        Some(clean)
     }
 
     fn cat_status(&self) -> CatStatusSnapshot {

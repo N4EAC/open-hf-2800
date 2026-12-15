@@ -3507,6 +3507,43 @@ impl OpenHFLinkEngine {
         }
     }
 
+    /// Reconfigure active 500 Hz narrowband monitor slots live without restarting the daemon or
+    /// resetting the adaptive channel-busy noise floor.
+    pub fn set_narrow_slots_hz(&self, slots_hz: &[f64]) -> Result<Vec<f32>, String> {
+        // A session on an off-center slot (e.g. S1 600 Hz) is only heard by that slot's detector:
+        // never remove it mid-session, or the link goes deaf until it times out.
+        {
+            let st = self.core.state.lock().unwrap();
+            let carrier = st.session_carrier_hz;
+            if st.link_state != LinkState::Idle
+                && (carrier - USB_CARRIER_HZ as f64).abs() > 50.0
+                && !slots_hz.iter().any(|&f| (f - carrier).abs() <= 50.0)
+            {
+                return Err(format!(
+                    "Cannot remove the {carrier:.0} Hz slot while a session is using it; \
+                     change 4-Slot 500 Hz RX after the QSO ends"
+                ));
+            }
+        }
+        let Some(applied) = self.backend().set_narrow_slots_hz(slots_hz) else {
+            return Err(
+                "Live multi-slot 500 Hz RX switching is not supported by this backend".to_owned(),
+            );
+        };
+        if applied.is_empty() {
+            self.core
+                .trace("[RX] Multi-slot 500 Hz RX disabled (single-carrier 1500 Hz mode).");
+        } else {
+            let list: Vec<String> = applied.iter().map(|f| format!("{f:.0} Hz")).collect();
+            self.core.trace(&format!(
+                "[RX] Multi-slot 500 Hz RX active: {}",
+                list.join(", ")
+            ));
+        }
+        self.core.emit_status();
+        Ok(applied)
+    }
+
     pub fn set_ignore_busy(&self, enabled: bool) -> bool {
         let (ok, changed) = {
             let mut st = self.core.state.lock().unwrap();
@@ -10334,6 +10371,34 @@ mod tests {
         cfg.cw_id_enabled = false;
         let eng = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
         (eng, rig)
+    }
+
+    #[test]
+    fn set_narrow_slots_refuses_to_drop_live_session_slot_issue_69() {
+        let (eng, rig) = make_engine("NT7S", false);
+        let slots: Vec<f64> = ohf_proto::DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect();
+        assert_eq!(eng.set_narrow_slots_hz(&slots).unwrap().len(), 4);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.session_carrier_hz = 600.0;
+        }
+        // Disabling, or a list without 600 Hz, would deafen the session: refused, slots unchanged.
+        assert!(eng.set_narrow_slots_hz(&[]).is_err());
+        assert!(eng.set_narrow_slots_hz(&[1150.0, 1700.0]).is_err());
+        assert_eq!(rig.get_narrow_slots_hz().len(), 4);
+        // Keeping the session's slot is fine.
+        assert_eq!(eng.set_narrow_slots_hz(&[600.0, 1700.0]).unwrap(), vec![600.0, 1700.0]);
+        // A 1500 Hz session is always covered by the single-carrier detector.
+        eng.core.state.lock().unwrap().session_carrier_hz = 1500.0;
+        assert!(eng.set_narrow_slots_hz(&[]).unwrap().is_empty());
+        // Once idle, anything goes.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Idle;
+            st.session_carrier_hz = 600.0;
+        }
+        assert!(eng.set_narrow_slots_hz(&[]).is_ok());
     }
 
     #[test]

@@ -1184,4 +1184,182 @@ winlink_enabled = true
         assert!(st.pending_qsy.is_none());
         assert!(st.pending_qsy_confirm.is_none());
     }
+
+    #[test]
+    fn narrow_slots_and_mode_options_push_live_and_persist_to_profile() {
+        use crate::testkit::FakeDaemon;
+        let prof = format!("test-live-slots-{}", std::process::id());
+        let cfg_path = ClientConfig::config_path_for(Some(&prof));
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let ctrl = std::sync::Arc::new(crate::state::AppController::with_profile(
+            ClientConfig::default(),
+            Some(prof.clone()),
+            std::sync::Arc::new(|| {}),
+        ));
+        ctrl.state.lock().unwrap().link_status = Some(ohf_proto::LinkStatus {
+            callsign: "M9IAN".into(),
+            state: "IDLE".into(),
+            peer: None,
+            session_id: 0,
+            last_disconnect_reason: None,
+            tx_gear: "G2".into(),
+            tx_bps: 1800,
+            narrow_only: false,
+            narrow_locked: false,
+            unattended: false,
+            regulatory_blocks: 0,
+            channel_busy: false,
+            ignore_busy: false,
+            session_carrier_hz: 1500.0,
+            narrow_slots_hz: vec![],
+            monitor_dgrams: false,
+            dial_freq_hz: Some(3_581_000.0),
+            cat_live: None,
+            cat_rig_model: None,
+            cat_rig_name: None,
+            tx_waiting_busy: false,
+            tx_waiting_desc: None,
+            tx_waiting_sec: None,
+            tx_hold: false,
+            tx_expire_sec: None,
+            busy_sensitivity: None,
+            busy_threshold_offset_db: None,
+            tx_pending: vec![],
+            tx_history: vec![],
+            rx_snr_db: None,
+            rx_evm_db: None,
+            tx_check: ohf_proto::TxCheckStatus {
+                state: "none".into(),
+                reports: 0,
+                best_evm_db: None,
+                best_peer: None,
+                best_gear: None,
+                best_utc: None,
+                hint: None,
+            },
+            rx_cfo_hz: 0.0,
+            hum_freq_hz: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 1.0,
+            tx_queue_bytes: 0,
+            pending_dgrams: 0,
+            pending_beacons: 0,
+            heard_count: 0,
+            in_flight_seq: None,
+            in_flight_rv: None,
+            frames_tx: 0,
+            frames_rx: 0,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 0,
+            bytes_rx_app: 0,
+            bytes_tx_wire: 0,
+            stream_tx_acked: Default::default(),
+            stream_tx_queued: Default::default(),
+            stream_tx_unacked: Default::default(),
+            capabilities: vec![],
+            peer_capabilities: vec![],
+            beacon_enabled: false,
+            beacon_grid: String::new(),
+            beacon_interval_sec: 0.0,
+            id_count: 0,
+            id_due_in_sec: 600.0,
+            cw_id_enabled: false,
+            cw_id_tx_count: 0,
+            calibrating_tx: false,
+            tx_gain: Some(0.5),
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
+            profile_id: "uk-rsgb".into(),
+            profile_name: "United Kingdom (RSGB 2026 / Ofcom)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            accept_inbound_connects: true,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
+            qsy_state: "idle".into(),
+            qsy_qid: None,
+            qsy_target_hz: None,
+            qsy_old_hz: None,
+            qsy_remaining_sec: 0.0,
+            qsy_cross_band: false,
+            qsy_reason: None,
+            qsy_advisory: None,
+            qsy_auto_same_band: true,
+            qsy_auto_bands: vec![],
+        });
+
+        let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
+            "SET_NARROW_SLOTS" => {
+                let en = cmd["enabled"].as_bool().unwrap_or(false);
+                let slots = if en {
+                    serde_json::json!([600.0, 1150.0, 1700.0, 2250.0])
+                } else {
+                    serde_json::json!([])
+                };
+                serde_json::json!({"ok": true, "cmd": "SET_NARROW_SLOTS", "enabled": en, "narrow_slots_hz": slots})
+            }
+            "SET_MONITOR" => serde_json::json!({"ok": true, "cmd": "SET_MONITOR", "monitor_dgrams": cmd["enabled"]}),
+            "SET_CW_ID" => serde_json::json!({"ok": true, "cmd": "SET_CW_ID", "cw_id_enabled": cmd["enabled"]}),
+            "SET_NARROW_ONLY" => serde_json::json!({"ok": true, "cmd": "SET_NARROW_ONLY", "narrow_only": cmd["enabled"]}),
+            _ => serde_json::json!({"ok": true}),
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        // Enable 4-Slot 500 Hz RX live
+        ctrl.set_narrow_slots_live(true);
+        let cmd = FakeDaemon::wait_for_cmd(&log, "SET_NARROW_SLOTS").expect("SET_NARROW_SLOTS sent");
+        assert_eq!(cmd["enabled"], serde_json::json!(true));
+        let start = std::time::Instant::now();
+        while ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_slots_hz.is_empty()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_slots_hz,
+            ohf_proto::DEFAULT_NARROW_SLOTS_HZ.to_vec()
+        );
+        assert!(ClientConfig::load_profile(Some(&prof)).narrow_slots_enabled);
+
+        // Monitor, CW ID, and Narrow Only setup toggles also push live
+        ctrl.set_monitor_dgrams_live(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_MONITOR").is_some());
+        ctrl.set_cw_id_live(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_CW_ID").is_some());
+        ctrl.set_narrow_only_setup(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_NARROW_ONLY").is_some());
+
+        let start = std::time::Instant::now();
+        while (!ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only
+            || !ctrl.state.lock().unwrap().link_status.as_ref().unwrap().monitor_dgrams
+            || !ctrl.state.lock().unwrap().link_status.as_ref().unwrap().cw_id_enabled)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let disk = ClientConfig::load_profile(Some(&prof));
+        assert!(disk.narrow_slots_enabled);
+        assert!(disk.monitor_dgrams);
+        assert!(disk.cw_id_enabled);
+        assert!(disk.narrow_only);
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
 }

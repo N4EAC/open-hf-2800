@@ -1731,11 +1731,11 @@ impl OhfGuiApp {
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard, feed, qso_log, active_slot, slots_active, mycall, mygrid, dial_hz) = {
+        let (heard, feed, qso_log, active_slot, slots_active, cfg_narrow_slots, mycall, mygrid, dial_hz) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
-                Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
-                None => st.config.narrow_only || st.config.narrow_slots_enabled,
+                Some(ls) => !ls.narrow_slots_hz.is_empty(),
+                None => st.config.narrow_slots_enabled,
             };
             (
                 st.heard.values().cloned().collect::<Vec<_>>(),
@@ -1743,6 +1743,7 @@ impl OhfGuiApp {
                 st.qso_log.clone(),
                 st.active_slot_hz,
                 slots_active,
+                st.config.narrow_slots_enabled,
                 st.config.callsign.clone(),
                 st.config.grid.clone(),
                 st.link_status
@@ -1774,14 +1775,23 @@ impl OhfGuiApp {
             }
         });
         if !slots_active {
-            ui.label(
-                RichText::new(
-                    "Note: 4-Slot 500 Hz RX is off in Setup (RX is monitoring 1500 Hz only). \
-                     Enable '4-Slot 500 Hz RX' in Setup to receive replies on S1–S4.",
-                )
-                .size(11.0)
-                .color(Color32::from_rgb(240, 200, 110)),
-            );
+            ui.horizontal_wrapped(|ui| {
+                let msg = if cfg_narrow_slots {
+                    "Note: 4-Slot 500 Hz RX is enabled in Setup, but the running modem is monitoring 1500 Hz only \
+                     (older daemon or unsupported backend). Click 'Save & Start / Restart Modem' in Setup to apply."
+                } else {
+                    "Note: 4-Slot 500 Hz RX is off (RX is monitoring 1500 Hz only). \
+                     Enable 4-Slot 500 Hz RX to receive replies on S1–S4."
+                };
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.0)
+                        .color(Color32::from_rgb(240, 200, 110)),
+                );
+                if !cfg_narrow_slots && ui.small_button("Enable 4-Slot RX").clicked() {
+                    self.ctrl.set_narrow_slots_live(true);
+                }
+            });
         }
 
         ui.separator();
@@ -2725,6 +2735,10 @@ impl OhfGuiApp {
         let mut live_gain_update: Option<(f32, bool)> = None;
         let mut live_busy_update = false;
         let mut live_expire_update: Option<Option<f32>> = None;
+        let mut live_narrow_slots: Option<bool> = None;
+        let mut live_monitor: Option<bool> = None;
+        let mut live_cw_id: Option<bool> = None;
+        let mut live_narrow_only_setup: Option<bool> = None;
         let mut live_profile_select: Option<String> = None;
         let mut live_enforce_bandplan: Option<bool> = None;
         let mut sync_profiles_clicked = false;
@@ -2765,6 +2779,17 @@ impl OhfGuiApp {
             } else {
                 None
             };
+            let running_narrow_slots_active: Option<bool> = if is_connected {
+                st.link_status.as_ref().map(|ls| !ls.narrow_slots_hz.is_empty())
+            } else {
+                None
+            };
+            let running_narrow_locked: bool = is_connected
+                && st
+                    .link_status
+                    .as_ref()
+                    .map(|ls| ls.narrow_locked)
+                    .unwrap_or(false);
             // fix11 review: only claim "doesn't report" once a status frame has arrived.
             let have_link_status = is_connected && st.link_status.is_some();
             let profile_list: Vec<(String, String, ProfileSource, String, String, u32, u32)> = st
@@ -2835,22 +2860,65 @@ impl OhfGuiApp {
                     ui.label("Mode Options:");
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                            ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                            if ui
+                                .checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)")
                                 .on_hover_text(
-                                    "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
-                                     Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
-                                     for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
-                                );
+                                    "Restrict TX to 500 Hz narrowband gears (G0/N1–N3). \
+                                     Applies live when possible; clearing a startup --narrow-only lock requires a modem restart.",
+                                )
+                                .changed()
+                            {
+                                live_narrow_only_setup = Some(cfg.narrow_only);
+                            }
+                            if ui
+                                .checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                                .on_hover_text(
+                                    "Monitor all four 500 Hz narrowband slots (S1–S4) simultaneously alongside Wide RX. \
+                                     Applies immediately to the running modem. Recommended for 2018+ quad-core CPUs; \
+                                     leave unchecked on modest/older shack PCs for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                                )
+                                .changed()
+                            {
+                                live_narrow_slots = Some(cfg.narrow_slots_enabled);
+                            }
                         });
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
-                            ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
+                            if ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs").changed() {
+                                live_monitor = Some(cfg.monitor_dgrams);
+                            }
+                            if ui
+                                .checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
                                 .on_hover_text(
                                     "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
                                      after QSO disconnect and when the periodic station ID timer expires.",
-                                );
+                                )
+                                .changed()
+                            {
+                                live_cw_id = Some(cfg.cw_id_enabled);
+                            }
                         });
+                        if let Some(active) = running_narrow_slots_active {
+                            if active != cfg.narrow_slots_enabled {
+                                ui.label(
+                                    RichText::new(if active {
+                                        "Running modem still has 4-Slot 500 Hz RX active — click 'Save & Start / Restart Modem' to disable."
+                                    } else {
+                                        "Running modem is still monitoring 1500 Hz only — click 'Save & Start / Restart Modem' to apply."
+                                    })
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                        }
+                        if running_narrow_locked && !cfg.narrow_only {
+                            ui.label(
+                                RichText::new(
+                                    "Running modem was started with --narrow-only (locked) — click 'Save & Start / Restart Modem' to unlock Wide mode.",
+                                )
+                                .size(11.0)
+                                .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
                     });
                     ui.end_row();
 
@@ -3462,6 +3530,18 @@ impl OhfGuiApp {
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
+            }
+            if let Some(en) = live_narrow_slots {
+                self.ctrl.set_narrow_slots_live(en);
+            }
+            if let Some(en) = live_monitor {
+                self.ctrl.set_monitor_dgrams_live(en);
+            }
+            if let Some(en) = live_cw_id {
+                self.ctrl.set_cw_id_live(en);
+            }
+            if let Some(en) = live_narrow_only_setup {
+                self.ctrl.set_narrow_only_setup(en);
             }
             if let Some(pid) = live_profile_select {
                 let _ = self.ctrl.set_bandplan_profile(&pid);

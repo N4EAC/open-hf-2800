@@ -1137,6 +1137,40 @@ class OpenHFLinkEngine:
         if changed and self.on_status_update is not None:
             self.on_status_update(self.get_status())
 
+    def set_narrow_slots_hz(self, slots_hz: list[float] | tuple[float, ...]) -> tuple[bool, list[float], str | None]:
+        """Reconfigure active 500 Hz narrowband monitor slots live without restarting."""
+        # A session on an off-center slot (e.g. S1 600 Hz) is only heard by that slot's detector:
+        # never remove it mid-session, or the link goes deaf until it times out (Rust parity).
+        with self._lock:
+            carrier = float(self.session_carrier_hz)
+            in_session = self.state != "IDLE"
+        if (
+            in_session
+            and abs(carrier - USB_CARRIER_HZ) > 50.0
+            and not any(abs(float(f) - carrier) <= 50.0 for f in slots_hz)
+        ):
+            return (
+                False,
+                list(self.backend.get_narrow_slots_hz()),
+                f"Cannot remove the {carrier:.0f} Hz slot while a session is using it; "
+                "change 4-Slot 500 Hz RX after the QSO ends",
+            )
+        setter = getattr(self.backend, "set_narrow_slots_hz", None)
+        applied = setter(slots_hz) if callable(setter) else None
+        if applied is None:
+            return (
+                False,
+                list(self.backend.get_narrow_slots_hz()),
+                "Live multi-slot 500 Hz RX switching is not supported by this backend",
+            )
+        if applied:
+            self._trace(f"[RX] Multi-slot 500 Hz RX active: {', '.join(f'{f:.0f} Hz' for f in applied)}")
+        else:
+            self._trace("[RX] Multi-slot 500 Hz RX disabled (single-carrier 1500 Hz mode).")
+        if self.on_status_update is not None:
+            self.on_status_update(self.get_status())
+        return True, list(applied), None
+
     def busy_settings(self) -> dict[str, Any]:
         """fix11: BUSY sensitivity preset / extra offset the daemon is running with (for status and the GUI)."""
         with self._busy_settings_lock:

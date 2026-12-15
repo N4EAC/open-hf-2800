@@ -15,7 +15,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use directories::ProjectDirs;
 use ohf_l2::{AutoFileReceiver, FileRxEvent, OpenHFLinkEngine, FILE_STREAM_ID};
-use ohf_proto::{resolve_profile_id, BandplanProfile, GearId, LinkStatus};
+use ohf_proto::{
+    resolve_profile_id, BandplanProfile, GearId, LinkStatus, DEFAULT_NARROW_SLOTS_HZ,
+};
 use ohf_rig::{format_busy_levels, list_serial_ports, parse_freq_input_hz, probe_audio_devices};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
@@ -87,7 +89,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -141,6 +143,7 @@ impl ApiInner {
             st.qsy_target_hz,
             st.qsy_auto_same_band,
             st.qsy_auto_bands,
+            st.narrow_slots_hz,
         )
     }
 
@@ -444,6 +447,7 @@ impl ApiInner {
             "SET_MONITOR" => {
                 let enabled = req_bool!("enabled", true);
                 self.engine.set_monitor_dgrams(enabled);
+                self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "monitor_dgrams": enabled})
             }
             "SET_TX_HOLD" => {
@@ -466,6 +470,94 @@ impl ApiInner {
                         "narrow_only": cur,
                         "error": "Wide mode refused: --narrow-only is locked or outside unattended wide subbands"
                     })
+                }
+            }
+            "SET_NARROW_SLOTS" => {
+                let enabled_opt = req_opt_bool!("enabled");
+                let slots_opt: Option<Vec<f64>> = match req.get("slots_hz") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Array(arr)) => {
+                        if arr.len() > 8 {
+                            return json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "error": "'slots_hz' accepts at most 8 slot frequencies"
+                            });
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(f) = item.as_f64() else {
+                                return json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "error": format!("'slots_hz' elements must be numbers, got {item}")
+                                });
+                            };
+                            if !f.is_finite() || !(250.0..=2800.0).contains(&f) {
+                                return json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "error": format!("'slots_hz' frequency {f} Hz must be in 250..=2800 Hz")
+                                });
+                            }
+                            out.push(f);
+                        }
+                        Some(out)
+                    }
+                    Some(other) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'slots_hz' must be an array of numbers, got {other}")
+                        });
+                    }
+                };
+                let target_slots: Vec<f64> = match (enabled_opt, slots_opt) {
+                    (Some(false), Some(ref s)) if !s.is_empty() => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": "Cannot set 'enabled': false with non-empty 'slots_hz'"
+                        });
+                    }
+                    (Some(true), Some(ref s)) if s.is_empty() => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": "Cannot set 'enabled': true with empty 'slots_hz'"
+                        });
+                    }
+                    (_, Some(s)) => s,
+                    (Some(true), None) => DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect(),
+                    (Some(false), None) => Vec::new(),
+                    (None, None) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": "SET_NARROW_SLOTS requires 'enabled' or 'slots_hz'"
+                        });
+                    }
+                };
+                match self.engine.set_narrow_slots_hz(&target_slots) {
+                    Ok(applied) => {
+                        self.broadcast_status(None);
+                        json!({
+                            "ok": true,
+                            "cmd": cmd,
+                            "enabled": !applied.is_empty(),
+                            "narrow_slots_hz": applied
+                        })
+                    }
+                    Err(e) => {
+                        let cur = self.engine.backend().get_narrow_slots_hz();
+                        json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "enabled": !cur.is_empty(),
+                            "narrow_slots_hz": cur,
+                            "error": e
+                        })
+                    }
                 }
             }
             "SET_ENFORCE_BANDPLAN" => {
@@ -2064,5 +2156,56 @@ mod tests {
         assert_eq!(r_idle_resp["ok"], json!(false));
         let r_idle_cancel = inner.handle_cmd(r#"{"cmd":"QSY_CANCEL"}"#, 1);
         assert_eq!(r_idle_cancel["ok"], json!(false));
+    }
+
+    #[test]
+    fn set_narrow_slots_updates_status_fingerprint_and_enforces_strict_types() {
+        let (inner, eng) = make_test_api(false);
+        let fp_initial = ApiInner::status_change_fingerprint(&eng.get_status());
+        assert!(eng.get_status().narrow_slots_hz.is_empty());
+
+        // Enable default 4-slot 500 Hz RX live
+        let r_on = inner.handle_cmd(r#"{"cmd":"SET_NARROW_SLOTS","enabled":true}"#, 1);
+        assert_eq!(r_on["ok"], json!(true));
+        assert_eq!(r_on["enabled"], json!(true));
+        assert_eq!(r_on["narrow_slots_hz"], json!([600.0, 1150.0, 1700.0, 2250.0]));
+        let st_on = eng.get_status();
+        assert_eq!(st_on.narrow_slots_hz, DEFAULT_NARROW_SLOTS_HZ.to_vec());
+        assert_ne!(
+            ApiInner::status_change_fingerprint(&st_on),
+            fp_initial,
+            "narrow_slots_hz change must change status_change_fingerprint"
+        );
+
+        // Custom explicit slots
+        let r_custom = inner.handle_cmd(
+            r#"{"cmd":"SET_NARROW_SLOTS","slots_hz":[700.0,1500.0]}"#,
+            1,
+        );
+        assert_eq!(r_custom["ok"], json!(true));
+        assert_eq!(r_custom["narrow_slots_hz"], json!([700.0, 1500.0]));
+
+        // Strict validation rejects malformed/conflicting requests without altering state
+        for bad in [
+            r#"{"cmd":"SET_NARROW_SLOTS"}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","enabled":"true"}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","slots_hz":"default"}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","slots_hz":["600"]}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","slots_hz":[100.0]}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","slots_hz":[3200.0]}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","enabled":false,"slots_hz":[600.0]}"#,
+            r#"{"cmd":"SET_NARROW_SLOTS","enabled":true,"slots_hz":[]}"#,
+        ] {
+            let r = inner.handle_cmd(bad, 1);
+            assert_eq!(r["ok"], json!(false), "expected failure for {bad}: {r}");
+        }
+        assert_eq!(eng.get_status().narrow_slots_hz, vec![700.0, 1500.0]);
+
+        // Disable live
+        let r_off = inner.handle_cmd(r#"{"cmd":"SET_NARROW_SLOTS","enabled":false}"#, 1);
+        assert_eq!(r_off["ok"], json!(true));
+        assert_eq!(r_off["enabled"], json!(false));
+        assert_eq!(r_off["narrow_slots_hz"], json!([]));
+        assert!(eng.get_status().narrow_slots_hz.is_empty());
     }
 }

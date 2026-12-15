@@ -85,6 +85,32 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
+def parse_narrow_slots_arg(raw: str) -> tuple[tuple[float, ...], list[str]]:
+    """Parse ``--narrow-slots`` with the slot detector's rules (Rust ``parse_narrow_slots_arg``).
+
+    Returns the slots kept (250..2800 Hz, duplicates within 1 Hz dropped, at most 8) and the entries dropped,
+    so start-up can warn instead of losing a slot silently (or crashing on a non-numeric entry)."""
+    ns = raw.strip().lower()
+    if not ns:
+        return (), []
+    if ns in ("default", "auto", "4"):
+        return tuple(float(f) for f in DEFAULT_NARROW_SLOTS_HZ), []
+    kept: list[float] = []
+    dropped: list[str] = []
+    for tok in (t.strip() for t in ns.split(",")):
+        if not tok:
+            continue
+        try:
+            f = float(tok)
+        except ValueError:
+            f = math.nan
+        if math.isfinite(f) and 250.0 <= f <= 2800.0 and not any(abs(x - f) < 1.0 for x in kept) and len(kept) < 8:
+            kept.append(f)
+        else:
+            dropped.append(tok)
+    return tuple(kept), dropped
+
+
 def _parse_host_port(spec: str) -> tuple[str, int]:
     host, port_s = spec.rsplit(":", 1)
     return host, int(port_s)
@@ -473,11 +499,14 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     narrow_slots: tuple[float, ...] | None = None
     if args.narrow_slots.strip():
-        ns = args.narrow_slots.strip().lower()
-        if ns in ("default", "auto", "4"):
-            narrow_slots = DEFAULT_NARROW_SLOTS_HZ
-        else:
-            narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
+        kept_slots, dropped_slots = parse_narrow_slots_arg(args.narrow_slots)
+        if dropped_slots:
+            print(
+                f"Warning: --narrow-slots ignored {', '.join(dropped_slots)} (each slot must be a number in "
+                f"250..2800 Hz, no duplicates, at most 8 slots); monitoring {list(kept_slots)} Hz",
+                file=sys.stderr,
+            )
+        narrow_slots = kept_slots or None
     manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
 
     managed_rigctld = None

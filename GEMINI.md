@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-15, after Claude's review of Issue #67 (VarAC VARA-HF TNC compatibility: default `VERSION` 4.9.3 + `--tnc-vara-version` / `tnc_vara_version` override + `CQFRAME` TX/RX over `StreamId::RawCq`) on `feat/v0.5.2-varac-tnc-support`.
+Last updated 2026-12-15, merging PRs #68, #73, #74, and #75 for `v0.5.2-beta.4`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -451,6 +451,31 @@ Implemented in both Rust (`ohf-modemd`, `ohf-app`) and Python (`winlink_shim.py`
 
 Claude's review (2026-12-15) found one issue, fixed in Rust and Python with regression tests (each checked by undoing its fix):
 - **The CQFRAME source callsign was trusted on both ends (important).** TX accepted any valid-looking `<Source>`, so the modem broadcast a CQ in another station's name under its own header; RX reported the callsign written in the payload without comparing it with the frame's sender. A mismatch (VarAC set to `NT7S` while the modem runs as `NT7S-1` is fine, but VarAC set to another call is not) produced CQs nobody could answer. New `cq_base_call()` (Rust and Python) drops `-SSID`/`-B`/`-N` and `/` prefixes or suffixes (`VE3/W1AW/P` -> `W1AW`). TX now answers `WRONG` unless the base call of `<Source>` matches the station's own callsign (`local_callsign()`, which MYCALL sets); RX drops a CQFRAME whose base call differs from the frame's `src`. MYCALL aliases with a different base call are not accepted as CQFRAME sources. Tests: the CQFRAME asserts in the Rust command-table test, the spoofed-CQ step in `vara_version_override_and_cqframe_tx_rx_over_air_issue_67`, and the matching steps in `test_issue67_varac_tnc.py`.
+
+
+## Issue #69 — Live 4-Slot 500 Hz RX (`SET_NARROW_SLOTS`) & Setup Mode Options (`fix/v0.5.2-live-narrow-slots`)
+
+Implemented on `fix/v0.5.2-live-narrow-slots` off `main` (`915d574`) in both Rust and Python:
+- **Live multi-slot RX reconfiguration (`ohf-rig/src/detector.rs`, `ohf-rig/src/audio.rs`, `ohf-l2/src/backend.rs`, `ohf-l2/src/engine.rs`, `modem/open_hf_l2/rig_io.py`, `modem/open_hf_l2/link_engine.py`):**
+  - Added `MultiSlotBurstDetector::set_narrow_slots()` (Rust & Python) to rebuild the narrowband slot detectors live (`scan_interval_sec`: `0.25 s` single-carrier, `0.35 s` multi-slot; sanitized to `250..=2800 Hz`, max 8 unique slots) while leaving `ChannelBusyDetector`'s learned adaptive noise floor and sensitivity intact.
+  - Added `L2RigBackend::set_narrow_slots_hz()` (`SoundcardRigBackend` and `SimRigBackend` implement it, updating `burst_active_flag` atomically under the detector lock; `UdpAudioBackend` leaves the default `None` because it only demodulates single-carrier 1500 Hz bursts). Aligned `L2RigBackend::get_narrow_slots_hz()` default to `Vec::new()` (matching `SoundcardRigBackend` and Python's `BaseRigBackend`).
+  - Python `SoundDeviceBackend` and `PipeWireBackend` now always use `MultiSlotBurstDetector` (even when starting with empty slots) with a `_slots_lock` so live slot switching works symmetrically in Python.
+- **Control API (`ohf-proto/src/control.rs`, `ohf-modemd/src/api_srv.rs`, `modem/open_hf_l2/api_server.py`):**
+  - Added `ControlCmd::SetNarrowSlots` / `"SET_NARROW_SLOTS"` accepting `enabled: bool` (default 4 slots `[600, 1150, 1700, 2250]` or `[]`) or explicit `slots_hz: [f64]` with strict type/range/conflict validation in both Rust and Python.
+  - Added `narrow_slots_hz` to `status_change_fingerprint` (Rust) and `_status_change_key` (Python) and broadcast `LINK_STATUS` immediately on `SET_NARROW_SLOTS` and `SET_MONITOR`.
+- **Frontend (`ohf-app/src/state.rs`, `ohf-gui/src/ui.rs`, `ohf-gui/src/rf_deck.rs`, `ohf-tui/src/app.rs`):**
+  - Added `AppController::set_narrow_slots_live()`, `set_monitor_dgrams_live()`, `set_cw_id_live()`, and `set_narrow_only_setup()` using the serialized `persist_settings_fields` + `LIVE_SETTINGS_LOCK` pattern (matching `set_busy_settings_live` / `set_tx_expire_live`).
+  - GUI Setup Mode Options checkboxes (`4-Slot 500 Hz RX`, `Monitor All QSOs`, `CW ID`, `500 Hz Narrow Only`) and TUI Setup toggles (`NarrowSlotsEnabled`, `CwIdEnabled`, `NarrowOnly`) now apply live to the running daemon and persist to `client.toml`, with mismatch hints if an older daemon or `--narrow-only` lock refuses live updates.
+  - Fixed `slots_active` in GUI Rapid QSO and RF Deck to reflect actual `!ls.narrow_slots_hz.is_empty()` (instead of conflating `ls.narrow_only` with 4-slot RX), fixed `rf_deck.rs` `narrow_only` to track live `ls.narrow_only` and draw subtle S1–S4 guides whenever 4-Slot RX is active, and distinguished "off in Setup" (with a 1-click `Enable 4-Slot RX` button) vs "enabled in Setup but inactive on the running modem" on Rapid QSO.
+- **Tests:** Rust `set_narrow_slots_rebuilds_detectors_while_preserving_busy_baseline` (`ohf-rig`), `set_narrow_slots_updates_status_fingerprint_and_enforces_strict_types` (`ohf-modemd`), `narrow_slots_and_mode_options_push_live_and_persist_to_profile` (`ohf-app`); Python `test_set_narrow_slots_live_and_strict_validation` (`test_m3_review_hardening.py`).
+
+Claude's review (2026-12-15) found five issues, fixed with regression tests (each checked by undoing its fix):
+- **Python `UdpAudioBackend` never started receiving (important).** The new slot methods were pasted into the middle of `__init__`, so `_rx_thread` was created and started inside `set_narrow_slots_hz`, after its `return`. The start is back at the end of `__init__`.
+- **Changing slots mid-QSO could make the link deaf (important).** A session on an off-center slot (`session_carrier_hz` such as 600 Hz) is only heard by that slot's detector. `set_narrow_slots_hz` (Rust engine and Python `link_engine.py`) now refuses, while the link is not IDLE, any slot list that drops a session carrier more than 50 Hz off 1500 Hz; the API returns `ok: false` with the error and the GUI/TUI show their "did not apply" notice. A 1500 Hz session is always covered by the single-carrier detector, so disabling slots then is allowed.
+- **Python UDP backend claimed live slot support (parity nit).** It accepted `SET_NARROW_SLOTS` but still listened at 1500 Hz only; it now uses the base class (`[]` / `None`), like Rust's `UdpAudioBackend`.
+- **Reported slots could disagree with the detector (nit).** `SoundcardRigBackend` wrote its slot copy after releasing the detector lock, so two concurrent `SET_NARROW_SLOTS` could finish out of order. New `apply_narrow_slots()` in `ohf-rig/src/audio.rs` writes the copy while the detector lock is held.
+- **Out-of-range `--narrow-slots` entries were dropped silently (nit).** New `parse_narrow_slots_arg()` (Rust `ohf-modemd/src/main.rs`, Python `cli.py`) applies the detector's rules (250..=2800 Hz, duplicates within 1 Hz, at most 8) and prints a warning naming the dropped entries. Python no longer crashes on a non-numeric entry; it warns like Rust.
+- **Tests:** Rust `set_narrow_slots_refuses_to_drop_live_session_slot_issue_69` (`ohf-l2`), `apply_narrow_slots_updates_reported_list_under_detector_lock_issue_69` (`ohf-rig`), `narrow_slots_arg_reports_entries_the_detector_would_drop_issue_69` (`ohf-modemd`); Python additions to `test_set_narrow_slots_live_and_strict_validation`.
 
 
 ## Ground rules that apply to all of the above

@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
 from .callsign import CallsignAddress
-from .rig_io import busy_levels, format_busy_levels, parse_freq_input_hz
+from .rig_io import DEFAULT_NARROW_SLOTS_HZ, busy_levels, format_busy_levels, parse_freq_input_hz
 from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
@@ -328,6 +328,7 @@ class L2ApiServer:
             # Coaching counters: a new decoded burst / peer report pushes a fresh status at once.
             status.get("rx_channel_seq"),
             status.get("peer_report_seq"),
+            tuple(status.get("narrow_slots_hz") or ()),
         )
 
     def _broadcast_status(self, status: dict[str, Any] | None = None) -> None:
@@ -531,7 +532,49 @@ class L2ApiServer:
             if cmd == "SET_MONITOR":
                 enabled = _req_bool(req, "enabled", True)
                 self.engine.set_monitor_dgrams(enabled)
+                self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
+            if cmd == "SET_NARROW_SLOTS":
+                enabled_opt = _req_bool(req, "enabled", None)
+                slots_raw = req.get("slots_hz")
+                slots_opt: list[float] | None = None
+                if slots_raw is not None:
+                    if not isinstance(slots_raw, list):
+                        raise ValueError(f"'slots_hz' must be an array of numbers, got {type(slots_raw).__name__}")
+                    if len(slots_raw) > 8:
+                        raise ValueError("'slots_hz' accepts at most 8 slot frequencies")
+                    parsed_slots: list[float] = []
+                    for item in slots_raw:
+                        if isinstance(item, bool) or not isinstance(item, (int, float)):
+                            raise ValueError(f"'slots_hz' elements must be numbers, got {type(item).__name__}")
+                        fv = float(item)
+                        if not math.isfinite(fv) or fv < 250.0 or fv > 2800.0:
+                            raise ValueError(f"'slots_hz' frequency {fv} Hz must be in 250..=2800 Hz")
+                        parsed_slots.append(fv)
+                    slots_opt = parsed_slots
+                if enabled_opt is False and slots_opt:
+                    raise ValueError("Cannot set 'enabled': false with non-empty 'slots_hz'")
+                if enabled_opt is True and slots_opt is not None and len(slots_opt) == 0:
+                    raise ValueError("Cannot set 'enabled': true with empty 'slots_hz'")
+                if slots_opt is not None:
+                    target_slots = slots_opt
+                elif enabled_opt is True:
+                    target_slots = [float(f) for f in DEFAULT_NARROW_SLOTS_HZ]
+                elif enabled_opt is False:
+                    target_slots = []
+                else:
+                    raise ValueError("SET_NARROW_SLOTS requires 'enabled' or 'slots_hz'")
+                ok, applied, err = self.engine.set_narrow_slots_hz(target_slots)
+                if ok:
+                    self._broadcast_status()
+                    return {"ok": True, "cmd": cmd, "enabled": bool(applied), "narrow_slots_hz": applied}
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "enabled": bool(applied),
+                    "narrow_slots_hz": applied,
+                    "error": err or "SET_NARROW_SLOTS failed",
+                }
             if cmd == "SET_TX_HOLD":
                 hold = self.engine.set_tx_hold(_req_bool(req, "enabled", True))
                 # Synchronous, in order, through the one status path (no ad-hoc threads racing it).
@@ -832,6 +875,16 @@ class L2ApiClient:
 
     def set_monitor(self, enabled: bool = True) -> dict[str, Any]:
         return self.send_cmd({"cmd": "SET_MONITOR", "enabled": bool(enabled)})
+
+    def set_narrow_slots(
+        self, enabled: bool | None = None, slots_hz: list[float] | None = None
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"cmd": "SET_NARROW_SLOTS"}
+        if enabled is not None:
+            req["enabled"] = bool(enabled)
+        if slots_hz is not None:
+            req["slots_hz"] = [float(f) for f in slots_hz]
+        return self.send_cmd(req)
 
     def set_ignore_busy(self, enabled: bool = True) -> dict[str, Any]:
         return self.send_cmd({"cmd": "SET_IGNORE_BUSY", "enabled": bool(enabled)})

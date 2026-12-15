@@ -381,6 +381,11 @@ class BaseRigBackend:
         """Return active multi-slot 500 Hz RX center frequencies, or [] for single-carrier 1500 Hz mode."""
         return []
 
+    def set_narrow_slots_hz(self, slots_hz: list[float] | tuple[float, ...]) -> list[float] | None:
+        """Reconfigure active multi-slot 500 Hz RX center frequencies live, or return None if unsupported."""
+        _ = slots_hz
+        return None
+
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         """Sample live RX audio for `duration_sec` and return (peak, rms), or None if not a live audio backend."""
         return None
@@ -1971,50 +1976,41 @@ class MultiSlotBurstDetector:
     Kaiser FIR anti-aliasing inside `acquire_preamble` provides >85 dB adjacent-slot rejection.
     """
 
-    def __init__(
-        self,
-        fs_audio: float = AUDIO_FS_HZ,
-        wide_carrier_hz: float = USB_CARRIER_HZ,
-        narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
-        enable_wide: bool = True,
-        scan_interval_sec: float = 0.35,
-        busy_sensitivity: dict[str, float] | None = None,
-    ) -> None:
-        self.fs_audio = float(fs_audio)
-        self.wide_carrier_hz = float(wide_carrier_hz)
-        slots = tuple(float(f) for f in (narrow_slots_hz or ()))
-        self.narrow_slots_hz = slots
-        self.scan_step_samples = max(1, int(round(scan_interval_sec * self.fs_audio)))
-        self._shared_buf = np.zeros(0, dtype=np.float64)
-        self._shared_start_abs: int = 0
-        self._samples_since_scan: int = 0
-        bs = busy_sensitivity or {}
-        self.busy_detector = ChannelBusyDetector(
-            fs_audio=fs_audio,
-            threshold_offset_db=float(bs.get("offset_db", 0.0)),
-            votes_needed=int(bs.get("votes_needed", 5)),
-            votes_window=int(bs.get("votes_window", 7)),
-        )
-        self._detectors: list[StreamingBurstDetector] = []
+    @staticmethod
+    def _sanitize_slots(narrow_slots_hz: tuple[float, ...] | list[float] | None) -> tuple[float, ...]:
+        clean: list[float] = []
+        for raw in narrow_slots_hz or ():
+            f = float(raw)
+            if not math.isfinite(f) or f < 250.0 or f > 2800.0:
+                continue
+            if any(abs(x - f) < 1.0 for x in clean):
+                continue
+            clean.append(f)
+            if len(clean) >= 8:
+                break
+        return tuple(clean)
+
+    def _build_detectors(self, slots: tuple[float, ...], scan_interval_sec: float) -> list[StreamingBurstDetector]:
+        detectors: list[StreamingBurstDetector] = []
         if not slots:
             # Classic single-carrier Wide + Narrow detector at 1500 Hz
-            self._detectors.append(
+            detectors.append(
                 StreamingBurstDetector(
-                    fs_audio=fs_audio,
-                    carrier_hz=wide_carrier_hz,
+                    fs_audio=self.fs_audio,
+                    carrier_hz=self.wide_carrier_hz,
                     max_cfo_hz=250.0,
                     scan_interval_sec=scan_interval_sec,
-                    enable_wide=enable_wide,
+                    enable_wide=self._enable_wide,
                     enable_narrow=True,
                     enable_busy_detector=False,
                 )
             )
         else:
-            if enable_wide:
-                self._detectors.append(
+            if self._enable_wide:
+                detectors.append(
                     StreamingBurstDetector(
-                        fs_audio=fs_audio,
-                        carrier_hz=wide_carrier_hz,
+                        fs_audio=self.fs_audio,
+                        carrier_hz=self.wide_carrier_hz,
                         max_cfo_hz=250.0,
                         scan_interval_sec=scan_interval_sec,
                         enable_wide=True,
@@ -2025,7 +2021,7 @@ class MultiSlotBurstDetector:
             narrow_idx = 0
             for slot_hz in slots:
                 nd = StreamingBurstDetector(
-                    fs_audio=fs_audio,
+                    fs_audio=self.fs_audio,
                     carrier_hz=slot_hz,
                     max_cfo_hz=120.0,
                     scan_interval_sec=scan_interval_sec,
@@ -2038,13 +2034,13 @@ class MultiSlotBurstDetector:
                 # so peak per-tick CPU drops by ~2x while catching 100% of 0.64 s narrow preambles.
                 nd._scan_count = narrow_idx % nd.check_narrow_every
                 narrow_idx += 1
-                self._detectors.append(nd)
+                detectors.append(nd)
             # Issue #6: Always keep a narrow detector at 1500 Hz (wide_carrier_hz) unless a slot already covers it,
             # so default 1500 Hz narrow CONNECTs and wide-mode G0 fade fallbacks never go deaf under --narrow-slots!
-            if not any(abs(s - wide_carrier_hz) <= 50.0 for s in slots):
+            if not any(abs(s - self.wide_carrier_hz) <= 50.0 for s in slots):
                 nd = StreamingBurstDetector(
-                    fs_audio=fs_audio,
-                    carrier_hz=wide_carrier_hz,
+                    fs_audio=self.fs_audio,
+                    carrier_hz=self.wide_carrier_hz,
                     max_cfo_hz=120.0,
                     scan_interval_sec=scan_interval_sec,
                     check_narrow_every=2,
@@ -2053,7 +2049,49 @@ class MultiSlotBurstDetector:
                     enable_busy_detector=False,
                 )
                 nd._scan_count = narrow_idx % nd.check_narrow_every
-                self._detectors.append(nd)
+                detectors.append(nd)
+        return detectors
+
+    def __init__(
+        self,
+        fs_audio: float = AUDIO_FS_HZ,
+        wide_carrier_hz: float = USB_CARRIER_HZ,
+        narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
+        enable_wide: bool = True,
+        scan_interval_sec: float = 0.35,
+        busy_sensitivity: dict[str, float] | None = None,
+    ) -> None:
+        self.fs_audio = float(fs_audio)
+        self.wide_carrier_hz = float(wide_carrier_hz)
+        self._enable_wide = bool(enable_wide)
+        self._slots_lock = threading.Lock()
+        slots = self._sanitize_slots(narrow_slots_hz)
+        self.narrow_slots_hz = slots
+        self.scan_step_samples = max(1, int(round(scan_interval_sec * self.fs_audio)))
+        self._shared_buf = np.zeros(0, dtype=np.float64)
+        self._shared_start_abs: int = 0
+        self._samples_since_scan: int = 0
+        bs = busy_sensitivity or {}
+        self.busy_detector = ChannelBusyDetector(
+            fs_audio=fs_audio,
+            threshold_offset_db=float(bs.get("offset_db", 0.0)),
+            votes_needed=int(bs.get("votes_needed", 5)),
+            votes_window=int(bs.get("votes_window", 7)),
+        )
+        self._detectors: list[StreamingBurstDetector] = self._build_detectors(slots, scan_interval_sec)
+
+    def set_narrow_slots(self, narrow_slots_hz: tuple[float, ...] | list[float] | None) -> list[float]:
+        """Reconfigure monitored 500 Hz slots live without disturbing the busy detector's adaptive noise floor."""
+        slots = self._sanitize_slots(narrow_slots_hz)
+        scan_interval_sec = 0.35 if slots else 0.25
+        with self._slots_lock:
+            self.narrow_slots_hz = slots
+            self.scan_step_samples = max(1, int(round(scan_interval_sec * self.fs_audio)))
+            self._shared_buf = np.zeros(0, dtype=np.float64)
+            self._shared_start_abs = 0
+            self._samples_since_scan = 0
+            self._detectors = self._build_detectors(slots, scan_interval_sec)
+        return list(slots)
 
     @property
     def _active(self) -> bool:
@@ -2072,19 +2110,24 @@ class MultiSlotBurstDetector:
             self.busy_detector.clear_busy_hang()
 
     def reset(self) -> None:
-        self._shared_buf = np.zeros(0, dtype=np.float64)
-        self._shared_start_abs = 0
-        self._samples_since_scan = 0
-        self.busy_detector.reset_transient()
-        for d in self._detectors:
-            d.reset()
-            d._buf_start_abs = 0
-            d._ignore_before_abs = 0
+        with self._slots_lock:
+            self._shared_buf = np.zeros(0, dtype=np.float64)
+            self._shared_start_abs = 0
+            self._samples_since_scan = 0
+            self.busy_detector.reset_transient()
+            for d in self._detectors:
+                d.reset()
+                d._buf_start_abs = 0
+                d._ignore_before_abs = 0
 
     def push(self, chunk: np.ndarray, skip_idle_scan: bool = False) -> list[RxBurstPacket]:
         c = np.asarray(chunk, dtype=np.float64)
         if len(c) == 0:
             return []
+        with self._slots_lock:
+            return self._push_locked(c, skip_idle_scan=skip_idle_scan)
+
+    def _push_locked(self, c: np.ndarray, skip_idle_scan: bool = False) -> list[RxBurstPacket]:
         self.busy_detector.push(c)
         self._shared_buf = np.concatenate([self._shared_buf, c]) if len(self._shared_buf) else c.copy()
         max_keep = int(1.85 * self.fs_audio)
@@ -2256,6 +2299,14 @@ class SimRigBackend(BaseRigBackend):
         self.simulated_cat_freq_hz: float | None = None
         self.cw_id_count: int = 0
         self.last_cw_audio: np.ndarray | None = None
+        self._narrow_slots_hz: list[float] = []
+
+    def get_narrow_slots_hz(self) -> list[float]:
+        return list(self._narrow_slots_hz)
+
+    def set_narrow_slots_hz(self, slots_hz: list[float] | tuple[float, ...]) -> list[float] | None:
+        self._narrow_slots_hz = list(MultiSlotBurstDetector._sanitize_slots(slots_hz))
+        return list(self._narrow_slots_hz)
 
     def is_channel_busy(self) -> bool:
         return bool(self.forced_rx_active)
@@ -2330,6 +2381,8 @@ class UdpAudioBackend(BaseRigBackend):
         self._tx_id = 0
         self.cw_id_count: int = 0
         self.last_cw_audio: np.ndarray | None = None
+        # Multi-slot RX is not supported here (single-carrier 1500 Hz only, like Rust's UdpAudioBackend):
+        # the base class's get_narrow_slots_hz() -> [] / set_narrow_slots_hz() -> None apply.
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._rx_thread.start()
 
@@ -3640,10 +3693,11 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         self._closed = False
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
-        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
-            if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
+        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = MultiSlotBurstDetector(
+            fs_audio=AUDIO_FS_HZ,
+            narrow_slots_hz=narrow_slots_hz,
+            scan_interval_sec=0.35 if narrow_slots_hz else 0.25,
+            busy_sensitivity=busy_sensitivity,
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
@@ -3751,6 +3805,11 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
         if isinstance(self._detector, MultiSlotBurstDetector):
             return list(self._detector.narrow_slots_hz)
         return []
+
+    def set_narrow_slots_hz(self, slots_hz: list[float] | tuple[float, ...]) -> list[float] | None:
+        if isinstance(self._detector, MultiSlotBurstDetector):
+            return self._detector.set_narrow_slots(slots_hz)
+        return None
 
     def _refresh_cat_freq(self) -> float | None:
         # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
@@ -4233,10 +4292,11 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         self._tx_lock = threading.Lock()
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
-        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
-            if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
+        self._detector: StreamingBurstDetector | MultiSlotBurstDetector = MultiSlotBurstDetector(
+            fs_audio=AUDIO_FS_HZ,
+            narrow_slots_hz=narrow_slots_hz,
+            scan_interval_sec=0.35 if narrow_slots_hz else 0.25,
+            busy_sensitivity=busy_sensitivity,
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
@@ -4609,6 +4669,11 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
         if isinstance(self._detector, MultiSlotBurstDetector):
             return list(self._detector.narrow_slots_hz)
         return []
+
+    def set_narrow_slots_hz(self, slots_hz: list[float] | tuple[float, ...]) -> list[float] | None:
+        if isinstance(self._detector, MultiSlotBurstDetector):
+            return self._detector.set_narrow_slots(slots_hz)
+        return None
 
     def _refresh_cat_freq(self) -> float | None:
         # About 1 Hz, skipped while keyed; drops a stale VFO after two failed reads.
