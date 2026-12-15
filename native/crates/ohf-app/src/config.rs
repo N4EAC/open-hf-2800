@@ -187,6 +187,9 @@ pub struct ClientConfig {
     pub winlink_enabled: bool,
     pub winlink_ctrl_port: u16,
     pub winlink_data_port: u16,
+    /// Optional advertised VARA HF version override for the TNC `VERSION` reply (blank = built-in default `4.9.3`).
+    #[serde(default)]
+    pub tnc_vara_version: String,
     pub kiss_enabled: bool,
     pub kiss_port: u16,
     pub rx_dir: String,
@@ -284,7 +287,7 @@ impl Default for ClientConfig {
             kenwood_baud: 38400,
             kenwood_ptt_mode: "cat".into(),
             kenwood_ptt_port: String::new(),
-            manual_freq_hz: 14_115_000.0,
+            manual_freq_hz: 14_145_000.0,
             initial_gear: "G2".into(),
             max_gear: "G7".into(),
             narrow_only: false,
@@ -300,6 +303,7 @@ impl Default for ClientConfig {
             winlink_enabled: true,
             winlink_ctrl_port: DEFAULT_WINLINK_CTRL_PORT,
             winlink_data_port: DEFAULT_WINLINK_DATA_PORT,
+            tnc_vara_version: String::new(),
             kiss_enabled: false,
             kiss_port: DEFAULT_KISS_PORT,
             rx_dir: base_data.join("inbox").to_string_lossy().into_owned(),

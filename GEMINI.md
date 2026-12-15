@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after implementing Issue #63 (Linux PipeWire / WirePlumber device selection + persistent TX output stream for `pavucontrol`) on `feat/v0.5.2-pipewire-audio`.
+Last updated 2026-12-15, merging PRs #68, #73, #74, and #75 for `v0.5.2-beta.4`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -439,6 +439,110 @@ Implemented on `feat/v0.5.2-pipewire-audio` off `main` (`45f2692`):
 - **TUI parity (`ohf-tui/src/app.rs`, `ohf-tui/src/ui.rs`):** Setup `AudioIn`/`AudioOut` now display `ohf_app::audio_select::audio_selection_text()` and cycle `Default` + `stable_id_in()` matching `ohf-gui`.
 - **Rust-only note:** PipeWire node enumeration and persistent TX output stream apply to native `ohf-rig` / `ohf-modemd`; the Python reference daemon (`sounddevice`) is unchanged.
 - **Verification:** workspace tests (`--release --locked`) and clippy (`--all-targets --locked -D warnings`) pass on `random`; live `ohf-modemd` verified on `ghostwheel` (PipeWire + WirePlumber + `pactl`): `--list-audio-json` prepends PipeWire nodes, idle daemon holds persistent Playback (`HDMI1`, non-default sink) + Recording streams in `pactl`, SIGTERM exits cleanly in ~400 ms, and missing PipeWire nodes fail with `DeviceNotFound`.
+
+## Issue #67 — VarAC VARA-HF TNC compatibility (`feat/v0.5.2-varac-tnc-support`)
+
+Implemented in both Rust (`ohf-modemd`, `ohf-app`) and Python (`winlink_shim.py`, `cli.py`) off `main` (`915d574`):
+- **Default advertised VARA HF version bumped from `4.8.0` to `4.9.3`** (`DEFAULT_TNC_VARA_VERSION = "4.9.3"`, satisfying VarAC's `>= 4.8.8` gate), with an optional override via `--tnc-vara-version` (CLI) and `tnc_vara_version` (`client.toml`, passed by `supervisor.rs` when `winlink_enabled` and non-empty). `format_vara_version_reply()` strips CR/LF and control characters to prevent TNC line injection.
+- **`CQFRAME <Source> [<BW>]` TX & RX wired over `StreamId::RawCq` (`0`):**
+  - TX validates `<Source>` (2–15 ASCII callsign chars including VarAC `-B`/`-N`/`/` suffixes) and `<BW>` (`500`/`2300`/`2750`, defaulting to `bw_mode` if omitted), rejects `CQFRAME` while `CONNECTING`/`CONNECTED`, and queues a broadcast `"CQ"` datagram carrying `"CQFRAME <SRC> <BW>"` (inheriting LBT BUSY, regulatory checks, TX Hold, and TOT).
+  - RX chains `on_dgram_rx_meta` in `WinlinkTncShim`, validates `"CQFRAME <SRC> <BW>"`, filters self-echo, and emits `SN <snr>` + `CQFRAME <SRC> <BW>` on port `:8300` while `listen_enabled && IDLE` (suppressed on `LISTEN OFF` or while connected).
+- **Tests:** `winlink::tests::vara_version_override_and_cqframe_tx_rx_over_air_issue_67`, `supervisor::tests::tnc_vara_version_flag_omitted_when_blank_and_passed_when_set`, and `modem/tests/test_issue67_varac_tnc.py`.
+
+Claude's review (2026-12-15) found one issue, fixed in Rust and Python with regression tests (each checked by undoing its fix):
+- **The CQFRAME source callsign was trusted on both ends (important).** TX accepted any valid-looking `<Source>`, so the modem broadcast a CQ in another station's name under its own header; RX reported the callsign written in the payload without comparing it with the frame's sender. A mismatch (VarAC set to `NT7S` while the modem runs as `NT7S-1` is fine, but VarAC set to another call is not) produced CQs nobody could answer. New `cq_base_call()` (Rust and Python) drops `-SSID`/`-B`/`-N` and `/` prefixes or suffixes (`VE3/W1AW/P` -> `W1AW`). TX now answers `WRONG` unless the base call of `<Source>` matches the station's own callsign (`local_callsign()`, which MYCALL sets); RX drops a CQFRAME whose base call differs from the frame's `src`. MYCALL aliases with a different base call are not accepted as CQFRAME sources. Tests: the CQFRAME asserts in the Rust command-table test, the spoofed-CQ step in `vara_version_override_and_cqframe_tx_rx_over_air_issue_67`, and the matching steps in `test_issue67_varac_tnc.py`.
+
+
+## Issue #69 — Live 4-Slot 500 Hz RX (`SET_NARROW_SLOTS`) & Setup Mode Options (`fix/v0.5.2-live-narrow-slots`)
+
+Implemented on `fix/v0.5.2-live-narrow-slots` off `main` (`915d574`) in both Rust and Python:
+- **Live multi-slot RX reconfiguration (`ohf-rig/src/detector.rs`, `ohf-rig/src/audio.rs`, `ohf-l2/src/backend.rs`, `ohf-l2/src/engine.rs`, `modem/open_hf_l2/rig_io.py`, `modem/open_hf_l2/link_engine.py`):**
+  - Added `MultiSlotBurstDetector::set_narrow_slots()` (Rust & Python) to rebuild the narrowband slot detectors live (`scan_interval_sec`: `0.25 s` single-carrier, `0.35 s` multi-slot; sanitized to `250..=2800 Hz`, max 8 unique slots) while leaving `ChannelBusyDetector`'s learned adaptive noise floor and sensitivity intact.
+  - Added `L2RigBackend::set_narrow_slots_hz()` (`SoundcardRigBackend` and `SimRigBackend` implement it, updating `burst_active_flag` atomically under the detector lock; `UdpAudioBackend` leaves the default `None` because it only demodulates single-carrier 1500 Hz bursts). Aligned `L2RigBackend::get_narrow_slots_hz()` default to `Vec::new()` (matching `SoundcardRigBackend` and Python's `BaseRigBackend`).
+  - Python `SoundDeviceBackend` and `PipeWireBackend` now always use `MultiSlotBurstDetector` (even when starting with empty slots) with a `_slots_lock` so live slot switching works symmetrically in Python.
+- **Control API (`ohf-proto/src/control.rs`, `ohf-modemd/src/api_srv.rs`, `modem/open_hf_l2/api_server.py`):**
+  - Added `ControlCmd::SetNarrowSlots` / `"SET_NARROW_SLOTS"` accepting `enabled: bool` (default 4 slots `[600, 1150, 1700, 2250]` or `[]`) or explicit `slots_hz: [f64]` with strict type/range/conflict validation in both Rust and Python.
+  - Added `narrow_slots_hz` to `status_change_fingerprint` (Rust) and `_status_change_key` (Python) and broadcast `LINK_STATUS` immediately on `SET_NARROW_SLOTS` and `SET_MONITOR`.
+- **Frontend (`ohf-app/src/state.rs`, `ohf-gui/src/ui.rs`, `ohf-gui/src/rf_deck.rs`, `ohf-tui/src/app.rs`):**
+  - Added `AppController::set_narrow_slots_live()`, `set_monitor_dgrams_live()`, `set_cw_id_live()`, and `set_narrow_only_setup()` using the serialized `persist_settings_fields` + `LIVE_SETTINGS_LOCK` pattern (matching `set_busy_settings_live` / `set_tx_expire_live`).
+  - GUI Setup Mode Options checkboxes (`4-Slot 500 Hz RX`, `Monitor All QSOs`, `CW ID`, `500 Hz Narrow Only`) and TUI Setup toggles (`NarrowSlotsEnabled`, `CwIdEnabled`, `NarrowOnly`) now apply live to the running daemon and persist to `client.toml`, with mismatch hints if an older daemon or `--narrow-only` lock refuses live updates.
+  - Fixed `slots_active` in GUI Rapid QSO and RF Deck to reflect actual `!ls.narrow_slots_hz.is_empty()` (instead of conflating `ls.narrow_only` with 4-slot RX), fixed `rf_deck.rs` `narrow_only` to track live `ls.narrow_only` and draw subtle S1–S4 guides whenever 4-Slot RX is active, and distinguished "off in Setup" (with a 1-click `Enable 4-Slot RX` button) vs "enabled in Setup but inactive on the running modem" on Rapid QSO.
+- **Tests:** Rust `set_narrow_slots_rebuilds_detectors_while_preserving_busy_baseline` (`ohf-rig`), `set_narrow_slots_updates_status_fingerprint_and_enforces_strict_types` (`ohf-modemd`), `narrow_slots_and_mode_options_push_live_and_persist_to_profile` (`ohf-app`); Python `test_set_narrow_slots_live_and_strict_validation` (`test_m3_review_hardening.py`).
+
+Claude's review (2026-12-15) found five issues, fixed with regression tests (each checked by undoing its fix):
+- **Python `UdpAudioBackend` never started receiving (important).** The new slot methods were pasted into the middle of `__init__`, so `_rx_thread` was created and started inside `set_narrow_slots_hz`, after its `return`. The start is back at the end of `__init__`.
+- **Changing slots mid-QSO could make the link deaf (important).** A session on an off-center slot (`session_carrier_hz` such as 600 Hz) is only heard by that slot's detector. `set_narrow_slots_hz` (Rust engine and Python `link_engine.py`) now refuses, while the link is not IDLE, any slot list that drops a session carrier more than 50 Hz off 1500 Hz; the API returns `ok: false` with the error and the GUI/TUI show their "did not apply" notice. A 1500 Hz session is always covered by the single-carrier detector, so disabling slots then is allowed.
+- **Python UDP backend claimed live slot support (parity nit).** It accepted `SET_NARROW_SLOTS` but still listened at 1500 Hz only; it now uses the base class (`[]` / `None`), like Rust's `UdpAudioBackend`.
+- **Reported slots could disagree with the detector (nit).** `SoundcardRigBackend` wrote its slot copy after releasing the detector lock, so two concurrent `SET_NARROW_SLOTS` could finish out of order. New `apply_narrow_slots()` in `ohf-rig/src/audio.rs` writes the copy while the detector lock is held.
+- **Out-of-range `--narrow-slots` entries were dropped silently (nit).** New `parse_narrow_slots_arg()` (Rust `ohf-modemd/src/main.rs`, Python `cli.py`) applies the detector's rules (250..=2800 Hz, duplicates within 1 Hz, at most 8) and prints a warning naming the dropped entries. Python no longer crashes on a non-numeric entry; it warns like Rust.
+- **Tests:** Rust `set_narrow_slots_refuses_to_drop_live_session_slot_issue_69` (`ohf-l2`), `apply_narrow_slots_updates_reported_list_under_detector_lock_issue_69` (`ohf-rig`), `narrow_slots_arg_reports_entries_the_detector_would_drop_issue_69` (`ohf-modemd`); Python additions to `test_set_narrow_slots_live_and_strict_validation`.
+
+
+## Unified Global 20m Wide Calling Frequency (`14.145 MHz` USB, `feat/v0.5.2-20m-calling-14145`)
+
+Implemented on `feat/v0.5.2-20m-calling-14145` off `main` (`915d574`) in response to M9IAN's UK RSGB 2026 feedback:
+- **Why `14.145 MHz` USB:** `14.105 MHz` sits inside the UK RSGB / IARU R1 `14.101–14.112 MHz` unattended ACDS segment (and on top of VarAC), while `14.115 MHz` falls inside UK RSGB's `14.112–14.125 MHz` "all modes excluding digimodes" segment. `14.125–14.150 MHz` is the sole band overlap of US FCC § 97.305(c) data (`≤14.1500 MHz`), UK RSGB 2026 all-modes (`14.125–14.350 MHz`), and IARU R1/R2/R3; `14.145 MHz` USB (occupied `14.14525–14.14775 MHz`) clears `14.130` Digital Voice, `14.135` R2 EmComm, and `14.140` TransCanada Net while keeping a 2.8 kHz USB passband cleanly below `14.1500 MHz`.
+- **Profiles & manifest (`profiles/*.toml`, `profiles/manifest.json`):**
+  - Updated all 6 built-in profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) to use `14145000` Hz for 20m Wide calling (keeping `14095000` Hz for 20m 500 Hz Narrow where present, and adding `20m N` to `unrestricted`).
+  - Updated `uk-rsgb.toml`'s `14.112–14.125` advisory note to suggest `14.125–14.350 MHz` (e.g. `14.145 MHz`) or `14.101–14.112 MHz` for unattended ACDS.
+  - Bumped `revision = "2026-12-15"` on all 6 profiles and updated `profiles/manifest.json` revisions, `updated_utc`, and SHA-256 digests (`PUBLISHED_PROFILE_REVISIONS` in `ohf-proto` kept intact so every bumped revision is verified newer than published `2026-12-13` / `2026-12-14` revisions).
+- **Code defaults, tests & docs:**
+  - Updated default 20m preset from `14_115_000.0` to `14_145_000.0` in `ohf-proto/src/bandplan.rs` (`default_dial_hz` fallback), `ohf-rig/src/lib.rs` (`BAND_CALLING_FREQS_HZ`), `ohf-app/src/adif.rs`, `ohf-app/src/config.rs` (`ClientConfig::default`), and Python `modem/open_hf_l2/rig_io.py` (`BAND_CALLING_FREQS_HZ`).
+  - Updated GUI/TUI QSY hint text, CLI examples, `README.md`, `docs/08-operator-setup-guide.md`, `docs/15-daemon-ipc-and-telemetry.md`, `docs/16-gui-operator-guide.md` (Playbook G updated to `14.145 -> 14.142 MHz` `-3 kHz` so it stays below `14.150 MHz`), and `docs/17-qsl-templates-and-agent-guide.md`.
+  - Added cross-profile regression assertions in `ohf-proto/src/bandplan.rs` verifying all 6 built-in profiles resolve `"20m"` to `14.145 MHz` Wide and allow wide `G2` TX cleanly with zero advisories, plus `14.145 MHz` check in `ohf-l2/tests/l2_engine_tests.rs`.
+
+Claude's review (2026-12-15) found no code bugs; two documentation nits are fixed:
+- **Playbook G named a GUI button that doesn't exist.** The Coord QSY strip only has `-5 kHz` / `+5 kHz`. The playbook now has the operator type `-3` in the strip's box and click `QSY Peer`, and warns that `+5 kHz` from `14.145` lands on `14.150 MHz` (refused under `us-fcc`) and `-5 kHz` on the `14.140` TransCanada Net. The box's hint text changed from `+5 / 14.120 / 40m` to `-3 / 14.142 / 40m` (14.120 is in the UK no-digimodes segment).
+- **The bug-report template** example frequency is now `14.145 MHz`.
+Open design question, not changed: the `±5 kHz` quick buttons are poor choices next to the 14.145 channel; offsets taken from the profile's segment edges would serve every band better.
+
+### Follow-up full bandplan audit & Issue #71 (folded into PR #74)
+
+Audited all 12 bands across all 6 shipped profiles against RSGB 2026 / IARU R1/R2/R3 unattended ACDS segments and FT8/FT4/DV/QRP centres of activity, fixing Issue #71 plus all remaining preset collisions:
+- **80m Wide (Issue #71):** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `3.605 MHz` (inside `3.600–3.620` unattended ACDS) to **`3.635 MHz`** (above `3.620` ACDS and `3.630` DV CoA, below `3.650+` SSB). Updated `uk-rsgb.toml` 80m advisory notes.
+- **160m Narrow:** added `160m N` (`1.838 MHz`, inside `1.838–1.840` ≤500 Hz) to `uk-rsgb` and `iaru-r1` alongside `1.840` Wide (shared w/ FT8).
+- **20m Narrow:** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `14.095 MHz` (inside `14.089–14.099` ACDS / WSPR) to **`14.085 MHz`** (attended `14.070–14.089`, above FT4).
+- **17m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `18.112 MHz` (inside `18.111–18.120` ACDS) to **`18.122 MHz`** (below `18.130` QRP CoA), and Narrow from `18.105 MHz` (inside `18.105–18.109` ACDS) to **`18.097 MHz`** (`uk-rsgb`/`iaru-r1`) and **`18.102 MHz`** (`iaru-r3`, where R3 narrow starts at `18.100`).
+- **15m Wide & Narrow:** unified **all 6 profiles** onto **`21.165 MHz`** Wide (strictly inside US FCC § 97.305(c) `21.000–21.200` data AND RSGB/IARU R1/R2/R3 `21.151–21.450` all-modes, clear of `21.110–21.120` ACDS, `21.150` IBP beacon, and `21.180` DV CoA); moved `uk-rsgb`/`iaru-r1`/`iaru-r3` Narrow from `21.095` (`21.090–21.110` ACDS) to **`21.085 MHz`**.
+- **12m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `24.932 MHz` (`24.931–24.940` ACDS) to **`24.942 MHz`** (below `24.950` QRP CoA) and Narrow from `24.925 MHz` (`24.925–24.929` ACDS) to **`24.923 MHz`**.
+- **10m Wide:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `28.310 MHz` (`28.300–28.320` ACDS) to **`28.322 MHz`** (below `28.330` DV CoA).
+- **6m & 4m:** moved all 6 profiles' 6m preset from `50.320 MHz` (edge of FT4/JS8 `50.318` and EME `50.310–50.320`) to **`50.330 MHz`**, and `uk-rsgb` 4m from `70.154 MHz` (4m FT8 calling frequency) to **`70.270 MHz`** (official RSGB 4m MGM CoA).
+- **Automated compliance guard (`ohf-l2/tests/l2_engine_tests.rs`):** asserts that **every calling preset in all 6 built-in profiles** passes `evaluate_tx_policy_with_profile(enforce=true)` with zero blocks and zero advisories, AND that **zero HF calling presets in `uk-rsgb`** overlap any unattended ACDS segment (`unattended != None`).
+- Updated `profiles/manifest.json` SHA-256s, Rust/Python `BAND_CALLING_FREQS_HZ` (`15m` = `21.165`, `6m` = `50.330`), tests, and `docs/08-operator-setup-guide.md`.
+
+
+
+Claude's review of `c74a900` (2026-12-15) found two remaining collisions, fixed on the PR branch:
+- **US / R2 / unrestricted 17m and US / unrestricted 12m Wide presets sat in the § 97.221 ACDS subbands (important).** `18.106` and `24.926 MHz` put the signal inside `18.105–18.110` / `24.925–24.930` (the `us-fcc` profile's own `unattended = "wide"` segments). Moved to **`18.095 MHz`** (below `18.100` FT8) and **`24.908 MHz`** (below `24.915` FT8), in the profiles and in the profile-less fallbacks (`ohf-rig` and Python `BAND_CALLING_FREQS_HZ`, `ohf-app/src/adif.rs`). Follow-up (Jason decision, 2026-12-15): moved **`iaru-r2` 12m Wide to `24.942 MHz`** (inside its `24.931–24.990` all-modes data segment, matching `uk-rsgb`/`iaru-r1`/`iaru-r3` and clearing both FT8/FT4 and ACDS).
+- **160m Wide sat on FT8 (nit).** `1.840` (uk-rsgb, iaru-r1) and `1.842` (others) overlapped the `1.840–1.843` FT8 slot; all six profiles and the fallbacks now use **`1.845 MHz`**.
+- **Tests:** the ACDS-overlap check in `l2_engine_tests.rs` now also covers `us-fcc` (its `wide` segments are the precise § 97.221 subbands; R1/R2/R3/unrestricted mark broad segments, so they are covered by explicit preset asserts). `bandplan.rs` asserts 160m = `1.845` for all six profiles, 17m = `18.095` for us-fcc/iaru-r2/unrestricted and 12m = `24.908` for us-fcc/unrestricted. Profile revisions stay `2026-12-15` (unpublished); manifest digests updated.
+
+## Issues #70 & #72 — Auto-Narrow Gear Sync & GitHub Issue Template URL Mapping (`fix/v0.5.2-auto-narrow-and-issue-url`)
+
+Implemented on `fix/v0.5.2-auto-narrow-and-issue-url` off `main` (`915d574`):
+- **Issue #70 (Auto-narrow gear sync in GUI & TUI):**
+  - `ohf-gui/src/ui.rs`: added `sync_connect_gear_for_mode()` tracking `last_wide_connect_gear` and `last_narrow_only` against live `ls.narrow_only` (falling back to `config.narrow_only` offline). When `narrow_only` flips `true` (e.g. selecting `40m N` with `Auto-narrow on 500 Hz presets` enabled or clicking `Switch to 500 Hz Narrow`), any wide gear (`G1`–`G7`) in `Chat & Files` immediately snaps to `N1` and the gear dropdown restricts to `G0`/`N1`–`N3`; switching back to Wide restores the previous wide gear (`G2`), while manual narrow picks in Wide mode are preserved.
+  - `ohf-gui/src/ui.rs` (`show_rapid_qso_tab`): `qso_gear` now chooses `N2` whenever live `narrow_only` is active, even at `1500 Hz`.
+  - `ohf-tui/src/commands.rs`: added `effective_narrow_only()` reading live `ls.narrow_only` (fallback `config.narrow_only`) for `/cq`, `/autocq`, and `/log` ADIF submode so `/qsy 40m n` followed by `/cq` sends `N1` instead of `G2`.
+- **Issue #72 (GitHub Issue URL field mapping for all 3 templates):**
+  - `ohf-app/src/diagnostics.rs` (`build_github_issue_url`): mapped query parameters per `ReportKind` to match the actual `id:` fields in `.github/ISSUE_TEMPLATE/`:
+    - `Bug` → `bug_report.yml`: `version`, `rig`, `band_mode`, `summary`
+    - `Enhancement` → `feature_request.yml`: `problem` (transfers the user's entered text)
+    - `TrialReport` → `trial_report.yml`: `rig`, `path`, `metrics`, `notes` (also fixed dropped summary/version on Field Trial reports!)
+- **Tests & verification:** `github_issue_urls_match_actual_issue_template_field_ids_issue_72` (`ohf-app`, asserts exact query keys for all 3 `ReportKind`s unconditionally and also cross-checks against `.github/ISSUE_TEMPLATE/*.yml` `id:` definitions when running in a full checkout/CI), `sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70` (`ohf-gui`), and `cq_uses_narrow_gear_when_live_session_narrow_only_is_active_issue_70` (`ohf-tui`). Verified on `random`: `cargo test --workspace --release --locked` **347 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean. Rust-only changes (no Python files modified).
+
+### Claude's review of the #70 / #72 fixes (2026-12-15)
+
+Six findings, none blocking; all fixed in the working tree of `fix/v0.5.2-auto-narrow-and-issue-url`:
+
+1. **TUI heard-list log (`l` on Rapid QSO) still used `config.narrow_only`** for the ADIF submode, so after `/qsy 40m n` it logged OHF2800 while `/log` logged OHF500 (`ohf-tui/src/app.rs`). Now uses the live mode. Test: `heard_list_log_key_uses_live_narrow_submode_issue_70`.
+2. **A running Auto-CQ kept its start gear** after an auto-narrow preset switch, so every later CQ went out as e.g. G2 in a narrow session. New `AppState::narrow_auto_cq_gear_if_needed()` moves a wide Auto-CQ gear to N1 (with an AUTO-CQ chat line) on each `LinkStatus`, in `set_narrow_only_live`, and before each Auto-CQ fires; narrow gears are left alone when going back to Wide. Test: `running_auto_cq_moves_off_wide_gear_when_session_goes_narrow_issue_70`.
+3. **GUI gear round trip:** `sync_connect_gear_for_mode` saved the Wide-mode gear only when it was wide, so a manual N2 in Wide came back as the stale G2 after Wide → Narrow → Wide. It now saves whatever gear was selected on the Wide → Narrow transition. The existing test gained the round-trip cases.
+4. **Parity rule:** the "live `narrow_only`, else Setup's" check was in `ohf-tui` and inlined twice in `ohf-gui`. It is now `AppState::effective_narrow_only()` in `ohf-app`, used by `/cq`, `/autocq`, `/log`, the heard-list log, the GUI Chat & Files and Rapid QSO tabs and the GUI Setup tab.
+5. **Field Trial URL:** the template's `rig` field is "Transceiver, Power & Antenna", so the report form's band & power text now goes into `rig` as well as `path`. The issue #72 test asserts it.
+6. **The template `id:` cross-check never ran on `random`:** `build_on_random.sh` only synced `native/` and `profiles/`, so `tmpl_dir.is_dir()` was false and the check was skipped silently. The script now also syncs `.github/ISSUE_TEMPLATE/`. Verified: renaming `notes` to `session_notes` in `trial_report.yml` makes the test fail with "emits unknown query param 'notes'".
+
+Verified on `random`: workspace tests **349 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean. Undo-check: reverting each of fixes 1, 2, 3 and 5 makes its test fail for the expected reason.
 
 
 ## Ground rules that apply to all of the above

@@ -49,6 +49,8 @@ pub struct OhfGuiApp {
     connect_peer_input: String,
     was_connected: bool,
     connect_gear: String,
+    last_wide_connect_gear: String,
+    last_narrow_only: bool,
     chat_input: String,
     cq_input: String,
     auto_cq_interval_sec: u32,
@@ -159,6 +161,7 @@ impl OhfGuiApp {
             tx_expire_text,
             default_tg_text,
             auto_bands_text,
+            narrow_only_init,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -174,6 +177,7 @@ impl OhfGuiApp {
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
+                st.config.narrow_only,
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -200,7 +204,9 @@ impl OhfGuiApp {
             capture_shot: Arc::new(Mutex::new(None)),
             connect_peer_input: if is_capture { "W7AW".into() } else { String::new() },
             was_connected: is_capture,
-            connect_gear: "G2".into(),
+            connect_gear: if narrow_only_init { "N1".into() } else { "G2".into() },
+            last_wide_connect_gear: "G2".into(),
+            last_narrow_only: narrow_only_init,
             chat_input: String::new(),
             cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
             auto_cq_interval_sec: acq_iv,
@@ -422,15 +428,15 @@ impl OhfGuiApp {
 
                 ui.add_enabled_ui(!calibrating_tx, |ui| {
                     let qsy_hint = if cat_live {
-                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
                     } else {
-                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY"
+                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
                     };
                     let resp = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.freq_mhz_input)
                                 .desired_width(68.0)
-                                .hint_text("14.115"),
+                                .hint_text("14.145"),
                         )
                         .on_hover_text(qsy_hint);
                     let enter_pressed =
@@ -455,7 +461,7 @@ impl OhfGuiApp {
                             }
                         } else {
                             self.ctrl.state.lock().unwrap().last_notice = Some(
-                                "Invalid QSY frequency — enter MHz (14.115), kHz (14115), Hz, or band (20m, 80m n)."
+                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n)."
                                     .into(),
                             );
                         }
@@ -1031,8 +1037,9 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat) = {
+        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat, narrow_only_now) = {
             let st = self.ctrl.state.lock().unwrap();
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.keys().cloned().collect::<Vec<_>>(),
                 st.link_status.as_ref().map(|s| (s.state.clone(), s.peer.clone())),
@@ -1042,8 +1049,15 @@ impl OhfGuiApp {
                 st.auto_cq.clone(),
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
                 st.link_status.clone(),
+                narrow_only_now,
             )
         };
+        sync_connect_gear_for_mode(
+            &mut self.connect_gear,
+            &mut self.last_wide_connect_gear,
+            &mut self.last_narrow_only,
+            narrow_only_now,
+        );
 
         let state_str = link_state
             .as_ref()
@@ -1117,8 +1131,13 @@ impl OhfGuiApp {
                 .width(54.0)
                 .selected_text(&self.connect_gear)
                 .show_ui(ui, |ui| {
-                    for g in ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"] {
-                        ui.selectable_value(&mut self.connect_gear, g.into(), g);
+                    let gears: &[&str] = if narrow_only_now {
+                        &["G0", "N1", "N2", "N3"]
+                    } else {
+                        &["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"]
+                    };
+                    for g in gears {
+                        ui.selectable_value(&mut self.connect_gear, (*g).into(), *g);
                     }
                 });
             if !is_conn {
@@ -1294,7 +1313,7 @@ impl OhfGuiApp {
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.qsy_peer_input)
-                                    .hint_text("+5 / 14.120 / 40m")
+                                    .hint_text("-3 / 14.142 / 40m")
                                     .desired_width(110.0),
                             );
                             ui.checkbox(&mut self.qsy_peer_narrow, "500 Hz")
@@ -1731,18 +1750,32 @@ impl OhfGuiApp {
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard, feed, qso_log, active_slot, slots_active, mycall, mygrid, dial_hz) = {
+        let (
+            heard,
+            feed,
+            qso_log,
+            active_slot,
+            slots_active,
+            cfg_narrow_slots,
+            narrow_only_now,
+            mycall,
+            mygrid,
+            dial_hz,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
-                Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
-                None => st.config.narrow_only || st.config.narrow_slots_enabled,
+                Some(ls) => !ls.narrow_slots_hz.is_empty(),
+                None => st.config.narrow_slots_enabled,
             };
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.values().cloned().collect::<Vec<_>>(),
                 st.qso_feed.clone(),
                 st.qso_log.clone(),
                 st.active_slot_hz,
                 slots_active,
+                st.config.narrow_slots_enabled,
+                narrow_only_now,
                 st.config.callsign.clone(),
                 st.config.grid.clone(),
                 st.link_status
@@ -1774,23 +1807,32 @@ impl OhfGuiApp {
             }
         });
         if !slots_active {
-            ui.label(
-                RichText::new(
-                    "Note: 4-Slot 500 Hz RX is off in Setup (RX is monitoring 1500 Hz only). \
-                     Enable '4-Slot 500 Hz RX' in Setup to receive replies on S1–S4.",
-                )
-                .size(11.0)
-                .color(Color32::from_rgb(240, 200, 110)),
-            );
+            ui.horizontal_wrapped(|ui| {
+                let msg = if cfg_narrow_slots {
+                    "Note: 4-Slot 500 Hz RX is enabled in Setup, but the running modem is monitoring 1500 Hz only \
+                     (older daemon or unsupported backend). Click 'Save & Start / Restart Modem' in Setup to apply."
+                } else {
+                    "Note: 4-Slot 500 Hz RX is off (RX is monitoring 1500 Hz only). \
+                     Enable 4-Slot 500 Hz RX to receive replies on S1–S4."
+                };
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.0)
+                        .color(Color32::from_rgb(240, 200, 110)),
+                );
+                if !cfg_narrow_slots && ui.small_button("Enable 4-Slot RX").clicked() {
+                    self.ctrl.set_narrow_slots_live(true);
+                }
+            });
         }
 
         ui.separator();
 
         // QSO Exchange Macro & ADIF Logging Bar
-        let qso_gear = if (active_slot - USB_CARRIER_HZ).abs() < 40.0 {
-            "G2"
-        } else {
+        let qso_gear = if narrow_only_now || (active_slot - USB_CARRIER_HZ).abs() >= 40.0 {
             "N2"
+        } else {
+            "G2"
         };
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
@@ -2710,7 +2752,7 @@ impl OhfGuiApp {
                 st.link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.tx_hold).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.unattended).unwrap_or(false),
-                st.link_status.as_ref().map(|s| s.narrow_only).unwrap_or(st.config.narrow_only),
+                st.effective_narrow_only(),
                 st.link_status.as_ref().and_then(|s| s.tx_gain),
             )
         };
@@ -2725,6 +2767,10 @@ impl OhfGuiApp {
         let mut live_gain_update: Option<(f32, bool)> = None;
         let mut live_busy_update = false;
         let mut live_expire_update: Option<Option<f32>> = None;
+        let mut live_narrow_slots: Option<bool> = None;
+        let mut live_monitor: Option<bool> = None;
+        let mut live_cw_id: Option<bool> = None;
+        let mut live_narrow_only_setup: Option<bool> = None;
         let mut live_profile_select: Option<String> = None;
         let mut live_enforce_bandplan: Option<bool> = None;
         let mut sync_profiles_clicked = false;
@@ -2765,6 +2811,17 @@ impl OhfGuiApp {
             } else {
                 None
             };
+            let running_narrow_slots_active: Option<bool> = if is_connected {
+                st.link_status.as_ref().map(|ls| !ls.narrow_slots_hz.is_empty())
+            } else {
+                None
+            };
+            let running_narrow_locked: bool = is_connected
+                && st
+                    .link_status
+                    .as_ref()
+                    .map(|ls| ls.narrow_locked)
+                    .unwrap_or(false);
             // fix11 review: only claim "doesn't report" once a status frame has arrived.
             let have_link_status = is_connected && st.link_status.is_some();
             let profile_list: Vec<(String, String, ProfileSource, String, String, u32, u32)> = st
@@ -2835,22 +2892,65 @@ impl OhfGuiApp {
                     ui.label("Mode Options:");
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)");
-                            ui.checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                            if ui
+                                .checkbox(&mut cfg.narrow_only, "500 Hz Narrow Only (30m / ACDS)")
                                 .on_hover_text(
-                                    "Monitor all four 500 Hz narrowband slots simultaneously alongside Wide RX. \
-                                     Recommended for 2018+ quad-core CPUs; leave unchecked on modest/older shack PCs \
-                                     for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
-                                );
+                                    "Restrict TX to 500 Hz narrowband gears (G0/N1–N3). \
+                                     Applies live when possible; clearing a startup --narrow-only lock requires a modem restart.",
+                                )
+                                .changed()
+                            {
+                                live_narrow_only_setup = Some(cfg.narrow_only);
+                            }
+                            if ui
+                                .checkbox(&mut cfg.narrow_slots_enabled, "4-Slot 500 Hz RX")
+                                .on_hover_text(
+                                    "Monitor all four 500 Hz narrowband slots (S1–S4) simultaneously alongside Wide RX. \
+                                     Applies immediately to the running modem. Recommended for 2018+ quad-core CPUs; \
+                                     leave unchecked on modest/older shack PCs for lower-CPU single-carrier (1500 Hz) Wide + Narrow RX.",
+                                )
+                                .changed()
+                            {
+                                live_narrow_slots = Some(cfg.narrow_slots_enabled);
+                            }
                         });
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs");
-                            ui.checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
+                            if ui.checkbox(&mut cfg.monitor_dgrams, "Monitor All QSOs").changed() {
+                                live_monitor = Some(cfg.monitor_dgrams);
+                            }
+                            if ui
+                                .checkbox(&mut cfg.cw_id_enabled, "CW ID (EOT / 10m)")
                                 .on_hover_text(
                                     "Transmit a raised-cosine audio CW station ID (DE <CALL>, 18 WPM @ 750 Hz, <=20 WPM) \
                                      after QSO disconnect and when the periodic station ID timer expires.",
-                                );
+                                )
+                                .changed()
+                            {
+                                live_cw_id = Some(cfg.cw_id_enabled);
+                            }
                         });
+                        if let Some(active) = running_narrow_slots_active {
+                            if active != cfg.narrow_slots_enabled {
+                                ui.label(
+                                    RichText::new(if active {
+                                        "Running modem still has 4-Slot 500 Hz RX active — click 'Save & Start / Restart Modem' to disable."
+                                    } else {
+                                        "Running modem is still monitoring 1500 Hz only — click 'Save & Start / Restart Modem' to apply."
+                                    })
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                        }
+                        if running_narrow_locked && !cfg.narrow_only {
+                            ui.label(
+                                RichText::new(
+                                    "Running modem was started with --narrow-only (locked) — click 'Save & Start / Restart Modem' to unlock Wide mode.",
+                                )
+                                .size(11.0)
+                                .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
                     });
                     ui.end_row();
 
@@ -3533,6 +3633,18 @@ impl OhfGuiApp {
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
+            }
+            if let Some(en) = live_narrow_slots {
+                self.ctrl.set_narrow_slots_live(en);
+            }
+            if let Some(en) = live_monitor {
+                self.ctrl.set_monitor_dgrams_live(en);
+            }
+            if let Some(en) = live_cw_id {
+                self.ctrl.set_cw_id_live(en);
+            }
+            if let Some(en) = live_narrow_only_setup {
+                self.ctrl.set_narrow_only_setup(en);
             }
             if let Some(pid) = live_profile_select {
                 let _ = self.ctrl.set_bandplan_profile(&pid);
@@ -4303,7 +4415,7 @@ impl OhfGuiApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.report_input.band_power)
                                 .desired_width(310.0)
-                                .hint_text("e.g., 20m 14.115 MHz, 25W, dipole"),
+                                .hint_text("e.g., 20m 14.145 MHz, 25W, dipole"),
                         );
                         ui.end_row();
                     });
@@ -5424,6 +5536,34 @@ fn txq_force_open(was_active: bool, active: bool) -> Option<bool> {
     (active && !was_active).then_some(true)
 }
 
+fn is_narrow_gear_id(gear: &str) -> bool {
+    matches!(gear.trim(), "G0" | "N1" | "N2" | "N3")
+}
+
+/// Issue #70: keep Chat & Files' gear selector aligned with live `narrow_only` mode so switching
+/// to a 500 Hz calling preset (with Auto-narrow enabled) or clicking "Switch to 500 Hz Narrow"
+/// immediately switches `G1`–`G7` -> `N1` instead of letting Send CQ / Connect fail a regulatory
+/// check, and restores the previous wide gear when switching back to Wide mode.
+fn sync_connect_gear_for_mode(
+    connect_gear: &mut String,
+    last_wide_gear: &mut String,
+    last_narrow_only: &mut bool,
+    narrow_only: bool,
+) {
+    if narrow_only {
+        if !*last_narrow_only {
+            // Remember the Wide-mode pick, even a manual narrow one (e.g. N2), for the way back.
+            *last_wide_gear = connect_gear.clone();
+        }
+        if !is_narrow_gear_id(connect_gear) {
+            *connect_gear = "N1".to_owned();
+        }
+    } else if *last_narrow_only && is_narrow_gear_id(connect_gear) {
+        *connect_gear = last_wide_gear.clone();
+    }
+    *last_narrow_only = narrow_only;
+}
+
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
     match gear.trim().to_ascii_uppercase().as_str() {
         "G0" | "N1" | "N2" | "N3" => active_slot,
@@ -5823,17 +5963,17 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("7088 kHz"), Some(7_088_000.0));
         assert_eq!(parse_qsy_input_hz("14115000"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
-        assert_eq!(parse_qsy_input_hz("20m"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("20m"), Some(14_145_000.0));
         assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
-        assert_eq!(parse_qsy_input_hz("160m"), Some(1_842_000.0));
+        assert_eq!(parse_qsy_input_hz("160m"), Some(1_845_000.0));
         assert_eq!(parse_qsy_input_hz("80m"), Some(3_581_000.0));
         assert_eq!(parse_qsy_input_hz("60m"), Some(5_357_000.0));
         assert_eq!(parse_qsy_input_hz("60m ch1"), Some(5_330_500.0));
         assert_eq!(parse_qsy_input_hz("60m5"), Some(5_403_500.0));
-        assert_eq!(parse_qsy_input_hz("17m"), Some(18_106_000.0));
-        assert_eq!(parse_qsy_input_hz("15m"), Some(21_115_000.0));
-        assert_eq!(parse_qsy_input_hz("12m"), Some(24_926_000.0));
-        assert_eq!(parse_qsy_input_hz("6m"), Some(50_320_000.0));
+        assert_eq!(parse_qsy_input_hz("17m"), Some(18_095_000.0));
+        assert_eq!(parse_qsy_input_hz("15m"), Some(21_165_000.0));
+        assert_eq!(parse_qsy_input_hz("12m"), Some(24_908_000.0));
+        assert_eq!(parse_qsy_input_hz("6m"), Some(50_330_000.0));
         assert_eq!(parse_qsy_input_hz(""), None);
         assert_eq!(parse_qsy_input_hz("abc"), None);
         assert_eq!(parse_qsy_input_hz("-7.088"), None);
@@ -5867,16 +6007,58 @@ mod cat_ui_tests {
         // 3.585-3.600 MHz is the 80 m Winlink ACDS segment; the calling dial must be below it.
         assert!(b80.unwrap() < 3_585_000.0);
 
-        // UK/RSGB splits 80m Wide (3.605 MHz) and 80m Narrow (3.581 MHz).
+        // UK/RSGB splits 80m Wide (3.635 MHz, above 3.600-3.620 ACDS & 3.630 DV) and 80m Narrow (3.581 MHz).
         let uk = ohf_proto::builtin_profile("uk-rsgb").unwrap();
         assert_eq!(
             parse_qsy_input_for_profile("80m", &uk),
-            Some((3_605_000.0, Some(CallingMode::Wide)))
+            Some((3_635_000.0, Some(CallingMode::Wide)))
         );
         assert_eq!(
             parse_qsy_input_for_profile("80m n", &uk),
             Some((3_581_000.0, Some(CallingMode::Narrow)))
         );
+    }
+
+    #[test]
+    fn sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70() {
+        let mut gear = "G2".to_owned();
+        let mut last_wide = "G2".to_owned();
+        let mut was_narrow = false;
+
+        // Switching to a 500 Hz preset flips narrow_only -> true: wide G2 snaps to N1.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N1");
+        assert_eq!(last_wide, "G2");
+        assert!(was_narrow);
+
+        // Operator chooses N2 while narrow: must stay N2 across frames.
+        gear = "N2".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N2");
+
+        // Switching back to a Wide preset flips narrow_only -> false: restores saved wide G2.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "G2");
+        assert!(!was_narrow);
+
+        // Manual narrow pick while in Wide mode is preserved (not overridden).
+        gear = "N2".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "N2");
+
+        // ...including across a Wide -> Narrow -> Wide round trip: N2 comes back, not G2.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N2");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "N2");
+
+        // A wide pick made after that round trip is again restored after the next one.
+        gear = "G5".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N1");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "G5");
     }
 
     #[test]

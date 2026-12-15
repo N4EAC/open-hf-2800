@@ -71,10 +71,10 @@ If you are an AI agent (or human designer) creating a custom QSL card template f
 | `{{TIME_UTC}}` | Current UTC time (`HH:MM UTC`) | `18:42 UTC` |
 | `{{DATETIME_UTC}}` | Compact UTC timestamp (`YYYY-MM-DD HH:MMZ`) | `2026-12-08 18:42Z` |
 | `{{BAND}}` | Amateur band derived from live CAT or manual RF frequency | `20m` |
-| `{{FREQ_MHZ}}` | True RF center frequency (`dial + carrier`) in MHz | `14.116500` |
-| `{{DIAL_MHZ}}` | Transceiver USB-D dial frequency in MHz | `14.115000` |
+| `{{FREQ_MHZ}}` | True RF center frequency (`dial + carrier`) in MHz | `14.146500` |
+| `{{DIAL_MHZ}}` | Transceiver USB-D dial frequency in MHz | `14.145000` |
 | `{{CARRIER_HZ}}` | Audio carrier offset in Hz | `1500` |
-| `{{RF_FREQ_LINE}}` | Human-readable RF + dial/offset summary | `14.116500 MHz USB-D (Dial 14.115000 + 1500 Hz)` |
+| `{{RF_FREQ_LINE}}` | Human-readable RF + dial/offset summary | `14.146500 MHz USB-D (Dial 14.145000 + 1500 Hz)` |
 | `{{MODE}}` | Mode with bandwidth (`OHF2800 (2.8 kHz Wide)` or `OHF500 (500 Hz Narrow)`) | `OHF2800 (2.8 kHz Wide)` |
 | `{{SUBMODE}}` | ADIF submode (`OHF2800` or `OHF500`) | `OHF2800` |
 | `{{GEAR}}` | Active ACM gear (`G0`–`G7` or `N1`–`N3`) | `G4` |

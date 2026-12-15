@@ -56,7 +56,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 | `GET_HEARD` | optional `max_age_sec` | `ok`, `cmd`, `heard: [...]` |
 | `BEACON_TX` | optional `grid`, `pwr_dbm`, `caps`, `narrow`, `carrier_hz` | `ok`, `cmd`, `beacon_seq` |
 | `BEACON_CONFIG` | `grid`, `pwr_dbm`, `interval_sec`, `caps`, `narrow`, `carrier_hz` | `ok`, `cmd`, `config` |
-| `SET_FREQ` / `QSY` | `freq_hz: float \| null`, `freq_mhz: float`, or `freq: str \| float` (e.g. `"40m"`, `"14.115"`) | `ok`, `cmd`, `freq_hz`, `source` |
+| `SET_FREQ` / `QSY` | `freq_hz: float \| null`, `freq_mhz: float`, or `freq: str \| float` (e.g. `"40m"`, `"14.145"`) | `ok`, `cmd`, `freq_hz`, `source` |
 | `ID_NOW` | optional `text`, `cw: bool` | `ok`, `cmd` |
 
 ### 3.2 Phase 4 / `v0.5.0` Control, Safety & Setup Commands (Additive)

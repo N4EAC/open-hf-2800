@@ -69,9 +69,14 @@ fn show_spectrum_and_waterfall(
     ) = {
         let st = ctrl.state.lock().unwrap();
         let slots_active = match st.link_status.as_ref() {
-            Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
-            None => st.config.narrow_only || st.config.narrow_slots_enabled,
+            Some(ls) => !ls.narrow_slots_hz.is_empty(),
+            None => st.config.narrow_slots_enabled,
         };
+        let narrow_only = st
+            .link_status
+            .as_ref()
+            .map(|ls| ls.narrow_only)
+            .unwrap_or(st.config.narrow_only);
         (
             st.waterfall.spectrum_db.clone(),
             st.waterfall.peak_hold_db.clone(),
@@ -79,7 +84,7 @@ fn show_spectrum_and_waterfall(
             st.config.ref_level_db,
             st.config.dyn_range_db,
             st.config.peak_hold,
-            st.config.narrow_only,
+            narrow_only,
             slots_active,
             st.active_slot_hz,
             st.waterfall.total_rows,
@@ -377,7 +382,7 @@ fn draw_slot_overlays(
         }
     }
 
-    // 4x500 Hz narrowband slots (only draw S1..S4 guides when 4-Slot RX or narrow-only is active,
+    // 4x500 Hz narrowband slots (draw S1..S4 guides whenever 4-Slot 500 Hz RX is active,
     // or if a specific narrow slot is explicitly selected for TX)
     for (idx, &slot_hz) in DEFAULT_NARROW_SLOTS_HZ.iter().enumerate() {
         let selected = (active_slot_hz - slot_hz).abs() < 40.0;
@@ -395,11 +400,11 @@ fn draw_slot_overlays(
                 Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(70, 230, 145, 180)),
                 egui::StrokeKind::Inside,
             );
-        } else if narrow_only {
+        } else if slots_active {
             p.rect_stroke(
                 r,
                 0.0,
-                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(120, 180, 160, 75)),
+                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(120, 180, 160, 65)),
                 egui::StrokeKind::Inside,
             );
         }

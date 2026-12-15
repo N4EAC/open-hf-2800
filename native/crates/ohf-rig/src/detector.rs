@@ -490,31 +490,37 @@ pub struct MultiSlotBurstDetector {
     pub fs_audio: f64,
     pub wide_carrier_hz: f64,
     pub narrow_slots_hz: Vec<f64>,
+    enable_wide: bool,
     pub busy_detector: ChannelBusyDetector,
     shared_buf: Vec<f64>,
     detectors: Vec<StreamingBurstDetector>,
 }
 
 impl MultiSlotBurstDetector {
-    pub fn new(
+    fn sanitize_slots(narrow_slots_hz: &[f64]) -> Vec<f64> {
+        let mut clean = Vec::new();
+        for &f in narrow_slots_hz {
+            if !f.is_finite() || !(250.0..=2800.0).contains(&f) {
+                continue;
+            }
+            if clean.iter().any(|&x: &f64| (x - f).abs() < 1.0) {
+                continue;
+            }
+            clean.push(f);
+            if clean.len() >= 8 {
+                break;
+            }
+        }
+        clean
+    }
+
+    fn build_detectors(
         fs_audio: f64,
         wide_carrier_hz: f64,
         narrow_slots_hz: &[f64],
         enable_wide: bool,
         scan_interval_sec: f64,
-        busy_sensitivity: Option<BusySensitivitySettings>,
-    ) -> Self {
-        let mut bcfg = BusyDetectorConfig {
-            fs_audio,
-            ..BusyDetectorConfig::default()
-        };
-        if let Some(bs) = busy_sensitivity {
-            bcfg.threshold_offset_db = bs.offset_db;
-            bcfg.votes_needed = bs.votes_needed;
-            bcfg.votes_window = bs.votes_window;
-        }
-        let busy_detector = ChannelBusyDetector::new(bcfg);
-
+    ) -> Vec<StreamingBurstDetector> {
         let mut detectors = Vec::new();
         if narrow_slots_hz.is_empty() {
             detectors.push(StreamingBurstDetector::new(StreamingDetectorConfig {
@@ -578,15 +584,62 @@ impl MultiSlotBurstDetector {
                 detectors.push(nd);
             }
         }
+        detectors
+    }
+
+    pub fn new(
+        fs_audio: f64,
+        wide_carrier_hz: f64,
+        narrow_slots_hz: &[f64],
+        enable_wide: bool,
+        scan_interval_sec: f64,
+        busy_sensitivity: Option<BusySensitivitySettings>,
+    ) -> Self {
+        let mut bcfg = BusyDetectorConfig {
+            fs_audio,
+            ..BusyDetectorConfig::default()
+        };
+        if let Some(bs) = busy_sensitivity {
+            bcfg.threshold_offset_db = bs.offset_db;
+            bcfg.votes_needed = bs.votes_needed;
+            bcfg.votes_window = bs.votes_window;
+        }
+        let busy_detector = ChannelBusyDetector::new(bcfg);
+        let clean_slots = Self::sanitize_slots(narrow_slots_hz);
+        let detectors = Self::build_detectors(
+            fs_audio,
+            wide_carrier_hz,
+            &clean_slots,
+            enable_wide,
+            scan_interval_sec,
+        );
 
         Self {
             fs_audio,
             wide_carrier_hz,
-            narrow_slots_hz: narrow_slots_hz.to_vec(),
+            narrow_slots_hz: clean_slots,
+            enable_wide,
             busy_detector,
             shared_buf: Vec::new(),
             detectors,
         }
+    }
+
+    /// Reconfigure monitored 500 Hz narrowband slots live without disturbing the
+    /// [`ChannelBusyDetector`]'s learned noise floor or sensitivity settings.
+    pub fn set_narrow_slots(&mut self, narrow_slots_hz: &[f64]) -> Vec<f64> {
+        let clean_slots = Self::sanitize_slots(narrow_slots_hz);
+        let scan_interval_sec = if clean_slots.is_empty() { 0.25 } else { 0.35 };
+        self.detectors = Self::build_detectors(
+            self.fs_audio,
+            self.wide_carrier_hz,
+            &clean_slots,
+            self.enable_wide,
+            scan_interval_sec,
+        );
+        self.narrow_slots_hz = clean_slots.clone();
+        self.shared_buf.clear();
+        clean_slots
     }
 
     pub fn is_burst_active(&self) -> bool {
@@ -708,5 +761,58 @@ impl MultiSlotBurstDetector {
         }
 
         out.into_iter().map(|d| d.packet).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_proto::{AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+
+    #[test]
+    fn set_narrow_slots_rebuilds_detectors_while_preserving_busy_baseline() {
+        let mut det = MultiSlotBurstDetector::new(
+            AUDIO_FS_HZ as f64,
+            USB_CARRIER_HZ as f64,
+            &[],
+            true,
+            0.25,
+            None,
+        );
+        assert!(det.narrow_slots_hz.is_empty());
+        assert_eq!(det.detectors.len(), 1);
+
+        // Warm up the busy detector with deterministic low-level noise so its adaptive state is populated.
+        let mut lcg: u64 = 0x1234_5678_9abc_def0;
+        let noise: Vec<f64> = (0..(AUDIO_FS_HZ as usize))
+            .map(|_| {
+                lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((lcg >> 33) as f64) / (u32::MAX as f64) - 0.5;
+                u * 0.01
+            })
+            .collect();
+        for blk in noise.chunks(2400) {
+            let _ = det.push(blk, true);
+        }
+        let levels_before = det.busy_detector.busy_levels_snapshot();
+
+        // Enable 4-slot 500 Hz RX live: 1 wide + 4 narrow slots + 1 fallback 1500 Hz narrow slot = 6.
+        let slots: Vec<f64> = DEFAULT_NARROW_SLOTS_HZ.iter().map(|&f| f as f64).collect();
+        let applied = det.set_narrow_slots(&slots);
+        assert_eq!(applied, slots);
+        assert_eq!(det.narrow_slots_hz, slots);
+        assert_eq!(det.detectors.len(), 6);
+        assert!(det.shared_buf.is_empty());
+        assert_eq!(
+            det.busy_detector.busy_levels_snapshot().fields,
+            levels_before.fields,
+            "busy detector adaptive state must remain untouched across slot switches"
+        );
+
+        // Disable live: back to single-carrier Wide + Narrow detector at 1500 Hz.
+        let cleared = det.set_narrow_slots(&[]);
+        assert!(cleared.is_empty());
+        assert!(det.narrow_slots_hz.is_empty());
+        assert_eq!(det.detectors.len(), 1);
     }
 }

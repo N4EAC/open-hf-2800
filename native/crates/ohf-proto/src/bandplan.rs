@@ -648,7 +648,7 @@ impl BandplanProfile {
         self.all_calling_presets()
             .first()
             .map(|(_, c)| c.dial_hz as f64)
-            .unwrap_or(14_115_000.0)
+            .unwrap_or(14_145_000.0)
     }
 
     /// Clone this profile as a new editable custom profile with a new `id` and `name`.
@@ -1050,12 +1050,18 @@ mod tests {
     const PUBLISHED_PROFILE_REVISIONS: &[(&str, &str, &str)] = &[
         ("us-fcc", "2026-12-13", "49ab55cde279e0f3303a3fb5265810c4ff882d0facde30443416be852d707548"),
         ("us-fcc", "2026-12-14", "839abf06c130a54e2a23ee56ac13d0a8247006c8f105fce6d9d665f9f5a3e6f4"),
+        ("us-fcc", "2026-12-15", "ae3928ac146f57ef1b5646bb35d65fb27b8bc104406a0be7f1f195d8c0ca3032"),
         ("uk-rsgb", "2026-12-13", "13c454a55f0af78db72fbae02e9d9098a4651c9bffb7bf5e8d87bf018bc3d0f0"),
         ("uk-rsgb", "2026-12-14", "c91e6c96747d539ffeffd1cd60f18e5a83655d0f65291d9f2f8eed45bfbb5b03"),
+        ("uk-rsgb", "2026-12-15", "7cc30a2a2cbc812f07e7121d9203db5d83f5ce54b6746e2c2ba0344b08f3f807"),
         ("iaru-r1", "2026-12-13", "2c0e9700b3c58432032bcec24429528918bec315ad77a3ceb0a8adc9dbb64cd5"),
+        ("iaru-r1", "2026-12-15", "298d62855d0bc1a19c052d7599ba11a7acdec158c48bc27b90528df124717526"),
         ("iaru-r2", "2026-12-13", "d60c9eaaa78ea5e56ab906f43be9724c3fa76aab61b58e793925d88d8c0b0d5d"),
+        ("iaru-r2", "2026-12-15", "29867cb3a794c196b7b1dc870bcd5415b6e5f6b56d6cdadafacde79aaac7ac8d"),
         ("iaru-r3", "2026-12-13", "12fe0b95b9e8c25ea2d3ff343e036f7adba44c23d6edf1e7e4ddfab079a0bfd2"),
+        ("iaru-r3", "2026-12-15", "572cde9fb4597e1be1993a84a02f5f440c71169e01e6ce02a9945113d0326567"),
         ("unrestricted", "2026-12-13", "bf4d949ea9b927a84dd3be63d3bc879cafe993f36359aa2b110d7dad61ef0b00"),
+        ("unrestricted", "2026-12-15", "2916c2e833fcc238172e1a0b099d806c4146c1e882286d9ce3c4bf63bedda98f"),
     ];
 
     #[test]
@@ -1100,7 +1106,7 @@ mod tests {
     #[test]
     fn qsy_preset_resolution_handles_wide_and_narrow_per_profile() {
         let uk = builtin_profile("uk-rsgb").unwrap();
-        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_605_000.0, CallingMode::Wide)));
+        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_635_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_581_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_055_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("40m narrow"), Some((7_044_000.0, CallingMode::Narrow)));
@@ -1109,6 +1115,50 @@ mod tests {
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("60m ch3"), Some((5_357_000.0, CallingMode::Wide)));
+        // US / R2 / unrestricted 17m and US / unrestricted 12m sit below FT8 and the ACDS subbands
+        // (18.105-18.110, 24.925-24.930 MHz). Non-US regional profiles (uk-rsgb, iaru-r1, iaru-r2,
+        // iaru-r3) allow wide data in 24.931-24.990 MHz and share 24.942 MHz above 24.931-24.940 ACDS.
+        for id in ["us-fcc", "iaru-r2", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("17m"), Some((18_095_000.0, CallingMode::Wide)), "{id} 17m");
+        }
+        for id in ["us-fcc", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_908_000.0, CallingMode::Wide)), "{id} 12m");
+        }
+        for id in ["uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_942_000.0, CallingMode::Wide)), "{id} 12m");
+        }
+        for id in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(
+                prof.resolve_calling_preset("20m"),
+                Some((14_145_000.0, CallingMode::Wide)),
+                "{id} must resolve 20m to the unified 14.145 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("15m"),
+                Some((21_165_000.0, CallingMode::Wide)),
+                "{id} must resolve 15m to the unified 21.165 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("6m"),
+                Some((50_330_000.0, CallingMode::Wide)),
+                "{id} must resolve 6m to 50.330 MHz"
+            );
+            // 160m Wide sits above the 1.840-1.843 MHz FT8 slot, not on it.
+            assert_eq!(
+                prof.resolve_calling_preset("160m"),
+                Some((1_845_000.0, CallingMode::Wide)),
+                "{id} must resolve 160m to 1.845 MHz (clear of FT8)"
+            );
+            assert_eq!(
+                prof.default_dial_hz(),
+                14_145_000.0,
+                "{id} default_dial_hz must be 14.145 MHz"
+            );
+        }
     }
 
     #[test]

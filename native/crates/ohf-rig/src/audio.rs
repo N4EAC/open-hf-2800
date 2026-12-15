@@ -1304,7 +1304,7 @@ pub struct SoundcardRigBackend {
     ptt_tail_ms: f64,
     tx_gain_bits: Arc<AtomicU64>,
     manual_freq_hz: Mutex<Option<f64>>,
-    narrow_slots_hz: Vec<f32>,
+    narrow_slots_hz: Mutex<Vec<f32>>,
 
     closed: Arc<AtomicBool>,
     tx_active: Arc<AtomicBool>,
@@ -1751,11 +1751,13 @@ impl SoundcardRigBackend {
             })
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
-        let narrow_slots_f32: Vec<f32> = if cfg.narrow_slots_hz.is_empty() {
-            Vec::new()
-        } else {
-            cfg.narrow_slots_hz.iter().map(|&f| f as f32).collect()
-        };
+        let narrow_slots_f32: Vec<f32> = detector
+            .lock()
+            .unwrap()
+            .narrow_slots_hz
+            .iter()
+            .map(|&f| f as f32)
+            .collect();
 
         Ok(Self {
             tx_out,
@@ -1765,7 +1767,7 @@ impl SoundcardRigBackend {
             ptt_tail_ms: cfg.ptt_tail_ms,
             tx_gain_bits,
             manual_freq_hz: Mutex::new(cfg.manual_freq_hz.filter(|&f| f.is_finite() && f > 0.0)),
-            narrow_slots_hz: narrow_slots_f32,
+            narrow_slots_hz: Mutex::new(narrow_slots_f32),
             closed,
             tx_active,
             tx_abort,
@@ -2265,7 +2267,16 @@ impl L2RigBackend for SoundcardRigBackend {
     }
 
     fn get_narrow_slots_hz(&self) -> Vec<f32> {
-        self.narrow_slots_hz.clone()
+        self.narrow_slots_hz.lock().unwrap().clone()
+    }
+
+    fn set_narrow_slots_hz(&self, slots_hz: &[f64]) -> Option<Vec<f32>> {
+        Some(apply_narrow_slots(
+            &self.detector,
+            &self.narrow_slots_hz,
+            &self.burst_active_flag,
+            slots_hz,
+        ))
     }
 
     fn cat_status(&self) -> CatStatusSnapshot {
@@ -2335,10 +2346,55 @@ impl L2RigBackend for SoundcardRigBackend {
     }
 }
 
+/// Rebuild the slot detectors and update the reported slot list as one step: the copy is written while
+/// the detector lock is still held, so concurrent `SET_NARROW_SLOTS` requests can never leave status
+/// reporting different slots from the ones the detector is running.
+fn apply_narrow_slots(
+    detector: &Mutex<MultiSlotBurstDetector>,
+    reported: &Mutex<Vec<f32>>,
+    burst_active_flag: &AtomicBool,
+    slots_hz: &[f64],
+) -> Vec<f32> {
+    let mut d = detector.lock().unwrap();
+    let applied: Vec<f32> = d.set_narrow_slots(slots_hz).into_iter().map(|f| f as f32).collect();
+    burst_active_flag.store(d.is_burst_active(), Ordering::Relaxed);
+    *reported.lock().unwrap() = applied.clone();
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn apply_narrow_slots_updates_reported_list_under_detector_lock_issue_69() {
+        let detector = Arc::new(Mutex::new(MultiSlotBurstDetector::new(
+            AUDIO_FS_HZ as f64,
+            USB_CARRIER_HZ as f64,
+            &[],
+            true,
+            0.25,
+            None,
+        )));
+        let reported = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let flag = Arc::new(AtomicBool::new(false));
+
+        // Hold the reported list so the update must wait for it: it must still hold the detector
+        // lock while it waits, so no other request can rebuild the detector in between.
+        let held = reported.lock().unwrap();
+        let (d2, r2, f2) = (Arc::clone(&detector), Arc::clone(&reported), Arc::clone(&flag));
+        let h = thread::spawn(move || apply_narrow_slots(&d2, &r2, &f2, &[600.0, 1150.0]));
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            detector.try_lock().is_err(),
+            "detector lock must be held until the reported slot list is written"
+        );
+        drop(held);
+        assert_eq!(h.join().unwrap(), vec![600.0, 1150.0]);
+        assert_eq!(*reported.lock().unwrap(), vec![600.0, 1150.0]);
+        assert_eq!(detector.lock().unwrap().narrow_slots_hz, vec![600.0, 1150.0]);
+    }
 
     fn sine_wave(fs: u32, freq_hz: f64, n_samples: usize) -> Vec<f64> {
         (0..n_samples)

@@ -566,6 +566,11 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(cfg.winlink_ctrl_port.to_string());
         args.push("--tnc-data-port".into());
         args.push(cfg.winlink_data_port.to_string());
+        let vara_ver = cfg.tnc_vara_version.trim();
+        if !vara_ver.is_empty() {
+            args.push("--tnc-vara-version".into());
+            args.push(vara_ver.into());
+        }
     } else {
         args.push("--tnc-ctrl-port".into());
         args.push("0".into());
@@ -1265,6 +1270,26 @@ mod tests {
         cfg.pskreporter_host.clear();
         cfg.audio_backend = "sounddevice".into();
         assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+    }
+
+    #[test]
+    fn tnc_vara_version_flag_omitted_when_blank_and_passed_when_set() {
+        let mut cfg = ClientConfig {
+            winlink_enabled: true,
+            ..Default::default()
+        };
+        let args_default = build_daemon_args(&cfg, None);
+        assert!(!args_default.iter().any(|a| a == "--tnc-vara-version"));
+
+        cfg.tnc_vara_version = "4.9.5".into();
+        let args_custom = build_daemon_args(&cfg, None);
+        assert!(args_custom
+            .windows(2)
+            .any(|w| w[0] == "--tnc-vara-version" && w[1] == "4.9.5"));
+
+        cfg.winlink_enabled = false;
+        let args_disabled = build_daemon_args(&cfg, None);
+        assert!(!args_disabled.iter().any(|a| a == "--tnc-vara-version"));
     }
 
 }

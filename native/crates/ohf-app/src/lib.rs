@@ -790,7 +790,7 @@ winlink_enabled = true
     #[test]
     fn adif_band_covers_160m_through_6m_including_60m_channels() {
         for (hz, expected) in [
-            (1_842_000.0, "160m"),
+            (1_845_000.0, "160m"),
             (3_585_000.0, "80m"),
             (5_330_500.0, "60m"),
             (5_357_000.0, "60m"),
@@ -800,9 +800,9 @@ winlink_enabled = true
             (7_088_000.0, "40m"),
             (10_133_000.0, "30m"),
             (14_115_000.0, "20m"),
-            (18_106_000.0, "17m"),
+            (18_095_000.0, "17m"),
             (21_115_000.0, "15m"),
-            (24_926_000.0, "12m"),
+            (24_908_000.0, "12m"),
             (28_110_000.0, "10m"),
             (50_320_000.0, "6m"),
         ] {
@@ -976,6 +976,149 @@ winlink_enabled = true
         assert!(format_plain_summary(&st, &input, None).contains("Rig: (specify)"));
         assert!(!build_github_issue_url(&st, &input).contains("IC-7300"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn github_issue_urls_match_actual_issue_template_field_ids_issue_72() {
+        let st = crate::state::AppState::new(ClientConfig::default(), None);
+        let tmpl_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.github/ISSUE_TEMPLATE");
+
+        for (kind, expected_key, expected_keys) in [
+            (
+                ReportKind::Bug,
+                "summary",
+                &["template", "version", "rig", "band_mode", "summary"][..],
+            ),
+            (
+                ReportKind::Enhancement,
+                "problem",
+                &["template", "problem"][..],
+            ),
+            (
+                ReportKind::TrialReport,
+                "notes",
+                &["template", "rig", "path", "metrics", "notes"][..],
+            ),
+        ] {
+            let input = DiagnosticReportInput {
+                kind,
+                rig_model: "IC-7300mk2".into(),
+                band_power: "40m 50W".into(),
+                summary: "Entered feedback text".into(),
+                include_failed_wavs: false,
+            };
+            let url = build_github_issue_url(&st, &input);
+            let query = url.split_once('?').expect("URL must have query").1;
+            let mut params = std::collections::HashMap::<String, String>::new();
+            for pair in query.split('&') {
+                let (k, v) = pair.split_once('=').expect("query param");
+                params.insert(k.to_owned(), v.to_owned());
+            }
+            assert_eq!(
+                params.get("template").map(String::as_str),
+                Some(kind.github_template())
+            );
+            let actual_keys: std::collections::HashSet<&str> =
+                params.keys().map(String::as_str).collect();
+            let wanted_keys: std::collections::HashSet<&str> =
+                expected_keys.iter().copied().collect();
+            assert_eq!(
+                actual_keys, wanted_keys,
+                "{kind:?} URL query keys mismatch: {url}"
+            );
+            let body_val = params
+                .get(expected_key)
+                .unwrap_or_else(|| panic!("{kind:?} URL missing '{expected_key}': {url}"));
+            assert!(
+                body_val.contains("Entered%20feedback%20text"),
+                "{kind:?} URL must transfer entered text into '{expected_key}', got: {url}"
+            );
+            if kind == ReportKind::TrialReport {
+                assert!(
+                    body_val.contains("ohf-gui%20"),
+                    "TrialReport notes should include version context: {url}"
+                );
+                // `rig` is "Transceiver, Power & Antenna": the power must land there.
+                assert!(
+                    params["rig"].contains("IC-7300mk2") && params["rig"].contains("50W"),
+                    "TrialReport rig must carry power: {url}"
+                );
+            }
+
+            // In full repo checkouts (including CI), also cross-check every emitted parameter
+            // against actual `id:` fields in `.github/ISSUE_TEMPLATE/*.yml`.
+            // (`native/build_on_random.sh` syncs only `native/` and `profiles/`.)
+            if tmpl_dir.is_dir() {
+                let yml = std::fs::read_to_string(tmpl_dir.join(kind.github_template()))
+                    .expect("issue template YAML must exist");
+                let ids: std::collections::HashSet<&str> = yml
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("id:"))
+                    .map(str::trim)
+                    .collect();
+                for key in params.keys() {
+                    if key == "template" {
+                        continue;
+                    }
+                    assert!(
+                        ids.contains(key.as_str()),
+                        "{kind:?} URL emits unknown query param '{key}' not in {} (valid ids: {ids:?})",
+                        kind.github_template()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn running_auto_cq_moves_off_wide_gear_when_session_goes_narrow_issue_70() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+        let status = |narrow_only: bool| -> LinkStatus {
+            serde_json::from_value(serde_json::json!({
+                "callsign": "NT7S", "state": "IDLE", "peer": null, "session_id": 0,
+                "tx_gear": "G2", "tx_bps": 1800,
+                "narrow_only": narrow_only, "narrow_locked": false, "unattended": false,
+                "regulatory_blocks": 0, "channel_busy": false, "ignore_busy": false,
+                "session_carrier_hz": 1500.0, "narrow_slots_hz": [],
+                "monitor_dgrams": false, "dial_freq_hz": 7_044_000.0, "rx_snr_db": null, "rx_evm_db": null,
+                "tx_check": { "state": "none", "reports": 0 },
+                "rx_cfo_hz": 0.0, "hum_freq_hz": 0.0, "delay_spread_ms": 0.0,
+                "doppler_coherence": 1.0, "tx_queue_bytes": 0, "pending_dgrams": 0,
+                "pending_beacons": 0, "heard_count": 0, "in_flight_seq": null,
+                "in_flight_rv": null, "frames_tx": 0, "frames_rx": 0, "harq_repairs_tx": 0,
+                "harq_repairs_rx": 0, "bytes_tx_app": 0, "bytes_rx_app": 0,
+                "bytes_tx_wire": 0, "id_due_in_sec": 580.0
+            }))
+            .unwrap()
+        };
+        let mut st = crate::state::AppState::new(ClientConfig::default(), None);
+        st.auto_cq.active = true;
+        st.auto_cq.gear = "G2".into();
+
+        // Still Wide: the operator's gear is kept.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(false))));
+        assert_eq!(st.auto_cq.gear, "G2");
+        assert!(!st.effective_narrow_only());
+
+        // Auto-narrow preset flips the live session narrow: Auto-CQ must not keep calling at G2.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(true))));
+        assert!(st.effective_narrow_only());
+        assert_eq!(st.auto_cq.gear, "N1");
+        assert!(st.chat.iter().any(|m| m.text.contains("Auto-CQ gear G2 -> N1")));
+
+        // Back to Wide: N1 is legal there too, so it is left alone.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(false))));
+        assert_eq!(st.auto_cq.gear, "N1");
+
+        // An inactive Auto-CQ is never touched; offline falls back to Setup's narrow_only.
+        st.auto_cq.active = false;
+        st.auto_cq.gear = "G4".into();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(true))));
+        assert_eq!(st.auto_cq.gear, "G4");
+        st.link_status = None;
+        st.config.narrow_only = true;
+        assert!(st.effective_narrow_only());
     }
 
     #[test]
@@ -1183,5 +1326,183 @@ winlink_enabled = true
         st.on_modem_disconnected("stopped", false);
         assert!(st.pending_qsy.is_none());
         assert!(st.pending_qsy_confirm.is_none());
+    }
+
+    #[test]
+    fn narrow_slots_and_mode_options_push_live_and_persist_to_profile() {
+        use crate::testkit::FakeDaemon;
+        let prof = format!("test-live-slots-{}", std::process::id());
+        let cfg_path = ClientConfig::config_path_for(Some(&prof));
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let ctrl = std::sync::Arc::new(crate::state::AppController::with_profile(
+            ClientConfig::default(),
+            Some(prof.clone()),
+            std::sync::Arc::new(|| {}),
+        ));
+        ctrl.state.lock().unwrap().link_status = Some(ohf_proto::LinkStatus {
+            callsign: "M9IAN".into(),
+            state: "IDLE".into(),
+            peer: None,
+            session_id: 0,
+            last_disconnect_reason: None,
+            tx_gear: "G2".into(),
+            tx_bps: 1800,
+            narrow_only: false,
+            narrow_locked: false,
+            unattended: false,
+            regulatory_blocks: 0,
+            channel_busy: false,
+            ignore_busy: false,
+            session_carrier_hz: 1500.0,
+            narrow_slots_hz: vec![],
+            monitor_dgrams: false,
+            dial_freq_hz: Some(3_581_000.0),
+            cat_live: None,
+            cat_rig_model: None,
+            cat_rig_name: None,
+            tx_waiting_busy: false,
+            tx_waiting_desc: None,
+            tx_waiting_sec: None,
+            tx_hold: false,
+            tx_expire_sec: None,
+            busy_sensitivity: None,
+            busy_threshold_offset_db: None,
+            tx_pending: vec![],
+            tx_history: vec![],
+            rx_snr_db: None,
+            rx_evm_db: None,
+            tx_check: ohf_proto::TxCheckStatus {
+                state: "none".into(),
+                reports: 0,
+                best_evm_db: None,
+                best_peer: None,
+                best_gear: None,
+                best_utc: None,
+                hint: None,
+            },
+            rx_cfo_hz: 0.0,
+            hum_freq_hz: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 1.0,
+            tx_queue_bytes: 0,
+            pending_dgrams: 0,
+            pending_beacons: 0,
+            heard_count: 0,
+            in_flight_seq: None,
+            in_flight_rv: None,
+            frames_tx: 0,
+            frames_rx: 0,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 0,
+            bytes_rx_app: 0,
+            bytes_tx_wire: 0,
+            stream_tx_acked: Default::default(),
+            stream_tx_queued: Default::default(),
+            stream_tx_unacked: Default::default(),
+            capabilities: vec![],
+            peer_capabilities: vec![],
+            beacon_enabled: false,
+            beacon_grid: String::new(),
+            beacon_interval_sec: 0.0,
+            id_count: 0,
+            id_due_in_sec: 600.0,
+            cw_id_enabled: false,
+            cw_id_tx_count: 0,
+            calibrating_tx: false,
+            tx_gain: Some(0.5),
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
+            profile_id: "uk-rsgb".into(),
+            profile_name: "United Kingdom (RSGB 2026 / Ofcom)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            accept_inbound_connects: true,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
+            qsy_state: "idle".into(),
+            qsy_qid: None,
+            qsy_target_hz: None,
+            qsy_old_hz: None,
+            qsy_remaining_sec: 0.0,
+            qsy_cross_band: false,
+            qsy_reason: None,
+            qsy_advisory: None,
+            qsy_auto_same_band: true,
+            qsy_auto_bands: vec![],
+        });
+
+        let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
+            "SET_NARROW_SLOTS" => {
+                let en = cmd["enabled"].as_bool().unwrap_or(false);
+                let slots = if en {
+                    serde_json::json!([600.0, 1150.0, 1700.0, 2250.0])
+                } else {
+                    serde_json::json!([])
+                };
+                serde_json::json!({"ok": true, "cmd": "SET_NARROW_SLOTS", "enabled": en, "narrow_slots_hz": slots})
+            }
+            "SET_MONITOR" => serde_json::json!({"ok": true, "cmd": "SET_MONITOR", "monitor_dgrams": cmd["enabled"]}),
+            "SET_CW_ID" => serde_json::json!({"ok": true, "cmd": "SET_CW_ID", "cw_id_enabled": cmd["enabled"]}),
+            "SET_NARROW_ONLY" => serde_json::json!({"ok": true, "cmd": "SET_NARROW_ONLY", "narrow_only": cmd["enabled"]}),
+            _ => serde_json::json!({"ok": true}),
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        // Enable 4-Slot 500 Hz RX live
+        ctrl.set_narrow_slots_live(true);
+        let cmd = FakeDaemon::wait_for_cmd(&log, "SET_NARROW_SLOTS").expect("SET_NARROW_SLOTS sent");
+        assert_eq!(cmd["enabled"], serde_json::json!(true));
+        let start = std::time::Instant::now();
+        while ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_slots_hz.is_empty()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_slots_hz,
+            ohf_proto::DEFAULT_NARROW_SLOTS_HZ.to_vec()
+        );
+        assert!(ClientConfig::load_profile(Some(&prof)).narrow_slots_enabled);
+
+        // Monitor, CW ID, and Narrow Only setup toggles also push live
+        ctrl.set_monitor_dgrams_live(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_MONITOR").is_some());
+        ctrl.set_cw_id_live(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_CW_ID").is_some());
+        ctrl.set_narrow_only_setup(true);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_NARROW_ONLY").is_some());
+
+        let start = std::time::Instant::now();
+        while (!ctrl.state.lock().unwrap().link_status.as_ref().unwrap().narrow_only
+            || !ctrl.state.lock().unwrap().link_status.as_ref().unwrap().monitor_dgrams
+            || !ctrl.state.lock().unwrap().link_status.as_ref().unwrap().cw_id_enabled)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let disk = ClientConfig::load_profile(Some(&prof));
+        assert!(disk.narrow_slots_enabled);
+        assert!(disk.monitor_dgrams);
+        assert!(disk.cw_id_enabled);
+        assert!(disk.narrow_only);
+
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

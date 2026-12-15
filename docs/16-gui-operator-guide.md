@@ -122,7 +122,7 @@ Choose your PTT driver:
 
 ### Start the Modem & Run Step 4 — Hardware Verification & Zero-ALC Calibration
 1. Click **Save & Start / Restart Modem** right below Step 3.
-2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1150 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
+2. Watch the green status text next to the button: it should switch to **`Modem live · CAT 14.1450 MHz`** (if CAT is active) and the **Spectrum + Waterfall** above will come alive immediately.
 3. Put your rig into a **dummy load** (or confirm the frequency is clear) and click **Test PTT (0.5 s)**. The rig should key for half a second and unkey cleanly, and a green notice will confirm `PTT test OK`.
 4. Press and hold **Hold to Calibrate TX** (momentary), or click **Start Calibration TX (15s)** (hands-free toggle with automatic 15 s watchdog limit; click **STOP** or press **Esc** anytime) while watching your rig's power and ALC meters settle. Adjust your rig's **USB MOD** / **RF POWER** — or drag the **Live Digital TX Gain** slider in Step 4 in real time and click **Save Gain** — so ALC stays at **0 to barely tickling 1 bar**.
 
@@ -145,7 +145,7 @@ Choose your PTT driver:
 - **Row 1 — Station, Daemon & Frequency:**
   - **Callsign pill** (plus a purple `[profile]` pill if launched with `--profile`).
   - **Daemon pill:** Green `LOCAL :<api>/:<ohft>` or `REMOTE :<api>`, yellow `STARTING...`, red `ERROR` (hover for details), or `OFFLINE`, paired with **Start / Stop**.
-  - **Dial Frequency:** Live yellow CAT readout (`14.1150 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
+  - **Dial Frequency:** Live yellow CAT readout (`14.1450 MHz`) when CAT is active, or an editable MHz box (press Enter to set manual frequency for spots and ADIF logs).
   - **Compact Band QSY Dropdown (Profile-Aware):** One-click Wide (`2.7`/`2.8 kHz`) and Narrow (`500 Hz`) calling presets driven by your active **Bandplan Profile** (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`, or custom/imported `.toml` profiles configured in **Setup → Bandplan Profile**). Selecting a 500 Hz preset automatically switches the session to 500 Hz Narrow mode (when enabled); tuning into a voluntary 500 Hz bandplan segment while in Wide mode surfaces a non-blocking **`BANDPLAN: ≤500 Hz`** pill with a one-click **`Switch to 500 Hz Narrow`** button (or enable strict enforcement in Setup / `--enforce-bandplan`).
   - **`Report` button & `Logs` toggle (far right):** **Report** opens the 1-click Diagnostics & Feedback dialog (exports a privacy-safe `ohf-report-*.zip` bundle containing `report.json`, recent UTC `.jsonl` session logs, daemon output, and optional failed-burst WAVs, with buttons to open a pre-filled GitHub Issue, open your email client, or copy a plain-text summary). **Logs** toggles the live bottom daemon diagnostics drawer.
 - **Row 2 — Live RF & Link Telemetry:**
@@ -254,7 +254,7 @@ Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared 
 ## 5. How to Make QSOs (Step-by-Step Playbooks)
 
 ### Playbook A — Calling CQ & Running a 1-to-1 Chat + File QSO (Wide 2.8 kHz)
-1. Tune your rig (`USB-DATA`, 2.8–3.0 kHz filter) to an open trial frequency (e.g., `14.115 MHz` or `7.088 MHz`). Confirm the RF pill reads **`RX`** (clear).
+1. Tune your rig (`USB-DATA`, 2.8–3.0 kHz filter) to an open trial frequency (e.g., `14.145 MHz` or `7.088 MHz`). Confirm the RF pill reads **`RX`** (clear).
 2. In **`Chat & Files`**, check that the active slot is **Wide (`1500 Hz`)** and initial gear is **`G2`** (good balance of speed and sensitivity; use `G1` on noisy bands).
 3. Edit the CQ box if desired (e.g., `CQ CQ OPEN-HF-2800 CN85`) and click **`Send CQ`**.
 4. When another station answers with `CONNECT`, your window automatically switches to **`CONNECTED`**, populates and locks **`Peer:`** with their callsign, and prints `Link state -> CONNECTED`.
@@ -290,7 +290,7 @@ Four narrowband QSOs can share a single 2.8 kHz SSB passband simultaneously with
 
 ### Playbook E — Two-Rig Dummy-Load Bench Test on One PC
 You can test every feature end-to-end on your bench with two transceivers connected to the same computer:
-1. Put both rigs on **dummy loads**, low power, same `USB-DATA` frequency (e.g., `14.115 MHz`).
+1. Put both rigs on **dummy loads**, low power, same `USB-DATA` frequency (e.g., `14.145 MHz`).
 2. Launch two independent GUI profiles:
    ```bash
    ohf-gui &                 # Window 1: e.g. NT7S-1 on IC-7300 (CI-V 0x94)
@@ -306,10 +306,10 @@ You can test every feature end-to-end on your bench with two transceivers connec
 5. To distribute a net schedule, ICS-213 form, or weather advisory (≤ 64 KiB) to everyone at once, send it from the **Multicast Bulletins** pane (or `/bulletin file #ARES advisory.txt`). Any station missing blocks clicks **`Request Fills`**, and Net Control (or any station with 100% copy) clicks **`Send Fills`** until every station shows **`SHA OK`**.
 
 ### Playbook G — Fail-Safe Coordinated CAT QSY Off a Calling Channel
-1. Connect 1-to-1 on a shared calling frequency (e.g., `14.115 MHz`) with live CAT active on both rigs (`FLRIG`, `rigctld`, CI-V, or Kenwood).
-2. In **`Chat & Files`**, look at the **Coord QSY** strip below the session bar and click **`+5 kHz`** (or type a clear offset/frequency and click **`QSY Peer`**; in `ohf-tui`, run `/qsy-peer +5`).
-3. If the move is same-band (≤ 25 kHz) with no bandplan advisory and the peer has **Auto-accept clean same-band QSY** enabled, the peer replies `accept`, both rigs retune to `14.120 MHz`, verify the slot via LBT-gated `confirm`/`commit` probes, and seamlessly continue the existing L2 session without reconnecting.
-4. If `14.120 MHz` turns out to be busy or dead (or you click **`Cancel QSY`**), both rigs automatically roll back to `14.115 MHz` within `fallback_sec` (default 15 s) with your session still intact.
+1. Connect 1-to-1 on a shared calling frequency (e.g., `14.145 MHz`) with live CAT active on both rigs (`FLRIG`, `rigctld`, CI-V, or Kenwood).
+2. In **`Chat & Files`**, look at the **Coord QSY** strip below the session bar, type **`-3`** in its box and click **`QSY Peer`** (in `ohf-tui`, run `/qsy-peer -3`). Avoid the **`+5 kHz`** button on `14.145 MHz`: it lands on `14.150 MHz`, above the US data segment, so the `us-fcc` profile refuses it; **`-5 kHz`** lands on the `14.140 MHz` TransCanada Net.
+3. If the move is same-band (≤ 25 kHz) with no bandplan advisory and the peer has **Auto-accept clean same-band QSY** enabled, the peer replies `accept`, both rigs retune to `14.142 MHz`, verify the slot via LBT-gated `confirm`/`commit` probes, and seamlessly continue the existing L2 session without reconnecting.
+4. If `14.142 MHz` turns out to be busy or dead (or you click **`Cancel QSY`**), both rigs automatically roll back to `14.145 MHz` within `fallback_sec` (default 15 s) with your session still intact.
 5. For a **cross-band QSY** (e.g., moving from `20m` to `40m` at dusk), both operators get an explicit confirmation prompt to verify antennas/ATUs first (unless the target band is already listed in **Setup → Auto-QSY Antenna Bands**).
 
 ---
@@ -340,7 +340,7 @@ ohf-tui --local --profile ic705 --fps 15 --no-rf-deck
 
 `ohf-tui` uses a clean two-mode bottom bar (**`[NORMAL]`** for navigation/hotkeys, **`[INPUT]`** for typing) so you never accidentally transmit while switching tabs:
 
-1. **Tune & check the channel:** Press `/` and type `/qsy 20m` (or `/qsy 14.115` / `/qsy +5`), then confirm the top bar shows your dial frequency and the RF Deck (`F2` toggles it) shows a clean RX floor.
+1. **Tune & check the channel:** Press `/` and type `/qsy 20m` (or `/qsy 14.145` / `/qsy -3`), then confirm the top bar shows your dial frequency and the RF Deck (`F2` toggles it) shows a clean RX floor.
 2. **Call CQ or connect:**
    - **Call CQ:** Press `/` → `/cq CQ CQ DE NT7S-1 CN85` + `Enter` (or `/autocq start 45 30` for timed Auto-CQ; stops automatically on reply/connect).
    - **Connect directly:** Press `/` → `/connect W7AW` (or `/c W7AW G2`) + `Enter`. The top status bar switches to `CONNECTED -> W7AW · G4 (5400 bps)`.
@@ -381,7 +381,7 @@ Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
   - Roundtable & Bulletins: `/join <#GROUP>`, `/leave <#GROUP>`, `/groups`, `/say <#GROUP> <message>`, `/relay [on|off|last [#GROUP]]`, `/bulletin list`, `/bulletin send <#GROUP|QST> <title> | <text>`, `/bulletin file <#GROUP|QST> <path>`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`
   - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
-  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.115`, `/qsy 80m`, `/qsy 80m n`, `/qsy +5`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.145`, `/qsy 80m`, `/qsy 80m n`, `/qsy -3`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
   - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`
   - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
   - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)

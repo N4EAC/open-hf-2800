@@ -85,6 +85,32 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
+def parse_narrow_slots_arg(raw: str) -> tuple[tuple[float, ...], list[str]]:
+    """Parse ``--narrow-slots`` with the slot detector's rules (Rust ``parse_narrow_slots_arg``).
+
+    Returns the slots kept (250..2800 Hz, duplicates within 1 Hz dropped, at most 8) and the entries dropped,
+    so start-up can warn instead of losing a slot silently (or crashing on a non-numeric entry)."""
+    ns = raw.strip().lower()
+    if not ns:
+        return (), []
+    if ns in ("default", "auto", "4"):
+        return tuple(float(f) for f in DEFAULT_NARROW_SLOTS_HZ), []
+    kept: list[float] = []
+    dropped: list[str] = []
+    for tok in (t.strip() for t in ns.split(",")):
+        if not tok:
+            continue
+        try:
+            f = float(tok)
+        except ValueError:
+            f = math.nan
+        if math.isfinite(f) and 250.0 <= f <= 2800.0 and not any(abs(x - f) < 1.0 for x in kept) and len(kept) < 8:
+            kept.append(f)
+        else:
+            dropped.append(tok)
+    return tuple(kept), dropped
+
+
 def _parse_host_port(spec: str) -> tuple[str, int]:
     host, port_s = spec.rsplit(":", 1)
     return host, int(port_s)
@@ -363,6 +389,11 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--supervised", action="store_true", help="Emit OHF_READY handshake on stdout and exit cleanly when stdin closes")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
     p.add_argument("--tnc-data-port", type=int, default=8301, help="Pat/Winlink TNC data TCP port")
+    p.add_argument(
+        "--tnc-vara-version",
+        default="",
+        help="Optional advertised VARA HF version string for the TNC VERSION command (default: 4.9.3)",
+    )
     p.add_argument("--kiss-port", type=int, default=0, help="Optional KISS-over-TCP port for APRS/AX.25/BPQ32 (e.g. 8100; 0 to disable)")
     return p
 
@@ -468,11 +499,14 @@ def cli_daemon(argv: list[str] | None = None) -> int:
 
     narrow_slots: tuple[float, ...] | None = None
     if args.narrow_slots.strip():
-        ns = args.narrow_slots.strip().lower()
-        if ns in ("default", "auto", "4"):
-            narrow_slots = DEFAULT_NARROW_SLOTS_HZ
-        else:
-            narrow_slots = tuple(float(tok.strip()) for tok in ns.split(",") if tok.strip())
+        kept_slots, dropped_slots = parse_narrow_slots_arg(args.narrow_slots)
+        if dropped_slots:
+            print(
+                f"Warning: --narrow-slots ignored {', '.join(dropped_slots)} (each slot must be a number in "
+                f"250..2800 Hz, no duplicates, at most 8 slots); monitoring {list(kept_slots)} Hz",
+                file=sys.stderr,
+            )
+        narrow_slots = kept_slots or None
     manual_freq = args.freq_hz if args.freq_hz > 0.0 else None
 
     managed_rigctld = None
@@ -809,7 +843,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             api.file_receiver.on_event = _log_file_ev
 
         tnc = (
-            WinlinkTncShim(engine, host=args.host, ctrl_port=args.tnc_ctrl_port, data_port=args.tnc_data_port)
+            WinlinkTncShim(
+                engine,
+                host=args.host,
+                ctrl_port=args.tnc_ctrl_port,
+                data_port=args.tnc_data_port,
+                vara_version=args.tnc_vara_version,
+            )
             if args.tnc_ctrl_port > 0
             else None
         )
@@ -1064,7 +1104,7 @@ def cli_chat(argv: list[str] | None = None) -> int:
                     st = cli.get_status()
                     df = st.get("dial_freq_hz")
                     cur = f"{float(df) / 1e6:.4f} MHz" if df else "unknown"
-                    print(f"[QSY] Current dial: {cur}. Usage: /qsy <freq|band> (e.g. /qsy 14.115, /qsy 7088, /qsy 20m)")
+                    print(f"[QSY] Current dial: {cur}. Usage: /qsy <freq|band> (e.g. /qsy 14.145, /qsy 7088, /qsy 20m)")
                     continue
                 try:
                     hz = parse_freq_input_hz(arg)

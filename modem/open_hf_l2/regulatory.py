@@ -277,7 +277,7 @@ def evaluate_tx_policy(
                 allowed=False,
                 reason=(
                     f"Emission ({tx_kind}) blocked at {dial_hz / 1e6:.4f} MHz: "
-                    "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.320 MHz)."
+                    "50.000–50.100 MHz is CW-only (§ 97.305(c)); use 50.100–54.000 MHz (e.g. 50.330 MHz)."
                 ),
             )
         if 5_300_000.0 <= dial_hz <= 5_410_000.0 and not in_us_60m_channel(dial_hz, carrier_hz, gear_id):

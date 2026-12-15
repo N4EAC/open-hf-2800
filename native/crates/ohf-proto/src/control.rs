@@ -103,6 +103,13 @@ pub enum ControlCmd {
     SetNarrowOnly {
         enabled: bool,
     },
+    /// Enable, disable, or reconfigure live multi-slot 500 Hz RX monitoring without restarting.
+    SetNarrowSlots {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slots_hz: Option<Vec<f32>>,
+    },
     SetEnforceBandplan {
         enabled: bool,
     },
