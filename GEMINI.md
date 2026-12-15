@@ -455,6 +455,19 @@ Implemented on `fix/v0.5.2-auto-narrow-and-issue-url` off `main` (`915d574`):
     - `TrialReport` → `trial_report.yml`: `rig`, `path`, `metrics`, `notes` (also fixed dropped summary/version on Field Trial reports!)
 - **Tests & verification:** `github_issue_urls_match_actual_issue_template_field_ids_issue_72` (`ohf-app`, asserts exact query keys for all 3 `ReportKind`s unconditionally and also cross-checks against `.github/ISSUE_TEMPLATE/*.yml` `id:` definitions when running in a full checkout/CI), `sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70` (`ohf-gui`), and `cq_uses_narrow_gear_when_live_session_narrow_only_is_active_issue_70` (`ohf-tui`). Verified on `random`: `cargo test --workspace --release --locked` **347 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean. Rust-only changes (no Python files modified).
 
+### Claude's review of the #70 / #72 fixes (2026-12-15)
+
+Six findings, none blocking; all fixed in the working tree of `fix/v0.5.2-auto-narrow-and-issue-url`:
+
+1. **TUI heard-list log (`l` on Rapid QSO) still used `config.narrow_only`** for the ADIF submode, so after `/qsy 40m n` it logged OHF2800 while `/log` logged OHF500 (`ohf-tui/src/app.rs`). Now uses the live mode. Test: `heard_list_log_key_uses_live_narrow_submode_issue_70`.
+2. **A running Auto-CQ kept its start gear** after an auto-narrow preset switch, so every later CQ went out as e.g. G2 in a narrow session. New `AppState::narrow_auto_cq_gear_if_needed()` moves a wide Auto-CQ gear to N1 (with an AUTO-CQ chat line) on each `LinkStatus`, in `set_narrow_only_live`, and before each Auto-CQ fires; narrow gears are left alone when going back to Wide. Test: `running_auto_cq_moves_off_wide_gear_when_session_goes_narrow_issue_70`.
+3. **GUI gear round trip:** `sync_connect_gear_for_mode` saved the Wide-mode gear only when it was wide, so a manual N2 in Wide came back as the stale G2 after Wide → Narrow → Wide. It now saves whatever gear was selected on the Wide → Narrow transition. The existing test gained the round-trip cases.
+4. **Parity rule:** the "live `narrow_only`, else Setup's" check was in `ohf-tui` and inlined twice in `ohf-gui`. It is now `AppState::effective_narrow_only()` in `ohf-app`, used by `/cq`, `/autocq`, `/log`, the heard-list log, the GUI Chat & Files and Rapid QSO tabs and the GUI Setup tab.
+5. **Field Trial URL:** the template's `rig` field is "Transceiver, Power & Antenna", so the report form's band & power text now goes into `rig` as well as `path`. The issue #72 test asserts it.
+6. **The template `id:` cross-check never ran on `random`:** `build_on_random.sh` only synced `native/` and `profiles/`, so `tmpl_dir.is_dir()` was false and the check was skipped silently. The script now also syncs `.github/ISSUE_TEMPLATE/`. Verified: renaming `notes` to `session_notes` in `trial_report.yml` makes the test fail with "emits unknown query param 'notes'".
+
+Verified on `random`: workspace tests **349 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean. Undo-check: reverting each of fixes 1, 2, 3 and 5 makes its test fail for the expected reason.
+
 
 ## Ground rules that apply to all of the above
 

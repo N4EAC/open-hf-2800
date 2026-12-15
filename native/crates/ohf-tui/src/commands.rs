@@ -25,14 +25,6 @@ pub enum CommandOutcome {
     Silent,
 }
 
-/// Live session narrow-only status when connected, falling back to saved Setup config offline.
-fn effective_narrow_only(st: &ohf_app::AppState) -> bool {
-    st.link_status
-        .as_ref()
-        .map(|ls| ls.narrow_only)
-        .unwrap_or(st.config.narrow_only)
-}
-
 /// Parse a frequency argument supporting band names, absolute Hz/kHz/MHz, and
 /// relative `+kHz` / `-kHz` offsets against the current dial frequency.
 pub fn parse_qsy_or_offset_hz(arg: &str, current_freq_hz: Option<f64>) -> Option<f64> {
@@ -190,7 +182,7 @@ pub fn execute_input_line(
                 (
                     st.config.callsign.trim().to_ascii_uppercase(),
                     st.config.grid.trim().to_owned(),
-                    if effective_narrow_only(&st) {
+                    if st.effective_narrow_only() {
                         "N1".to_owned()
                     } else {
                         st.config.initial_gear.clone()
@@ -232,7 +224,7 @@ pub fn execute_input_line(
                             st.config.auto_cq_interval_sec.max(15),
                             st.config.auto_cq_timeout_min.max(1),
                             st.config.auto_cq_stop_on_reply,
-                            if effective_narrow_only(&st) {
+                            if st.effective_narrow_only() {
                                 "N1".to_owned()
                             } else {
                                 st.config.initial_gear.clone()
@@ -916,7 +908,7 @@ pub fn execute_input_line(
                             None
                         }
                     });
-                let sub = if effective_narrow_only(&st) {
+                let sub = if st.effective_narrow_only() {
                     "OHF500".to_owned()
                 } else {
                     "OHF2800".to_owned()

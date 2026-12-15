@@ -1039,11 +1039,7 @@ impl OhfGuiApp {
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
         let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat, narrow_only_now) = {
             let st = self.ctrl.state.lock().unwrap();
-            let narrow_only_now = st
-                .link_status
-                .as_ref()
-                .map(|s| s.narrow_only)
-                .unwrap_or(st.config.narrow_only);
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.keys().cloned().collect::<Vec<_>>(),
                 st.link_status.as_ref().map(|s| (s.state.clone(), s.peer.clone())),
@@ -1760,11 +1756,7 @@ impl OhfGuiApp {
                 Some(ls) => ls.narrow_only || !ls.narrow_slots_hz.is_empty(),
                 None => st.config.narrow_only || st.config.narrow_slots_enabled,
             };
-            let narrow_only_now = st
-                .link_status
-                .as_ref()
-                .map(|ls| ls.narrow_only)
-                .unwrap_or(st.config.narrow_only);
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.values().cloned().collect::<Vec<_>>(),
                 st.qso_feed.clone(),
@@ -2739,7 +2731,7 @@ impl OhfGuiApp {
                 st.link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.tx_hold).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.unattended).unwrap_or(false),
-                st.link_status.as_ref().map(|s| s.narrow_only).unwrap_or(st.config.narrow_only),
+                st.effective_narrow_only(),
                 st.link_status.as_ref().and_then(|s| s.tx_gain),
             )
         };
@@ -5397,11 +5389,14 @@ fn sync_connect_gear_for_mode(
     narrow_only: bool,
 ) {
     if narrow_only {
-        if !is_narrow_gear_id(connect_gear) {
+        if !*last_narrow_only {
+            // Remember the Wide-mode pick, even a manual narrow one (e.g. N2), for the way back.
             *last_wide_gear = connect_gear.clone();
+        }
+        if !is_narrow_gear_id(connect_gear) {
             *connect_gear = "N1".to_owned();
         }
-    } else if *last_narrow_only && is_narrow_gear_id(connect_gear) && !is_narrow_gear_id(last_wide_gear) {
+    } else if *last_narrow_only && is_narrow_gear_id(connect_gear) {
         *connect_gear = last_wide_gear.clone();
     }
     *last_narrow_only = narrow_only;
@@ -5888,6 +5883,20 @@ mod cat_ui_tests {
         gear = "N2".to_owned();
         sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
         assert_eq!(gear, "N2");
+
+        // ...including across a Wide -> Narrow -> Wide round trip: N2 comes back, not G2.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N2");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "N2");
+
+        // A wide pick made after that round trip is again restored after the next one.
+        gear = "G5".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N1");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "G5");
     }
 
     #[test]

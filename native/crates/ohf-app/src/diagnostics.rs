@@ -454,6 +454,12 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
         ),
         // .github/ISSUE_TEMPLATE/trial_report.yml: rig, path, metrics, os, notes
         ReportKind::TrialReport => {
+            // The template's `rig` field is "Transceiver, Power & Antenna", so the report form's
+            // "Band & power" text goes there too (not only into `path`, "Band, Path & Peer").
+            let trial_rig = match input.band_power.trim() {
+                "" => rig.trim().to_owned(),
+                bp => format!("{}, {bp}", rig.trim()),
+            };
             let notes = if summary.is_empty() {
                 ver.clone()
             } else {
@@ -462,7 +468,7 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
             format!(
                 "https://github.com/NT7S/open-hf-2800/issues/new?template={}&rig={}&path={}&metrics={}&notes={}",
                 percent_encode(tmpl),
-                percent_encode(rig.trim()),
+                percent_encode(&trial_rig),
                 percent_encode(input.band_power.trim()),
                 percent_encode(&tx_evm),
                 percent_encode(&notes),

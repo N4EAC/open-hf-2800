@@ -1039,6 +1039,11 @@ winlink_enabled = true
                     body_val.contains("ohf-gui%20"),
                     "TrialReport notes should include version context: {url}"
                 );
+                // `rig` is "Transceiver, Power & Antenna": the power must land there.
+                assert!(
+                    params["rig"].contains("IC-7300mk2") && params["rig"].contains("50W"),
+                    "TrialReport rig must carry power: {url}"
+                );
             }
 
             // In full repo checkouts (including CI), also cross-check every emitted parameter
@@ -1064,6 +1069,56 @@ winlink_enabled = true
                 }
             }
         }
+    }
+
+    #[test]
+    fn running_auto_cq_moves_off_wide_gear_when_session_goes_narrow_issue_70() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+        let status = |narrow_only: bool| -> LinkStatus {
+            serde_json::from_value(serde_json::json!({
+                "callsign": "NT7S", "state": "IDLE", "peer": null, "session_id": 0,
+                "tx_gear": "G2", "tx_bps": 1800,
+                "narrow_only": narrow_only, "narrow_locked": false, "unattended": false,
+                "regulatory_blocks": 0, "channel_busy": false, "ignore_busy": false,
+                "session_carrier_hz": 1500.0, "narrow_slots_hz": [],
+                "monitor_dgrams": false, "dial_freq_hz": 7_044_000.0, "rx_snr_db": null, "rx_evm_db": null,
+                "tx_check": { "state": "none", "reports": 0 },
+                "rx_cfo_hz": 0.0, "hum_freq_hz": 0.0, "delay_spread_ms": 0.0,
+                "doppler_coherence": 1.0, "tx_queue_bytes": 0, "pending_dgrams": 0,
+                "pending_beacons": 0, "heard_count": 0, "in_flight_seq": null,
+                "in_flight_rv": null, "frames_tx": 0, "frames_rx": 0, "harq_repairs_tx": 0,
+                "harq_repairs_rx": 0, "bytes_tx_app": 0, "bytes_rx_app": 0,
+                "bytes_tx_wire": 0, "id_due_in_sec": 580.0
+            }))
+            .unwrap()
+        };
+        let mut st = crate::state::AppState::new(ClientConfig::default(), None);
+        st.auto_cq.active = true;
+        st.auto_cq.gear = "G2".into();
+
+        // Still Wide: the operator's gear is kept.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(false))));
+        assert_eq!(st.auto_cq.gear, "G2");
+        assert!(!st.effective_narrow_only());
+
+        // Auto-narrow preset flips the live session narrow: Auto-CQ must not keep calling at G2.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(true))));
+        assert!(st.effective_narrow_only());
+        assert_eq!(st.auto_cq.gear, "N1");
+        assert!(st.chat.iter().any(|m| m.text.contains("Auto-CQ gear G2 -> N1")));
+
+        // Back to Wide: N1 is legal there too, so it is left alone.
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(false))));
+        assert_eq!(st.auto_cq.gear, "N1");
+
+        // An inactive Auto-CQ is never touched; offline falls back to Setup's narrow_only.
+        st.auto_cq.active = false;
+        st.auto_cq.gear = "G4".into();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(status(true))));
+        assert_eq!(st.auto_cq.gear, "G4");
+        st.link_status = None;
+        st.config.narrow_only = true;
+        assert!(st.effective_narrow_only());
     }
 
     #[test]
