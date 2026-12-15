@@ -354,9 +354,9 @@ power_note = "WARC band (no contests)"
 
   [[bands.calling]]
   label = "12m"
-  dial_hz = 24926000
+  dial_hz = 24942000
   mode = "wide"
-  note = "R2 12m calling (no clear 2.7 kHz slot: 24.915–24.925 is FT8/FT4, 24.925–24.929 ACDS)"
+  note = "R2 12m wide calling (all-modes above 24.931–24.940 ACDS, matches R1/RSGB/R3)"
 
 [[bands]]
 band = "10m"

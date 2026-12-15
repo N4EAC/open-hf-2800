@@ -1110,7 +1110,8 @@ mod tests {
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("60m ch3"), Some((5_357_000.0, CallingMode::Wide)));
         // US / R2 / unrestricted 17m and US / unrestricted 12m sit below FT8 and the ACDS subbands
-        // (18.105-18.110, 24.925-24.930 MHz). R2 12m has no clear 2.7 kHz data slot and stays at 24.926.
+        // (18.105-18.110, 24.925-24.930 MHz). Non-US regional profiles (uk-rsgb, iaru-r1, iaru-r2,
+        // iaru-r3) allow wide data in 24.931-24.990 MHz and share 24.942 MHz above 24.931-24.940 ACDS.
         for id in ["us-fcc", "iaru-r2", "unrestricted"] {
             let prof = builtin_profile(id).unwrap();
             assert_eq!(prof.resolve_calling_preset("17m"), Some((18_095_000.0, CallingMode::Wide)), "{id} 17m");
@@ -1118,6 +1119,10 @@ mod tests {
         for id in ["us-fcc", "unrestricted"] {
             let prof = builtin_profile(id).unwrap();
             assert_eq!(prof.resolve_calling_preset("12m"), Some((24_908_000.0, CallingMode::Wide)), "{id} 12m");
+        }
+        for id in ["uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(prof.resolve_calling_preset("12m"), Some((24_942_000.0, CallingMode::Wide)), "{id} 12m");
         }
         for id in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
             let prof = builtin_profile(id).unwrap();

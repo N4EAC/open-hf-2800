@@ -39,7 +39,7 @@
       "revision": "2026-12-15",
       "effective_date": "2026-01-01",
       "file": "iaru-r2.toml",
-      "sha256": "99b9999371704473a8f59c5cef23411108ddf854a7ff36a773599c42ee5a5dc9",
+      "sha256": "29867cb3a794c196b7b1dc870bcd5415b6e5f6b56d6cdadafacde79aaac7ac8d",
       "summary": "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
     },
     {
