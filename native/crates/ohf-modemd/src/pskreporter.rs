@@ -17,12 +17,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ohf_l2::callsign::is_anycast_dest;
+use ohf_l2::engine::NARROW_SNR_OFFSET_DB;
 use ohf_proto::amateur_band_for_freq_hz;
 use serde_json::Value as JsonValue;
 
 pub const DEFAULT_HOST: &str = "report.pskreporter.info";
 pub const DEFAULT_PORT: u16 = 4739;
-pub const DEFAULT_MODE: &str = "HF2800";
+pub const DEFAULT_MODE: &str = "OHF2800";
 
 /// IPFIX protocol version (RFC 5101).
 pub const IPFIX_VERSION: u16 = 0x000A;
@@ -496,7 +497,7 @@ pub fn clamp_snr_i8(snr_db: f64) -> i8 {
 pub fn filter_spot_json(
     spot: &JsonValue,
     local_callsign: &str,
-    mode: &str,
+    mode_override: &str,
     tx_active: bool,
     now_unix_secs: u32,
 ) -> Option<SpotCandidate> {
@@ -533,21 +534,37 @@ pub fn filter_spot_json(
         return None;
     }
 
+    let spot_mode = spot
+        .get("mode")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let is_narrow = spot_mode == "OHF500";
+
     let snr_db = spot
         .get("snr_db")
         .and_then(JsonValue::as_f64)
-        .map_or(0, clamp_snr_i8);
+        .map_or(0, |raw| {
+            let adjusted = if is_narrow {
+                raw - NARROW_SNR_OFFSET_DB
+            } else {
+                raw
+            };
+            clamp_snr_i8(adjusted)
+        });
     let sender_locator = spot
         .get("tx_grid")
         .and_then(JsonValue::as_str)
         .map(normalize_grid)
         .unwrap_or_default();
     let mode_clean = {
-        let t = mode.trim();
-        if t.is_empty() {
-            DEFAULT_MODE.to_owned()
+        let ov = mode_override.trim();
+        if !ov.is_empty() {
+            ov.to_owned()
+        } else if !spot_mode.is_empty() {
+            spot_mode.to_owned()
         } else {
-            t.to_owned()
+            DEFAULT_MODE.to_owned()
         }
     };
 
@@ -702,7 +719,7 @@ impl Default for PskReporterConfig {
             enabled: false,
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_PORT,
-            mode: DEFAULT_MODE.to_owned(),
+            mode: String::new(),
             receiver_callsign: String::new(),
             receiver_locator: String::new(),
             decoder_software: format!("open-hf-2800 {}", env!("CARGO_PKG_VERSION")),
@@ -744,13 +761,8 @@ impl PskReporterConfig {
         }
     }
 
-    fn effective_mode(&self) -> String {
-        let t = self.mode.trim();
-        if t.is_empty() {
-            DEFAULT_MODE.to_owned()
-        } else {
-            t.to_owned()
-        }
+    fn mode_override(&self) -> String {
+        self.mode.trim().to_owned()
     }
 }
 
@@ -821,9 +833,10 @@ pub fn format_startup_log(
     rig: &str,
 ) -> String {
     format!(
-        "[ohf-modemd] PSKReporter: started {}/{} -> {host}:{port} (mode {mode}, rig {})",
+        "[ohf-modemd] PSKReporter: started {}/{} -> {host}:{port} (mode {}, rig {})",
         shown_field(callsign, "(unset)"),
         shown_field(grid, "(unset)"),
+        shown_field(mode, "per-spot"),
         shown_field(rig, "(none)")
     )
 }
@@ -875,11 +888,12 @@ impl PskReporter {
 
         let host = cfg.effective_host();
         let port = cfg.effective_port();
-        let mode = cfg.effective_mode();
+        let mode = cfg.mode_override();
         let receiver = cfg.normalized_receiver();
         let include_hdr_only = cfg.include_hdr_only;
         let local_callsign = cfg.receiver_callsign.trim().to_ascii_uppercase();
-        let target_summary = format!("{host}:{port} ({mode})");
+        let mode_label = shown_field(&mode, "per-spot");
+        let target_summary = format!("{host}:{port} ({mode_label})");
 
         if receiver.callsign.is_empty() || receiver.locator.is_empty() {
             println!(
@@ -1100,7 +1114,7 @@ pub(crate) mod tests_support {
             enabled: true,
             host: "127.0.0.1".into(),
             port: 14739,
-            mode: "HF2800".into(),
+            mode: String::new(),
             receiver_callsign: "K5PO".into(),
             receiver_locator: "EM12ab".into(),
             decoder_software: "open-hf-2800 test".into(),
@@ -1141,7 +1155,7 @@ mod tests {
             callsign: call.into(),
             freq_hz,
             snr_db,
-            mode: "HF2800".into(),
+            mode: "OHF2800".into(),
             locator: locator.into(),
             info_source: INFO_SOURCE_AUTOMATIC,
             flow_start_secs: ts,
@@ -1225,7 +1239,7 @@ mod tests {
                 callsign: "KB1MBX".into(),
                 freq_hz: 10_368_100_000, // > u32::MAX (10 GHz) to verify 5-byte frequency
                 snr_db: 15,
-                mode: "HF2800".into(),
+                mode: "OHF2800".into(),
                 locator: String::new(),
                 info_source: 1,
                 flow_start_secs: 1_200_960_104, // 0x47953268
@@ -1293,11 +1307,11 @@ mod tests {
             0x04, b'F', b'N', b'4', b'2',
             0x01,
             0x47, 0x95, 0x32, 0x54,
-            // Record 2: KB1MBX, 10368100000 (0x0269FCA6A0), +15 (0x0F), "HF2800", "", 1, 0x47953268
+            // Record 2: KB1MBX, 10368100000 (0x0269FCA6A0), +15 (0x0F), "OHF2800", "", 1, 0x47953268
             0x06, b'K', b'B', b'1', b'M', b'B', b'X',
             0x02, 0x69, 0xFC, 0xA6, 0xA0,
             15u8,
-            0x06, b'H', b'F', b'2', b'8', b'0', b'0',
+            0x07, b'O', b'H', b'F', b'2', b'8', b'0', b'0',
             0x00,
             0x01,
             0x47, 0x95, 0x32, 0x68,
@@ -1450,39 +1464,84 @@ mod tests {
             "snr_db": 11.6,
             "tx_grid": "cn85ab",
         });
-        let cand = filter_spot_json(&ok_spot, "K5PO-1", "HF2800", false, 1_700_000_000).unwrap();
+        let cand = filter_spot_json(&ok_spot, "K5PO-1", "", false, 1_700_000_000).unwrap();
         assert_eq!(cand.sender_callsign, "NT7S-7");
         assert_eq!(cand.base_callsign, "NT7S");
         assert_eq!(cand.rf_freq_hz, 14_116_500);
         assert_eq!(cand.band, "20m");
         assert_eq!(cand.snr_db, 12);
+        assert_eq!(cand.mode, "OHF2800");
         assert_eq!(cand.sender_locator, "CN85ab");
 
         // Self-spot gates (exact, SSID variants, rx_call match)
         for self_src in ["K5PO", "K5PO-0", "K5PO-7", "k5po-1"] {
             let s = json!({ "rx_call": "K5PO", "src": self_src, "rf_freq_hz": 14_116_500.0, "snr_db": 5.0 });
-            assert!(filter_spot_json(&s, "K5PO", "HF2800", false, 100).is_none(), "self-spot {self_src} must be dropped");
+            assert!(filter_spot_json(&s, "K5PO", "", false, 100).is_none(), "self-spot {self_src} must be dropped");
         }
 
         // TX active gate
-        assert!(filter_spot_json(&ok_spot, "K5PO", "HF2800", true, 100).is_none());
+        assert!(filter_spot_json(&ok_spot, "K5PO", "", true, 100).is_none());
 
         // Null / missing / zero / negative frequency gates
         for bad_freq in [JsonValue::Null, json!(0.0), json!(-14_116_500.0), json!("14116500")] {
             let s = json!({ "rx_call": "K5PO", "src": "NT7S", "rf_freq_hz": bad_freq, "snr_db": 5.0 });
-            assert!(filter_spot_json(&s, "K5PO", "HF2800", false, 100).is_none());
+            assert!(filter_spot_json(&s, "K5PO", "", false, 100).is_none());
         }
 
         // Talkgroup / broadcast / malformed SSID gates
         for bad_src in ["CQ", "#PNWNET", "NT7S-16", "NT7S-AB", "12345", "NOPE"] {
             let s = json!({ "rx_call": "K5PO", "src": bad_src, "rf_freq_hz": 14_116_500.0, "snr_db": 5.0 });
-            assert!(filter_spot_json(&s, "K5PO", "HF2800", false, 100).is_none(), "bad src {bad_src}");
+            assert!(filter_spot_json(&s, "K5PO", "", false, 100).is_none(), "bad src {bad_src}");
         }
 
         // SNR clamping
         assert_eq!(clamp_snr_i8(-200.0), -128);
         assert_eq!(clamp_snr_i8(200.0), 127);
         assert_eq!(clamp_snr_i8(f64::NAN), 0);
+    }
+
+    #[test]
+    fn filter_spot_json_uses_per_spot_mode_and_narrow_snr_reference_bandwidth() {
+        let base_spot = |mode: Option<&str>, snr_db: f64| {
+            let mut obj = json!({
+                "rx_call": "K5PO",
+                "src": "NT7S",
+                "rf_freq_hz": 14_116_500.0,
+                "snr_db": snr_db,
+            });
+            if let Some(m) = mode {
+                obj["mode"] = json!(m);
+            }
+            obj
+        };
+
+        // Narrow spot (OHF500): reports OHF500 and subtracts NARROW_SNR_OFFSET_DB (10.0 - 7.8 = 2.2 -> 2)
+        let narrow = filter_spot_json(&base_spot(Some("OHF500"), 10.0), "K5PO", "", false, 1_700_000_000).unwrap();
+        assert_eq!(narrow.mode, "OHF500");
+        assert_eq!(narrow.snr_db, 2);
+
+        // Wide spot (OHF2800): reports OHF2800 and leaves SNR unchanged (10.0 -> 10)
+        let wide = filter_spot_json(&base_spot(Some("OHF2800"), 10.0), "K5PO", "", false, 1_700_000_000).unwrap();
+        assert_eq!(wide.mode, "OHF2800");
+        assert_eq!(wide.snr_db, 10);
+
+        // Spot without mode (missing or empty): falls back to OHF2800
+        let missing = filter_spot_json(&base_spot(None, 10.0), "K5PO", "", false, 1_700_000_000).unwrap();
+        assert_eq!(missing.mode, "OHF2800");
+        assert_eq!(missing.snr_db, 10);
+        let empty = filter_spot_json(&base_spot(Some("  "), 10.0), "K5PO", "", false, 1_700_000_000).unwrap();
+        assert_eq!(empty.mode, "OHF2800");
+        assert_eq!(empty.snr_db, 10);
+
+        // Explicit mode override replaces reported mode, but narrow SNR adjustment still uses spot's own mode
+        let overridden = filter_spot_json(&base_spot(Some("OHF500"), 10.0), "K5PO", "OHF2800", false, 1_700_000_000).unwrap();
+        assert_eq!(overridden.mode, "OHF2800");
+        assert_eq!(overridden.snr_db, 2);
+
+        // Very low narrow SNR still clamps cleanly to i8::MIN (-128)
+        let clamped = filter_spot_json(&base_spot(Some("OHF500"), -125.0), "K5PO", "", false, 1_700_000_000).unwrap();
+        assert_eq!(clamped.mode, "OHF500");
+        assert_eq!(clamped.snr_db, i8::MIN);
     }
 
     #[test]
@@ -1503,9 +1562,9 @@ mod tests {
         };
 
         // Multiple hears before flush: keep best SNR, preserve grid, dedupe SSIDs on same base call
-        assert!(deduper.submit(make("NT7S", 14_116_500, 4, "CN85", "HF2800"), Duration::from_secs(10)));
-        assert!(deduper.submit(make("NT7S-7", 14_116_500, 11, "", "HF2800"), Duration::from_secs(20)));
-        assert!(deduper.submit(make("NT7S", 14_116_500, 2, "", "HF2800"), Duration::from_secs(30)));
+        assert!(deduper.submit(make("NT7S", 14_116_500, 4, "CN85", "OHF2800"), Duration::from_secs(10)));
+        assert!(deduper.submit(make("NT7S-7", 14_116_500, 11, "", "OHF2800"), Duration::from_secs(20)));
+        assert!(deduper.submit(make("NT7S", 14_116_500, 2, "", "OHF2800"), Duration::from_secs(30)));
         assert_eq!(deduper.pending_len(), 1);
         let snap = deduper.pending_snapshot();
         assert_eq!(snap[0].1.snr_db, 11);
@@ -1518,25 +1577,25 @@ mod tests {
         assert_eq!(deduper.pending_len(), 0);
 
         // Within 5 minutes: dropped even if frequency changed significantly
-        assert!(!deduper.submit(make("NT7S", 14_125_000, 15, "", "HF2800"), t_flush + Duration::from_secs(299)));
+        assert!(!deduper.submit(make("NT7S", 14_125_000, 15, "", "OHF2800"), t_flush + Duration::from_secs(299)));
 
         // Different band (40m) for same callsign: allowed immediately!
-        assert!(deduper.submit(make("NT7S", 7_105_000, 6, "", "HF2800"), t_flush + Duration::from_secs(60)));
+        assert!(deduper.submit(make("NT7S", 7_105_000, 6, "", "OHF2800"), t_flush + Duration::from_secs(60)));
         assert_eq!(deduper.pending_len(), 1);
 
         // After 5 minutes on 20m with UNCHANGED freq & mode: suppressed until 1 hour
-        assert!(!deduper.submit(make("NT7S", 14_116_600, 12, "", "HF2800"), t_flush + Duration::from_secs(300)));
-        assert!(!deduper.submit(make("NT7S", 14_116_500, 12, "", "HF2800"), t_flush + Duration::from_secs(3599)));
+        assert!(!deduper.submit(make("NT7S", 14_116_600, 12, "", "OHF2800"), t_flush + Duration::from_secs(300)));
+        assert!(!deduper.submit(make("NT7S", 14_116_500, 12, "", "OHF2800"), t_flush + Duration::from_secs(3599)));
 
         // After 5 minutes on 20m with CHANGED frequency (>= 500 Hz): accepted
-        assert!(deduper.submit(make("NT7S", 14_118_000, 9, "", "HF2800"), t_flush + Duration::from_secs(300)));
+        assert!(deduper.submit(make("NT7S", 14_118_000, 9, "", "OHF2800"), t_flush + Duration::from_secs(300)));
         let snap2 = deduper.pending_snapshot();
         let sent2: Vec<_> = snap2.iter().map(|(k, r)| (k.clone(), r.freq_hz, r.mode.clone())).collect();
         deduper.mark_sent(&sent2, t_flush + Duration::from_secs(305));
 
         // After 1 hour with UNCHANGED freq & mode: accepted again
         assert!(deduper.submit(
-            make("NT7S", 14_118_000, 7, "", "HF2800"),
+            make("NT7S", 14_118_000, 7, "", "OHF2800"),
             t_flush + Duration::from_secs(305 + 3600)
         ));
     }
@@ -1577,7 +1636,7 @@ mod tests {
             enabled: true,
             host: "127.0.0.1".into(),
             port: 14739,
-            mode: "HF2800".into(),
+            mode: String::new(),
             receiver_callsign: "K5PO".into(),
             receiver_locator: "EM12ab".into(),
             decoder_software: "open-hf-2800 test".into(),
@@ -1671,12 +1730,12 @@ mod tests {
     #[test]
     fn startup_and_flush_log_lines_name_the_target_and_spot_count() {
         assert_eq!(
-            format_startup_log("K5PO", "EM26vl", "report.pskreporter.info", 4739, "HF2800", "Flex 6400"),
-            "[ohf-modemd] PSKReporter: started K5PO/EM26vl -> report.pskreporter.info:4739 (mode HF2800, rig Flex 6400)"
+            format_startup_log("K5PO", "EM26vl", "report.pskreporter.info", 4739, "", "Flex 6400"),
+            "[ohf-modemd] PSKReporter: started K5PO/EM26vl -> report.pskreporter.info:4739 (mode per-spot, rig Flex 6400)"
         );
         assert_eq!(
-            format_startup_log("  ", "", "127.0.0.1", 14739, "HF2800", ""),
-            "[ohf-modemd] PSKReporter: started (unset)/(unset) -> 127.0.0.1:14739 (mode HF2800, rig (none))"
+            format_startup_log("  ", "", "127.0.0.1", 14739, "OHF2800", ""),
+            "[ohf-modemd] PSKReporter: started (unset)/(unset) -> 127.0.0.1:14739 (mode OHF2800, rig (none))"
         );
         assert_eq!(
             format_flush_log("report.pskreporter.info", 4739, 0),

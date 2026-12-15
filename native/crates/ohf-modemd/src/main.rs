@@ -228,7 +228,8 @@ struct Cli {
     pskreporter_host: String,
     #[arg(long, default_value_t = crate::pskreporter::DEFAULT_PORT)]
     pskreporter_port: u16,
-    #[arg(long, default_value = crate::pskreporter::DEFAULT_MODE)]
+    /// Optional PSKReporter mode override (overrides per-spot OHF2800/OHF500 mode when set).
+    #[arg(long, default_value = "")]
     pskreporter_mode: String,
     #[arg(long, default_value = "")]
     pskreporter_antenna: String,
@@ -1410,7 +1411,7 @@ mod tests {
         assert!(!default_cli.no_pskreporter);
         assert_eq!(default_cli.pskreporter_host, "report.pskreporter.info");
         assert_eq!(default_cli.pskreporter_port, 4739);
-        assert_eq!(default_cli.pskreporter_mode, "HF2800");
+        assert_eq!(default_cli.pskreporter_mode, "");
         assert!(default_cli.pskreporter_antenna.is_empty());
         assert!(default_cli.pskreporter_rig.is_empty());
         assert!(!default_cli.pskreporter_include_hdr_only);
@@ -1423,7 +1424,7 @@ mod tests {
             "--pskreporter-port",
             "14739",
             "--pskreporter-mode",
-            "HF2800",
+            "OHF2800",
             "--pskreporter-antenna",
             "EFHW 40-10",
             "--pskreporter-rig",
@@ -1434,6 +1435,7 @@ mod tests {
         assert!(on_cli.pskreporter && !on_cli.no_pskreporter);
         assert_eq!(on_cli.pskreporter_host, "127.0.0.1");
         assert_eq!(on_cli.pskreporter_port, 14739);
+        assert_eq!(on_cli.pskreporter_mode, "OHF2800");
         assert_eq!(on_cli.pskreporter_antenna, "EFHW 40-10");
         assert_eq!(on_cli.pskreporter_rig, "Flex 6400");
         assert!(on_cli.pskreporter_include_hdr_only);

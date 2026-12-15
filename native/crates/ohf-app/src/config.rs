@@ -362,7 +362,7 @@ fn default_bandplan_profile_id() -> String {
 
 pub const DEFAULT_PSKREPORTER_HOST: &str = "report.pskreporter.info";
 pub const DEFAULT_PSKREPORTER_PORT: u16 = 4739;
-pub const DEFAULT_PSKREPORTER_MODE: &str = "HF2800";
+pub const DEFAULT_PSKREPORTER_MODE: &str = "";
 
 fn default_pskreporter_host() -> String {
     DEFAULT_PSKREPORTER_HOST.to_owned()
@@ -578,14 +578,9 @@ impl ClientConfig {
         }
     }
 
-    /// Effective PSKReporter mode string (defaults to `"HF2800"`).
+    /// Effective PSKReporter mode override (empty = per-spot mode, `OHF2800`/`OHF500`).
     pub fn effective_pskreporter_mode(&self) -> &str {
-        let m = self.pskreporter_mode.trim();
-        if !m.is_empty() {
-            m
-        } else {
-            DEFAULT_PSKREPORTER_MODE
-        }
+        self.pskreporter_mode.trim()
     }
 
     /// Auto-expire for pending TX in seconds, or `None` = never. Zero, negative and non-finite values count as never.
@@ -816,7 +811,7 @@ mod tests {
         assert!(!cfg.pskreporter_enabled, "PSKReporter must default to off");
         assert_eq!(cfg.pskreporter_host, "report.pskreporter.info");
         assert_eq!(cfg.pskreporter_port, 4739);
-        assert_eq!(cfg.pskreporter_mode, "HF2800");
+        assert_eq!(cfg.pskreporter_mode, "");
         assert!(!cfg.pskreporter_include_hdr_only);
         assert_eq!(cfg.effective_pskreporter_antenna(), "");
         // Default model numbers are the Flex preset, but VOX with managed rigctld off is not a selection.
@@ -848,7 +843,7 @@ mod tests {
         assert_eq!(old.effective_pskreporter_rig(), "IC-7300");
         assert_eq!(old.effective_pskreporter_host(), "report.pskreporter.info");
         assert_eq!(old.effective_pskreporter_port(), 4739);
-        assert_eq!(old.effective_pskreporter_mode(), "HF2800");
+        assert_eq!(old.effective_pskreporter_mode(), "");
 
         // Explicit pskreporter_antenna / pskreporter_rig override QSL values
         let mut custom = old;
