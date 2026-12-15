@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after implementing Issue #63 (Linux PipeWire / WirePlumber device selection + persistent TX output stream for `pavucontrol`) on `feat/v0.5.2-pipewire-audio`.
+Last updated 2026-12-15, after Claude's review of Issue #67 (VarAC VARA-HF TNC compatibility: default `VERSION` 4.9.3 + `--tnc-vara-version` / `tnc_vara_version` override + `CQFRAME` TX/RX over `StreamId::RawCq`) on `feat/v0.5.2-varac-tnc-support`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -439,6 +439,18 @@ Implemented on `feat/v0.5.2-pipewire-audio` off `main` (`45f2692`):
 - **TUI parity (`ohf-tui/src/app.rs`, `ohf-tui/src/ui.rs`):** Setup `AudioIn`/`AudioOut` now display `ohf_app::audio_select::audio_selection_text()` and cycle `Default` + `stable_id_in()` matching `ohf-gui`.
 - **Rust-only note:** PipeWire node enumeration and persistent TX output stream apply to native `ohf-rig` / `ohf-modemd`; the Python reference daemon (`sounddevice`) is unchanged.
 - **Verification:** workspace tests (`--release --locked`) and clippy (`--all-targets --locked -D warnings`) pass on `random`; live `ohf-modemd` verified on `ghostwheel` (PipeWire + WirePlumber + `pactl`): `--list-audio-json` prepends PipeWire nodes, idle daemon holds persistent Playback (`HDMI1`, non-default sink) + Recording streams in `pactl`, SIGTERM exits cleanly in ~400 ms, and missing PipeWire nodes fail with `DeviceNotFound`.
+
+## Issue #67 — VarAC VARA-HF TNC compatibility (`feat/v0.5.2-varac-tnc-support`)
+
+Implemented in both Rust (`ohf-modemd`, `ohf-app`) and Python (`winlink_shim.py`, `cli.py`) off `main` (`915d574`):
+- **Default advertised VARA HF version bumped from `4.8.0` to `4.9.3`** (`DEFAULT_TNC_VARA_VERSION = "4.9.3"`, satisfying VarAC's `>= 4.8.8` gate), with an optional override via `--tnc-vara-version` (CLI) and `tnc_vara_version` (`client.toml`, passed by `supervisor.rs` when `winlink_enabled` and non-empty). `format_vara_version_reply()` strips CR/LF and control characters to prevent TNC line injection.
+- **`CQFRAME <Source> [<BW>]` TX & RX wired over `StreamId::RawCq` (`0`):**
+  - TX validates `<Source>` (2–15 ASCII callsign chars including VarAC `-B`/`-N`/`/` suffixes) and `<BW>` (`500`/`2300`/`2750`, defaulting to `bw_mode` if omitted), rejects `CQFRAME` while `CONNECTING`/`CONNECTED`, and queues a broadcast `"CQ"` datagram carrying `"CQFRAME <SRC> <BW>"` (inheriting LBT BUSY, regulatory checks, TX Hold, and TOT).
+  - RX chains `on_dgram_rx_meta` in `WinlinkTncShim`, validates `"CQFRAME <SRC> <BW>"`, filters self-echo, and emits `SN <snr>` + `CQFRAME <SRC> <BW>` on port `:8300` while `listen_enabled && IDLE` (suppressed on `LISTEN OFF` or while connected).
+- **Tests:** `winlink::tests::vara_version_override_and_cqframe_tx_rx_over_air_issue_67`, `supervisor::tests::tnc_vara_version_flag_omitted_when_blank_and_passed_when_set`, and `modem/tests/test_issue67_varac_tnc.py`.
+
+Claude's review (2026-12-15) found one issue, fixed in Rust and Python with regression tests (each checked by undoing its fix):
+- **The CQFRAME source callsign was trusted on both ends (important).** TX accepted any valid-looking `<Source>`, so the modem broadcast a CQ in another station's name under its own header; RX reported the callsign written in the payload without comparing it with the frame's sender. A mismatch (VarAC set to `NT7S` while the modem runs as `NT7S-1` is fine, but VarAC set to another call is not) produced CQs nobody could answer. New `cq_base_call()` (Rust and Python) drops `-SSID`/`-B`/`-N` and `/` prefixes or suffixes (`VE3/W1AW/P` -> `W1AW`). TX now answers `WRONG` unless the base call of `<Source>` matches the station's own callsign (`local_callsign()`, which MYCALL sets); RX drops a CQFRAME whose base call differs from the frame's `src`. MYCALL aliases with a different base call are not accepted as CQFRAME sources. Tests: the CQFRAME asserts in the Rust command-table test, the spoofed-CQ step in `vara_version_override_and_cqframe_tx_rx_over_air_issue_67`, and the matching steps in `test_issue67_varac_tnc.py`.
 
 
 ## Ground rules that apply to all of the above

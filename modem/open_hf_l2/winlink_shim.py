@@ -32,6 +32,84 @@ from .link_engine import LinkBusyError, OpenHFLinkEngine
 #: Longest accepted VARA control-port command line (shared with Rust `MAX_TNC_CTRL_LINE_BYTES` in winlink.rs).
 MAX_TNC_CTRL_LINE_BYTES = 4096
 
+#: Default advertised VARA HF version string (must be >= 4.8.8 for VarAC; matches VARA HF 4.9.3).
+DEFAULT_TNC_VARA_VERSION = "4.9.3"
+
+#: Valid VARA HF bandwidth parameters for CQFRAME.
+VALID_VARA_BWS = (500, 2300, 2750)
+
+
+def format_vara_version_reply(raw: str = "") -> str:
+    """Format the TNC `VERSION` reply from an optional override, stripping CR/LF/control chars."""
+    first_line = (raw or "").splitlines()[0] if (raw or "").splitlines() else ""
+    clean = "".join(ch for ch in first_line if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not clean:
+        return f"VERSION VARA HF {DEFAULT_TNC_VARA_VERSION} (open-hf-2800)"
+    body = clean[8:].strip() if clean.upper().startswith("VERSION ") else clean
+    if not body:
+        return f"VERSION VARA HF {DEFAULT_TNC_VARA_VERSION} (open-hf-2800)"
+    if body.upper().startswith("VARA "):
+        return f"VERSION {body}"
+    return f"VERSION VARA HF {body} (open-hf-2800)"
+
+
+def _is_valid_cqframe_call(s: str) -> bool:
+    if not (2 <= len(s) <= 15) or not s[0].isascii() or not s[0].isalnum():
+        return False
+    has_alpha = False
+    has_digit = False
+    for ch in s:
+        if "A" <= ch <= "Z":
+            has_alpha = True
+        elif "0" <= ch <= "9":
+            has_digit = True
+        elif ch in ("-", "/"):
+            pass
+        else:
+            return False
+    return has_alpha and has_digit
+
+
+def parse_cqframe_args(parts: list[str], default_bw: int) -> tuple[str, int] | None:
+    """Parse `CQFRAME <Source> [<BW>]` tokens (VARA HF bandwidths: 500, 2300, 2750)."""
+    if len(parts) < 2 or len(parts) > 3:
+        return None
+    src = parts[1].strip().upper()
+    if not _is_valid_cqframe_call(src):
+        return None
+    if len(parts) == 3:
+        try:
+            bw = int(parts[2].strip())
+        except ValueError:
+            return None
+        if bw not in VALID_VARA_BWS:
+            return None
+    else:
+        bw = default_bw if default_bw in VALID_VARA_BWS else 500
+    return (src, bw)
+
+
+def cq_base_call(call: str) -> str:
+    """Base callsign for comparing a CQFRAME source with a station (Rust ``cq_base_call``).
+
+    Drops a ``-SSID``/``-B``/``-N`` suffix and any ``/`` prefix or suffix (``VE3/W1AW/P`` -> ``W1AW``),
+    keeping the longest part that has a letter and a digit."""
+    head = call.strip().split("-")[0]
+    parts = [p for p in head.split("/") if any(c.isalpha() for c in p) and any(c.isdigit() for c in p)]
+    return (max(parts, key=len) if parts else head).upper()
+
+
+def parse_cqframe_payload(payload: bytes) -> tuple[str, int] | None:
+    """Parse an over-the-air `StreamID.RAW_CQ` datagram carrying `CQFRAME <Source> <BW>`."""
+    try:
+        text = payload.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    parts = text.split()
+    if len(parts) != 3 or parts[0].upper() != "CQFRAME":
+        return None
+    return parse_cqframe_args(parts, 500)
+
 #: Inbound scan-hold PENDING/CANCELPENDING timing constants (shared with Rust winlink.rs).
 RX_PENDING_ORPHAN_GRACE_SEC = 1.5
 RX_PENDING_MAX_HOLD_SEC = 15.0
@@ -49,6 +127,7 @@ class WinlinkTncShim:
         host: str = "127.0.0.1",
         ctrl_port: int = 8300,
         data_port: int = 8301,
+        vara_version: str = "",
     ) -> None:
         self.engine = engine
         if "winlink" not in self.engine.capabilities:
@@ -57,6 +136,7 @@ class WinlinkTncShim:
         self.ctrl_port = int(ctrl_port)
         self.data_port = int(data_port)
         self.bw_mode: int = 500 if engine.narrow_only else 2750
+        self._vara_version_reply: str = format_vara_version_reply(vara_version)
         self.listen_enabled: bool = True
         self.compression_enabled: bool = True
         self.registered_calls: list[str] = [engine.local_addr.format()]
@@ -87,6 +167,7 @@ class WinlinkTncShim:
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_ptt_change = engine.on_ptt_change
+        self._prev_on_dgram_rx_meta = engine.on_dgram_rx_meta
         self._prev_on_dgram_ack = engine.on_dgram_ack
         self._prev_on_rx_burst_done = engine.on_rx_burst_done
 
@@ -94,6 +175,7 @@ class WinlinkTncShim:
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_ptt_change = self._on_ptt_change
+        engine.on_dgram_rx_meta = self._on_dgram_rx_meta
         engine.on_dgram_ack = self._on_dgram_ack
         engine.on_rx_burst_done = self._on_rx_burst_done
 
@@ -249,6 +331,29 @@ class WinlinkTncShim:
                 self._send_ctrl_line("PONG 0.0")
         if self._prev_on_dgram_ack is not None:
             self._prev_on_dgram_ack(ack)
+
+    def _on_dgram_rx_meta(self, meta: dict) -> None:
+        if int(meta.get("stream_id", -1)) == int(StreamID.RAW_CQ):
+            payload = meta.get("payload", b"")
+            if isinstance(payload, (bytes, bytearray)):
+                parsed = parse_cqframe_payload(bytes(payload))
+                if parsed is not None:
+                    cq_src, cq_bw = parsed
+                    src_hdr = str(meta.get("src", "")).upper()
+                    local = self.engine.local_addr.format().upper()
+                    # The CQ must name the station that sent it (never a callsign that is not on the air).
+                    if src_hdr != local and cq_base_call(cq_src) == cq_base_call(src_hdr):
+                        snr_r = round(float(meta.get("snr_db", 0.0)), 1)
+                        emit = False
+                        with self._lock:
+                            if self.listen_enabled and self._last_state == "IDLE":
+                                self._last_snr_sent = snr_r
+                                emit = True
+                        if emit:
+                            self._send_ctrl_line(f"SN {snr_r:.1f}")
+                            self._send_ctrl_line(f"CQFRAME {cq_src} {cq_bw}")
+        if self._prev_on_dgram_rx_meta is not None:
+            self._prev_on_dgram_rx_meta(meta)
 
     def _on_ptt_change(self, on: bool) -> None:
         self._send_ctrl_line("PTT ON" if on else "PTT OFF")
@@ -449,7 +554,7 @@ class WinlinkTncShim:
             self.registered_calls = updated
             return ("OK", None)
         if cmd == "VERSION":
-            return ("VERSION VARA HF 4.8.0 (open-hf-2800)", None)
+            return (self._vara_version_reply, None)
         if cmd == "REGISTERED":
             return (f"REGISTERED {self.engine.local_addr.format()}", None)
         if cmd == "LISTEN":
@@ -497,7 +602,29 @@ class WinlinkTncShim:
                 self.engine.set_cw_id_enabled(False)
                 return ("OK", None)
             return ("WRONG", None)
-        if cmd in ("CHAT", "PUBLIC", "WINLINK", "P2P", "TUNE", "CQFRAME"):
+        if cmd == "CQFRAME":
+            if self.engine.state in ("CONNECTING", "CONNECTED"):
+                return ("WRONG", None)
+            parsed = parse_cqframe_args(parts, self.bw_mode)
+            if parsed is None:
+                return ("WRONG", None)
+            cq_src, cq_bw = parsed
+            # Only this station's own callsign (as set by MYCALL) may be advertised: the frame goes out
+            # under our header, so another call would be a CQ nobody can answer.
+            if cq_base_call(cq_src) != cq_base_call(self.engine.local_addr.format()):
+                return ("WRONG", None)
+            payload = f"CQFRAME {cq_src} {cq_bw}".encode("ascii")
+            try:
+                self.engine.send_datagram(
+                    "CQ",
+                    payload,
+                    stream_id=int(StreamID.RAW_CQ),
+                    ack_req=False,
+                )
+            except (ValueError, RuntimeError):
+                return ("WRONG", None)
+            return ("OK", None)
+        if cmd in ("CHAT", "PUBLIC", "WINLINK", "P2P", "TUNE"):
             return ("OK", None)
         if cmd == "BW500":
             self.bw_mode = 500

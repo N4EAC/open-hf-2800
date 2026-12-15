@@ -15,6 +15,7 @@ use ohf_proto::StreamId;
 
 struct WinlinkState {
     bw_mode: u16,
+    vara_version_reply: String,
     listen_enabled: bool,
     compression_enabled: bool,
     last_buffer_sent: Option<u64>,
@@ -53,6 +54,103 @@ const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Longest accepted VARA control-port command line (shared with Python `MAX_TNC_CTRL_LINE_BYTES`).
 pub const MAX_TNC_CTRL_LINE_BYTES: usize = 4096;
 
+/// Default advertised VARA HF version string (must be >= 4.8.8 for VarAC; matches VARA HF 4.9.3).
+pub const DEFAULT_TNC_VARA_VERSION: &str = "4.9.3";
+
+/// Format the `VERSION` TNC reply from an optional user override (e.g. `"4.9.3"` or `"VARA HF 4.9.3"`).
+///
+/// Strips CR/LF and control characters so a malformed config entry cannot inject extra TNC lines.
+pub fn format_vara_version_reply(raw: &str) -> String {
+    let first_line = raw.split(['\r', '\n']).next().unwrap_or("");
+    let clean: String = first_line
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return format!("VERSION VARA HF {DEFAULT_TNC_VARA_VERSION} (open-hf-2800)");
+    }
+    let body = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("VERSION ") {
+        trimmed[8..].trim()
+    } else {
+        trimmed
+    };
+    if body.is_empty() {
+        return format!("VERSION VARA HF {DEFAULT_TNC_VARA_VERSION} (open-hf-2800)");
+    }
+    if body.len() >= 5 && body[..5].eq_ignore_ascii_case("VARA ") {
+        format!("VERSION {body}")
+    } else {
+        format!("VERSION VARA HF {body} (open-hf-2800)")
+    }
+}
+
+fn is_valid_cqframe_call(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if !(2..=15).contains(&bytes.len()) || !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' => has_alpha = true,
+            b'0'..=b'9' => has_digit = true,
+            b'-' | b'/' => {}
+            _ => return false,
+        }
+    }
+    has_alpha && has_digit
+}
+
+fn is_valid_vara_bw(bw: u16) -> bool {
+    matches!(bw, 500 | 2300 | 2750)
+}
+
+/// Parse `CQFRAME <Source> [<BW>]` tokens (VARA HF bandwidths: 500, 2300, 2750).
+pub fn parse_cqframe_args(parts: &[&str], default_bw: u16) -> Option<(String, u16)> {
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let src = parts[1].trim().to_ascii_uppercase();
+    if !is_valid_cqframe_call(&src) {
+        return None;
+    }
+    let bw = if let Some(bw_s) = parts.get(2) {
+        let parsed = bw_s.trim().parse::<u16>().ok()?;
+        if !is_valid_vara_bw(parsed) {
+            return None;
+        }
+        parsed
+    } else if is_valid_vara_bw(default_bw) {
+        default_bw
+    } else {
+        500
+    };
+    Some((src, bw))
+}
+
+/// Base callsign for comparing a CQFRAME source with a station: drops a `-SSID`/`-B`/`-N` suffix and
+/// any `/` prefix or suffix (`VE3/W1AW/P` -> `W1AW`), keeping the longest part that has a letter and a digit.
+pub fn cq_base_call(call: &str) -> String {
+    let head = call.trim().split('-').next().unwrap_or("");
+    head.split('/')
+        .filter(|p| p.bytes().any(|b| b.is_ascii_alphabetic()) && p.bytes().any(|b| b.is_ascii_digit()))
+        .max_by_key(|p| p.len())
+        .unwrap_or(head)
+        .to_ascii_uppercase()
+}
+
+/// Parse an over-the-air `StreamId::RawCq` datagram carrying `"CQFRAME <Source> <BW>"`.
+pub fn parse_cqframe_payload(payload: &[u8]) -> Option<(String, u16)> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 3 || !parts[0].eq_ignore_ascii_case("CQFRAME") {
+        return None;
+    }
+    parse_cqframe_args(&parts, 500)
+}
+
 pub struct WinlinkTncShim {
     bound_ctrl_port: u16,
     bound_data_port: u16,
@@ -64,11 +162,22 @@ pub struct WinlinkTncShim {
 impl WinlinkTncShim {
     const STREAM_ID: u8 = StreamId::Winlink as u8;
 
+    #[cfg(test)]
     pub fn start(
         engine: Arc<OpenHFLinkEngine>,
         host: &str,
         ctrl_port: u16,
         data_port: u16,
+    ) -> std::io::Result<Self> {
+        Self::start_with_version(engine, host, ctrl_port, data_port, None)
+    }
+
+    pub fn start_with_version(
+        engine: Arc<OpenHFLinkEngine>,
+        host: &str,
+        ctrl_port: u16,
+        data_port: u16,
+        vara_version: Option<&str>,
     ) -> std::io::Result<Self> {
         engine.add_capability("winlink");
 
@@ -83,6 +192,7 @@ impl WinlinkTncShim {
         let running = Arc::new(AtomicBool::new(true));
         let state = Arc::new(Mutex::new(WinlinkState {
             bw_mode: if engine.is_narrow_only() { 500 } else { 2750 },
+            vara_version_reply: format_vara_version_reply(vara_version.unwrap_or("")),
             listen_enabled: true,
             compression_enabled: true,
             last_buffer_sent: None,
@@ -111,6 +221,8 @@ impl WinlinkTncShim {
             let st_status = Arc::clone(&state);
             let eng_status = Arc::clone(&engine);
             let st_ptt = Arc::clone(&state);
+            let st_dgram = Arc::clone(&state);
+            let eng_dgram = Arc::clone(&engine);
             let st_ack = Arc::clone(&state);
             let st_rx_done = Arc::clone(&state);
             let eng_rx_done = Arc::clone(&engine);
@@ -222,6 +334,41 @@ impl WinlinkTncShim {
                     Self::send_ctrl_line(&st_ptt, if on { "PTT ON" } else { "PTT OFF" });
                     if let Some(ref p) = prev_ptt {
                         p(on);
+                    }
+                }));
+
+                let prev_dgram = cbs.on_dgram_rx_meta.take();
+                cbs.on_dgram_rx_meta = Some(Arc::new(move |meta| {
+                    if meta.stream_id == StreamId::RawCq as u8 {
+                        if let Some((cq_src, cq_bw)) = parse_cqframe_payload(&meta.payload) {
+                            let local = eng_dgram.local_callsign();
+                            // The CQ must name the station that sent it: never show VarAC a CQ from a
+                            // callsign that is not on the air (spoofed or misconfigured source).
+                            if !meta.src.eq_ignore_ascii_case(&local)
+                                && cq_base_call(&cq_src) == cq_base_call(&meta.src)
+                            {
+                                let snr_r = (meta.snr_db * 10.0).round() / 10.0;
+                                let emit = {
+                                    let mut st = st_dgram.lock().unwrap();
+                                    if st.listen_enabled && st.last_state == "IDLE" {
+                                        st.last_snr_sent = Some(snr_r);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if emit {
+                                    Self::send_ctrl_line(&st_dgram, &format!("SN {snr_r:.1}"));
+                                    Self::send_ctrl_line(
+                                        &st_dgram,
+                                        &format!("CQFRAME {cq_src} {cq_bw}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref p) = prev_dgram {
+                        p(meta);
                     }
                 }));
 
@@ -606,7 +753,7 @@ impl WinlinkTncShim {
                     ("OK".into(), None)
                 }
             }
-            "VERSION" => ("VERSION VARA HF 4.8.0 (open-hf-2800)".into(), None),
+            "VERSION" => (state.lock().unwrap().vara_version_reply.clone(), None),
             "REGISTERED" => (format!("REGISTERED {}", engine.local_callsign()), None),
             "LISTEN" => {
                 let arg = parts.get(1).copied().unwrap_or("ON").to_ascii_uppercase();
@@ -697,7 +844,36 @@ impl WinlinkTncShim {
                     }
                 }
             }
-            "CHAT" | "PUBLIC" | "WINLINK" | "P2P" | "TUNE" | "CQFRAME" => {
+            "CQFRAME" => {
+                if matches!(engine.link_state(), LinkState::Connecting | LinkState::Connected) {
+                    return ("WRONG".into(), None);
+                }
+                let default_bw = state.lock().unwrap().bw_mode;
+                let Some((src, bw)) = parse_cqframe_args(&parts, default_bw) else {
+                    return ("WRONG".into(), None);
+                };
+                // Only this station's own callsign (as set by MYCALL) may be advertised: the frame
+                // goes out under our header, so another call would be a CQ nobody can answer.
+                if cq_base_call(&src) != cq_base_call(&engine.local_callsign()) {
+                    return ("WRONG".into(), None);
+                }
+                let payload = format!("CQFRAME {src} {bw}");
+                match engine.send_datagram(
+                    "CQ",
+                    payload.as_bytes(),
+                    None,
+                    StreamId::RawCq as u8,
+                    None,
+                    0,
+                    false,
+                    None,
+                    0.0,
+                ) {
+                    Ok(_) => ("OK".into(), None),
+                    Err(_) => ("WRONG".into(), None),
+                }
+            }
+            "CHAT" | "PUBLIC" | "WINLINK" | "P2P" | "TUNE" => {
                 ("OK".into(), None)
             }
             "BW500" => {
@@ -851,6 +1027,7 @@ mod tests {
         let engine = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
         let state = Arc::new(Mutex::new(WinlinkState {
             bw_mode: if narrow_only { 500 } else { 2750 },
+            vara_version_reply: format_vara_version_reply(""),
             listen_enabled: true,
             compression_enabled: true,
             last_buffer_sent: None,
@@ -883,7 +1060,7 @@ mod tests {
         // Identity / version / registered
         assert_eq!(
             WinlinkTncShim::exec_cmd("version", &eng, &st).0,
-            "VERSION VARA HF 4.8.0 (open-hf-2800)"
+            "VERSION VARA HF 4.9.3 (open-hf-2800)"
         );
         assert_eq!(
             WinlinkTncShim::exec_cmd("REGISTERED", &eng, &st).0,
@@ -938,8 +1115,23 @@ mod tests {
         assert_eq!(WinlinkTncShim::exec_cmd("BW2750", &eng, &st).0, "OK");
         assert_eq!(st.lock().unwrap().bw_mode, 2750);
 
+        // CQFRAME valid & invalid invocations
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME !!! 500", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME NT7S 999", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME NT7S 500 EXTRA", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME NT7S 500", &eng, &st).0, "OK");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME NT7S-B 2300", &eng, &st).0, "OK");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME NT7S/7", &eng, &st).0, "OK");
+        // Another station's callsign is refused: the CQ would go out under our header in its name.
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME W1AW/7", &eng, &st).0, "WRONG");
+        assert_eq!(WinlinkTncShim::exec_cmd("CQFRAME K1ABC 500", &eng, &st).0, "WRONG");
+        assert_eq!(cq_base_call("NT7S-B"), "NT7S");
+        assert_eq!(cq_base_call("VE3/W1AW/P"), "W1AW");
+        assert_eq!(cq_base_call("nt7s-10"), "NT7S");
+
         // No-op compatibility commands and unknown command
-        for noop in ["CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "TUNE", "CQFRAME"] {
+        for noop in ["CHAT", "PUBLIC", "CWID", "WINLINK", "P2P", "TUNE"] {
             assert_eq!(WinlinkTncShim::exec_cmd(noop, &eng, &st).0, "OK", "{noop}");
         }
         assert_eq!(WinlinkTncShim::exec_cmd("BOGUSCMD", &eng, &st).0, "WRONG");
@@ -1410,5 +1602,134 @@ mod tests {
 
         tnc.stop();
         eng.abort();
+    }
+
+    #[test]
+    fn vara_version_override_and_cqframe_tx_rx_over_air_issue_67() {
+        // 1. Version formatter defaults to 4.9.3 (>= VarAC 4.8.8) and sanitizes overrides.
+        assert_eq!(
+            format_vara_version_reply(""),
+            "VERSION VARA HF 4.9.3 (open-hf-2800)"
+        );
+        assert_eq!(
+            format_vara_version_reply("5.0.1"),
+            "VERSION VARA HF 5.0.1 (open-hf-2800)"
+        );
+        assert_eq!(
+            format_vara_version_reply("VARA HF 5.0.1"),
+            "VERSION VARA HF 5.0.1"
+        );
+        assert_eq!(
+            format_vara_version_reply("VERSION VARA HF 5.0.1"),
+            "VERSION VARA HF 5.0.1"
+        );
+        assert_eq!(
+            format_vara_version_reply("4.9.9\r\nOK"),
+            "VERSION VARA HF 4.9.9 (open-hf-2800)"
+        );
+
+        // 2. Two-station simulated RF test: Station A sends `CQFRAME NT7S-B 500`,
+        //    Station B receives `SN <snr>` + `CQFRAME NT7S-B 500` when listening, and
+        //    suppresses it when LISTEN OFF.
+        let hub = SimChannelHub::new();
+        let rig_a = hub.attach("NT7S");
+        let rig_b = hub.attach("W7AW");
+        let eng_a = Arc::new(OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig_a, None, None).unwrap());
+        let eng_b = Arc::new(OpenHFLinkEngine::new(EngineConfig::new("W7AW"), rig_b, None, None).unwrap());
+
+        let tnc_a = WinlinkTncShim::start_with_version(
+            Arc::clone(&eng_a),
+            "127.0.0.1",
+            0,
+            0,
+            Some("4.9.9"),
+        )
+        .unwrap();
+        let tnc_b = WinlinkTncShim::start(Arc::clone(&eng_b), "127.0.0.1", 0, 0).unwrap();
+
+        eng_a.start();
+        eng_b.start();
+
+        let mut ca = TcpStream::connect(("127.0.0.1", tnc_a.bound_ctrl_port())).unwrap();
+        ca.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut cb = TcpStream::connect(("127.0.0.1", tnc_b.bound_ctrl_port())).unwrap();
+        cb.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+        // Check custom vs default VERSION replies over TCP
+        ca.write_all(b"VERSION\r").unwrap();
+        let mut ba = Vec::new();
+        let ev_a = read_ctrl_lines_until(&mut ca, &mut ba, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x.starts_with("VERSION "))
+        });
+        assert!(
+            ev_a.iter().any(|x| x == "VERSION VARA HF 4.9.9 (open-hf-2800)"),
+            "expected overridden VERSION, got {ev_a:?}"
+        );
+
+        cb.write_all(b"VERSION\rLISTEN CQ\r").unwrap();
+        let mut bb = Vec::new();
+        let ev_b = read_ctrl_lines_until(&mut cb, &mut bb, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+        assert!(
+            ev_b.iter().any(|x| x == "VERSION VARA HF 4.9.3 (open-hf-2800)"),
+            "expected default 4.9.3 VERSION, got {ev_b:?}"
+        );
+
+        // Station A transmits a VarAC beacon/CQ frame -> Station B decodes SN + CQFRAME
+        ca.write_all(b"CQFRAME NT7S-B 500\r").unwrap();
+        let ev_a2 = read_ctrl_lines_until(&mut ca, &mut ba, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+        assert!(ev_a2.iter().any(|x| x == "OK"), "expected OK on CQFRAME TX, got {ev_a2:?}");
+
+        let ev_cq = read_ctrl_lines_until(&mut cb, &mut bb, Duration::from_secs(8), |l| {
+            l.iter().any(|x| x == "CQFRAME NT7S-B 500")
+        });
+        assert!(
+            ev_cq.iter().any(|x| x == "CQFRAME NT7S-B 500"),
+            "expected CQFRAME NT7S-B 500 on Station B, got {ev_cq:?}"
+        );
+        assert!(
+            ev_cq.iter().any(|x| x.starts_with("SN ")),
+            "expected SN report ahead of CQFRAME, got {ev_cq:?}"
+        );
+
+        // A CQFRAME whose text names another station than the sender is never shown to VarAC.
+        // (Sent straight through the engine: the shim itself refuses to transmit one.)
+        eng_a
+            .send_datagram("CQ", b"CQFRAME K1ABC 500", None, StreamId::RawCq as u8, None, 0, false, None, 0.0)
+            .unwrap();
+        let ev_spoof = read_ctrl_lines_until(&mut cb, &mut bb, Duration::from_secs(4), |l| {
+            l.iter().any(|x| x.starts_with("CQFRAME K1ABC"))
+        });
+        assert!(
+            !ev_spoof.iter().any(|x| x.starts_with("CQFRAME K1ABC")),
+            "CQFRAME naming a callsign other than the sender must be dropped, got {ev_spoof:?}"
+        );
+
+        // LISTEN OFF on Station B must suppress CQFRAME notifications.
+        cb.write_all(b"LISTEN OFF\r").unwrap();
+        let _ = read_ctrl_lines_until(&mut cb, &mut bb, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+        ca.write_all(b"CQFRAME NT7S 2300\r").unwrap();
+        let _ = read_ctrl_lines_until(&mut ca, &mut ba, Duration::from_secs(2), |l| {
+            l.iter().any(|x| x == "OK")
+        });
+        let ev_suppressed = read_ctrl_lines_until(&mut cb, &mut bb, Duration::from_millis(800), |l| {
+            l.iter().any(|x| x.starts_with("CQFRAME "))
+        });
+        assert!(
+            !ev_suppressed.iter().any(|x| x.starts_with("CQFRAME ")),
+            "LISTEN OFF must suppress CQFRAME RX, got {ev_suppressed:?}"
+        );
+
+        drop(ca);
+        drop(cb);
+        tnc_a.stop();
+        tnc_b.stop();
+        eng_a.stop();
+        eng_b.stop();
     }
 }

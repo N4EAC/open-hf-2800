@@ -363,6 +363,11 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--supervised", action="store_true", help="Emit OHF_READY handshake on stdout and exit cleanly when stdin closes")
     p.add_argument("--tnc-ctrl-port", type=int, default=8300, help="Pat/Winlink TNC control TCP port (0 to disable)")
     p.add_argument("--tnc-data-port", type=int, default=8301, help="Pat/Winlink TNC data TCP port")
+    p.add_argument(
+        "--tnc-vara-version",
+        default="",
+        help="Optional advertised VARA HF version string for the TNC VERSION command (default: 4.9.3)",
+    )
     p.add_argument("--kiss-port", type=int, default=0, help="Optional KISS-over-TCP port for APRS/AX.25/BPQ32 (e.g. 8100; 0 to disable)")
     return p
 
@@ -809,7 +814,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             api.file_receiver.on_event = _log_file_ev
 
         tnc = (
-            WinlinkTncShim(engine, host=args.host, ctrl_port=args.tnc_ctrl_port, data_port=args.tnc_data_port)
+            WinlinkTncShim(
+                engine,
+                host=args.host,
+                ctrl_port=args.tnc_ctrl_port,
+                data_port=args.tnc_data_port,
+                vara_version=args.tnc_vara_version,
+            )
             if args.tnc_ctrl_port > 0
             else None
         )

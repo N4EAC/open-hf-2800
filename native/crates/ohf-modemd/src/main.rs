@@ -214,6 +214,9 @@ struct Cli {
     tnc_ctrl_port: u16,
     #[arg(long, default_value_t = 8301)]
     tnc_data_port: u16,
+    /// Optional advertised VARA HF version string for the TNC `VERSION` command (default: 4.9.3).
+    #[arg(long, default_value = "")]
+    tnc_vara_version: String,
     #[arg(long, default_value_t = 0)]
     kiss_port: u16,
 }
@@ -1112,11 +1115,14 @@ fn main() -> ExitCode {
     };
 
     let tnc = if cli.tnc_ctrl_port > 0 {
-        match WinlinkTncShim::start(
+        let vara_ver = (!cli.tnc_vara_version.trim().is_empty())
+            .then_some(cli.tnc_vara_version.as_str());
+        match WinlinkTncShim::start_with_version(
             Arc::clone(&engine),
             &cli.host,
             cli.tnc_ctrl_port,
             cli.tnc_data_port,
+            vara_ver,
         ) {
             Ok(t) => Some(t),
             Err(e) => {
