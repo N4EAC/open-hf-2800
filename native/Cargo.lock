@@ -3198,6 +3198,7 @@ dependencies = [
 name = "ohf-rig"
 version = "0.5.2-beta.2"
 dependencies = [
+ "alsa",
  "cpal",
  "libc",
  "num-complex",

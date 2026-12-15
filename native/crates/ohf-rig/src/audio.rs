@@ -13,7 +13,7 @@
 //!   and guaranteed PTT unkey in all exit paths.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -168,7 +168,57 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
             });
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_pipewire_alsa = inputs.iter().any(|d| d.name == "pipewire")
+            || outputs.iter().any(|d| d.name == "pipewire");
+        if has_pipewire_alsa {
+            let pw_nodes = crate::pipewire::query_pipewire_nodes();
+            if !pw_nodes.is_empty() {
+                let (mut pw_in, mut pw_out) = crate::pipewire::nodes_to_device_infos(&pw_nodes);
+                pw_in.append(&mut inputs);
+                pw_out.append(&mut outputs);
+                inputs = pw_in;
+                outputs = pw_out;
+            }
+        }
+    }
+
     Ok((inputs, outputs))
+}
+
+enum AudioTarget {
+    Cpal(Device),
+    #[cfg(target_os = "linux")]
+    AlsaPipeWire {
+        pcm_name: String,
+    },
+}
+
+fn resolve_audio_target(
+    host: &Host,
+    selector: Option<&str>,
+    is_input: bool,
+) -> Result<AudioTarget, AudioError> {
+    #[cfg(target_os = "linux")]
+    if let Some(q) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::pipewire::selector_may_be_pipewire(q) {
+            let pw_nodes = crate::pipewire::query_pipewire_nodes();
+            match crate::pipewire::resolve_pipewire_selector(q, &pw_nodes, is_input) {
+                crate::pipewire::PipeWireMatch::Node(node) => {
+                    let pcm_name = crate::pipewire::format_alsa_pipewire_pcm(&node.node_name)?;
+                    return Ok(AudioTarget::AlsaPipeWire { pcm_name });
+                }
+                crate::pipewire::PipeWireMatch::ExplicitNotFound(msg)
+                | crate::pipewire::PipeWireMatch::Ambiguous(msg) => {
+                    return Err(AudioError::DeviceNotFound(msg));
+                }
+                crate::pipewire::PipeWireMatch::NotPipeWire => {}
+            }
+        }
+    }
+    resolve_device(host, selector, is_input).map(AudioTarget::Cpal)
 }
 
 fn resolve_device(host: &Host, selector: Option<&str>, is_input: bool) -> Result<Device, AudioError> {
@@ -594,9 +644,660 @@ impl RxHealthState {
     }
 }
 
-/// Cross-platform live 48 kHz soundcard backend powered by `cpal`.
+enum TxJob {
+    OneShot {
+        buf: Arc<Vec<f32>>,
+        pos: usize,
+        done: Arc<AtomicBool>,
+    },
+    Continuous {
+        base: Arc<Vec<f64>>,
+        pos: usize,
+        lead_left: usize,
+        prev_gain: f64,
+        deadline: Instant,
+        timed_out: Arc<AtomicBool>,
+    },
+}
+
+/// Shared state driving the persistent TX output audio stream.
+///
+/// The output stream stays open from [`SoundcardRigBackend::open`] until [`SoundcardRigBackend::close`]
+/// so PipeWire / PulseAudio / `pavucontrol` keep the application's Playback volume slider
+/// continuously visible and adjustable without keying PTT, and per-over stream open/close pops
+/// and latency are eliminated. While idle, the callback hits an atomic fast-path (`active == false`)
+/// and outputs exact digital zeros (`0.0` / `0` / `32768`) without locking.
+struct TxOutputShared {
+    active: AtomicBool,
+    out_sr: AtomicU32,
+    stream_error: AtomicBool,
+    job: Mutex<Option<TxJob>>,
+    tx_gain_bits: Arc<AtomicU64>,
+    tx_abort: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    tx_abort_cv: Arc<(Mutex<()>, Condvar)>,
+    on_audio_tap: Arc<Mutex<Option<AudioTapFn>>>,
+}
+
+impl TxOutputShared {
+    fn new(
+        tx_gain_bits: Arc<AtomicU64>,
+        tx_abort: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+        tx_abort_cv: Arc<(Mutex<()>, Condvar)>,
+        on_audio_tap: Arc<Mutex<Option<AudioTapFn>>>,
+    ) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            out_sr: AtomicU32::new(AUDIO_FS_HZ),
+            stream_error: AtomicBool::new(false),
+            job: Mutex::new(None),
+            tx_gain_bits,
+            tx_abort,
+            closed,
+            tx_abort_cv,
+            on_audio_tap,
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        let sr = self.out_sr.load(Ordering::Relaxed);
+        if sr == 0 {
+            AUDIO_FS_HZ
+        } else {
+            sr
+        }
+    }
+
+    fn notify_waiters(&self) {
+        let _g = self.tx_abort_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.tx_abort_cv.1.notify_all();
+    }
+
+    fn start_oneshot(&self, buf: Arc<Vec<f32>>, done: Arc<AtomicBool>) {
+        if buf.is_empty() {
+            done.store(true, Ordering::SeqCst);
+            self.notify_waiters();
+            return;
+        }
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(TxJob::OneShot { buf, pos: 0, done });
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn start_continuous(
+        &self,
+        base: Arc<Vec<f64>>,
+        lead_left: usize,
+        start_gain: f64,
+        deadline: Instant,
+        timed_out: Arc<AtomicBool>,
+    ) {
+        if base.is_empty() {
+            timed_out.store(true, Ordering::SeqCst);
+            self.notify_waiters();
+            return;
+        }
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(TxJob::Continuous {
+            base,
+            pos: 0,
+            lead_left,
+            prev_gain: start_gain,
+            deadline,
+            timed_out,
+        });
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn clear_job(&self) {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn render_mono_frames(&self, out_mono: &mut Vec<f32>, frames: usize, tap_buf: &mut Vec<f64>) {
+        out_mono.clear();
+        out_mono.resize(frames, 0.0);
+        if frames == 0 || !self.active.load(Ordering::Acquire) {
+            return;
+        }
+
+        let mut should_notify = false;
+        let mut tap_cb_to_call: Option<AudioTapFn> = None;
+        tap_buf.clear();
+
+        {
+            let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+            if self.tx_abort.load(Ordering::Relaxed) || self.closed.load(Ordering::Relaxed) {
+                if let Some(TxJob::OneShot { done, .. }) = guard.take() {
+                    if !done.swap(true, Ordering::SeqCst) {
+                        should_notify = true;
+                    }
+                }
+                self.active.store(false, Ordering::Release);
+            } else {
+                let mut clear_now = false;
+                match guard.as_mut() {
+                    None => {
+                        self.active.store(false, Ordering::Release);
+                    }
+                    Some(TxJob::OneShot { buf, pos, done }) => {
+                        let p0 = *pos;
+                        let n = buf.len();
+                        let avail = n.saturating_sub(p0).min(frames);
+                        out_mono[..avail].copy_from_slice(&buf[p0..p0 + avail]);
+                        let next = (p0 + frames).min(n);
+                        *pos = next;
+                        if next >= n {
+                            if !done.swap(true, Ordering::SeqCst) {
+                                should_notify = true;
+                            }
+                            clear_now = true;
+                        }
+                    }
+                    Some(TxJob::Continuous {
+                        base,
+                        pos,
+                        lead_left,
+                        prev_gain,
+                        deadline,
+                        timed_out,
+                    }) => {
+                        if Instant::now() >= *deadline {
+                            timed_out.store(true, Ordering::SeqCst);
+                            should_notify = true;
+                            clear_now = true;
+                        } else if *lead_left >= frames {
+                            *lead_left -= frames;
+                        } else {
+                            let ll = *lead_left;
+                            *lead_left = 0;
+                            let target_g = f64::from_bits(self.tx_gain_bits.load(Ordering::Relaxed));
+                            let start_g = *prev_gain;
+                            *prev_gain = target_g;
+                            let denom =
+                                (frames.saturating_sub(ll).saturating_sub(1)).max(1) as f64;
+                            let base_len = base.len();
+                            let mut p = *pos;
+                            tap_buf.reserve(frames);
+                            for (f, dst) in out_mono.iter_mut().enumerate().take(frames) {
+                                let s = if f < ll {
+                                    0.0
+                                } else {
+                                    let raw = base[p];
+                                    p = (p + 1) % base_len;
+                                    let frac = ((f - ll) as f64) / denom;
+                                    let g = start_g + (target_g - start_g) * frac;
+                                    (raw * g).clamp(-0.99, 0.99)
+                                };
+                                tap_buf.push(s);
+                                *dst = s as f32;
+                            }
+                            *pos = p;
+                            tap_cb_to_call = self
+                                .on_audio_tap
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                        }
+                    }
+                }
+                if clear_now {
+                    *guard = None;
+                    self.active.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        if should_notify {
+            self.notify_waiters();
+        }
+        if let Some(cb) = tap_cb_to_call {
+            cb(tap_buf, true);
+        }
+    }
+
+    fn fill_f32(
+        &self,
+        data: &mut [f32],
+        out_ch: usize,
+        mono: &mut Vec<f32>,
+        tap_buf: &mut Vec<f64>,
+    ) {
+        let ch = out_ch.max(1);
+        let frames = data.len() / ch;
+        if !self.active.load(Ordering::Acquire) {
+            data.fill(0.0);
+            return;
+        }
+        self.render_mono_frames(mono, frames, tap_buf);
+        if ch == 1 {
+            data[..frames].copy_from_slice(&mono[..frames]);
+        } else {
+            for (f, &s) in mono.iter().enumerate().take(frames) {
+                let base = f * ch;
+                for c in 0..ch {
+                    data[base + c] = s;
+                }
+            }
+        }
+    }
+
+    fn fill_i16(
+        &self,
+        data: &mut [i16],
+        out_ch: usize,
+        mono: &mut Vec<f32>,
+        tap_buf: &mut Vec<f64>,
+    ) {
+        let ch = out_ch.max(1);
+        let frames = data.len() / ch;
+        if !self.active.load(Ordering::Acquire) {
+            data.fill(0);
+            return;
+        }
+        self.render_mono_frames(mono, frames, tap_buf);
+        for (f, &s) in mono.iter().enumerate().take(frames) {
+            let q = ((s as f64) * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            let base = f * ch;
+            for c in 0..ch {
+                data[base + c] = q;
+            }
+        }
+    }
+
+    fn fill_u16(
+        &self,
+        data: &mut [u16],
+        out_ch: usize,
+        mono: &mut Vec<f32>,
+        tap_buf: &mut Vec<f64>,
+    ) {
+        let ch = out_ch.max(1);
+        let frames = data.len() / ch;
+        if !self.active.load(Ordering::Acquire) {
+            data.fill(32768);
+            return;
+        }
+        self.render_mono_frames(mono, frames, tap_buf);
+        for (f, &s) in mono.iter().enumerate().take(frames) {
+            let q = (((s as f64) * 32767.0) + 32768.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            let base = f * ch;
+            for c in 0..ch {
+                data[base + c] = q;
+            }
+        }
+    }
+}
+
+fn build_cpal_output_stream(
+    out_dev: &Device,
+    tx_out: &Arc<TxOutputShared>,
+) -> Result<(Stream, u32), AudioError> {
+    let (out_cfg, out_fmt) = pick_stream_config(out_dev, false)?;
+    let out_sr = out_cfg.sample_rate.0;
+    let out_ch = out_cfg.channels as usize;
+    tx_out.out_sr.store(out_sr, Ordering::Relaxed);
+
+    let err_out = Arc::clone(tx_out);
+    let err_cb = move |err: cpal::StreamError| {
+        eprintln!("[ohf-tx] Persistent output stream error: {err}");
+        err_out.stream_error.store(true, Ordering::SeqCst);
+        err_out.notify_waiters();
+    };
+
+    let stream = match out_fmt {
+        SampleFormat::F32 => {
+            let out_c = Arc::clone(tx_out);
+            let mut mono = Vec::new();
+            let mut tap_buf = Vec::new();
+            out_dev.build_output_stream(
+                &out_cfg,
+                move |data: &mut [f32], _| {
+                    out_c.fill_f32(data, out_ch, &mut mono, &mut tap_buf);
+                },
+                err_cb,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let out_c = Arc::clone(tx_out);
+            let mut mono = Vec::new();
+            let mut tap_buf = Vec::new();
+            out_dev.build_output_stream(
+                &out_cfg,
+                move |data: &mut [i16], _| {
+                    out_c.fill_i16(data, out_ch, &mut mono, &mut tap_buf);
+                },
+                err_cb,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let out_c = Arc::clone(tx_out);
+            let mut mono = Vec::new();
+            let mut tap_buf = Vec::new();
+            out_dev.build_output_stream(
+                &out_cfg,
+                move |data: &mut [u16], _| {
+                    out_c.fill_u16(data, out_ch, &mut mono, &mut tap_buf);
+                },
+                err_cb,
+                None,
+            )
+        }
+        other => {
+            return Err(AudioError::Config(format!(
+                "unsupported output sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| AudioError::Stream(e.to_string()))?;
+
+    stream
+        .play()
+        .map_err(|e| AudioError::Stream(e.to_string()))?;
+    tx_out.stream_error.store(false, Ordering::SeqCst);
+    Ok((stream, out_sr))
+}
+
+#[cfg(target_os = "linux")]
+struct AlsaStreamMeta {
+    rate: u32,
+    channels: usize,
+    is_f32: bool,
+    period_frames: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn open_alsa_pcm(
+    pcm_name: &str,
+    dir: alsa::Direction,
+) -> Result<(alsa::PCM, AlsaStreamMeta), AudioError> {
+    use alsa::pcm::{Access, Format, HwParams};
+    use alsa::ValueOr;
+
+    let pcm = alsa::PCM::new(pcm_name, dir, false)
+        .map_err(|e| AudioError::Stream(format!("ALSA open {pcm_name}: {e}")))?;
+    let hwp = HwParams::any(&pcm).map_err(|e| AudioError::Config(e.to_string()))?;
+    hwp.set_access(Access::RWInterleaved)
+        .map_err(|e| AudioError::Config(e.to_string()))?;
+    let is_f32 = if hwp.set_format(Format::float()).is_ok() {
+        true
+    } else {
+        hwp.set_format(Format::s16())
+            .map_err(|e| AudioError::Config(e.to_string()))?;
+        false
+    };
+    let channels = if hwp.set_channels(1).is_ok() {
+        1usize
+    } else {
+        hwp.set_channels_near(1)
+            .map_err(|e| AudioError::Config(e.to_string()))? as usize
+    };
+    let rate = hwp
+        .set_rate_near(AUDIO_FS_HZ, ValueOr::Nearest)
+        .map_err(|e| AudioError::Config(e.to_string()))?;
+    let target_period = ((rate as i64) / 50).max(256); // ~20 ms
+    let _ = hwp.set_period_size_near(target_period, ValueOr::Nearest);
+    let _ = hwp.set_buffer_size_near(target_period * 4);
+    pcm.hw_params(&hwp)
+        .map_err(|e| AudioError::Config(e.to_string()))?;
+    drop(hwp);
+
+    let applied = pcm
+        .hw_params_current()
+        .map_err(|e| AudioError::Config(e.to_string()))?;
+    let period_frames = applied
+        .get_period_size()
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&n| (64..=16_384).contains(&n))
+        .unwrap_or(960);
+    drop(applied);
+
+    pcm.prepare()
+        .map_err(|e| AudioError::Stream(format!("ALSA prepare {pcm_name}: {e}")))?;
+
+    Ok((
+        pcm,
+        AlsaStreamMeta {
+            rate,
+            channels: channels.max(1),
+            is_f32,
+            period_frames,
+        },
+    ))
+}
+
+type RxSampleHandler = Box<dyn FnMut(&[f64]) + Send>;
+
+#[cfg(target_os = "linux")]
+fn run_alsa_capture_thread(
+    pcm_name: String,
+    closed: Arc<AtomicBool>,
+    rx_health: Arc<RxHealthState>,
+    init_tx: mpsc::SyncSender<Result<(), AudioError>>,
+    mut make_handler: impl FnMut(u32) -> RxSampleHandler,
+) {
+    use alsa::pcm::State;
+
+    let (mut pcm, mut meta) = match open_alsa_pcm(&pcm_name, alsa::Direction::Capture) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+    if let Err(e) = pcm.start() {
+        let _ = init_tx.send(Err(AudioError::Stream(format!(
+            "ALSA capture start {pcm_name}: {e}"
+        ))));
+        return;
+    }
+    let _ = init_tx.send(Ok(()));
+
+    let mut handle = make_handler(meta.rate);
+    let mut raw_f32: Vec<f32> = Vec::new();
+    let mut raw_i16: Vec<i16> = Vec::new();
+    let mut mono: Vec<f64> = Vec::new();
+
+    while !closed.load(Ordering::Relaxed) {
+        match pcm.wait(Some(100)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => {
+                if e.errno() == libc::EPIPE {
+                    rx_health.input_overflows.fetch_add(1, Ordering::Relaxed);
+                }
+                if pcm.try_recover(e, true).is_ok() {
+                    if pcm.state() == State::Prepared {
+                        let _ = pcm.start();
+                    }
+                    continue;
+                }
+                if !closed.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Capture)
+                    {
+                        if new_pcm.start().is_ok() {
+                            if new_meta.rate != meta.rate {
+                                handle = make_handler(new_meta.rate);
+                            }
+                            pcm = new_pcm;
+                            meta = new_meta;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        let ch = meta.channels;
+        let samples_needed = meta.period_frames * ch;
+        let read_res = if meta.is_f32 {
+            raw_f32.resize(samples_needed, 0.0);
+            match pcm.io_f32() {
+                Ok(io) => io.readi(&mut raw_f32).map(|frames| {
+                    mono.clear();
+                    let n = frames * ch;
+                    if ch <= 1 {
+                        mono.extend(raw_f32[..n].iter().map(|&s| s as f64));
+                    } else {
+                        let inv = 1.0 / (ch as f64);
+                        for frame in raw_f32[..n].chunks_exact(ch) {
+                            let sum: f64 = frame.iter().map(|&s| s as f64).sum();
+                            mono.push(sum * inv);
+                        }
+                    }
+                }),
+                Err(e) => Err(e),
+            }
+        } else {
+            raw_i16.resize(samples_needed, 0);
+            match pcm.io_i16() {
+                Ok(io) => io.readi(&mut raw_i16).map(|frames| {
+                    mono.clear();
+                    let n = frames * ch;
+                    if ch <= 1 {
+                        mono.extend(raw_i16[..n].iter().map(|&s| (s as f64) / 32768.0));
+                    } else {
+                        let inv = 1.0 / ((ch as f64) * 32768.0);
+                        for frame in raw_i16[..n].chunks_exact(ch) {
+                            let sum: f64 = frame.iter().map(|&s| s as f64).sum();
+                            mono.push(sum * inv);
+                        }
+                    }
+                }),
+                Err(e) => Err(e),
+            }
+        };
+
+        match read_res {
+            Ok(()) => {
+                if !mono.is_empty() {
+                    handle(&mono);
+                }
+            }
+            Err(e) => {
+                if e.errno() == libc::EPIPE {
+                    rx_health.input_overflows.fetch_add(1, Ordering::Relaxed);
+                }
+                if pcm.try_recover(e, true).is_ok() {
+                    if pcm.state() == State::Prepared {
+                        let _ = pcm.start();
+                    }
+                } else if !closed.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Capture)
+                    {
+                        if new_pcm.start().is_ok() {
+                            if new_meta.rate != meta.rate {
+                                handle = make_handler(new_meta.rate);
+                            }
+                            pcm = new_pcm;
+                            meta = new_meta;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_alsa_playback_thread(
+    pcm_name: String,
+    closed: Arc<AtomicBool>,
+    tx_out: Arc<TxOutputShared>,
+    init_tx: mpsc::SyncSender<Result<(), AudioError>>,
+) {
+    use alsa::pcm::State;
+
+    let (mut pcm, mut meta) = match open_alsa_pcm(&pcm_name, alsa::Direction::Playback) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = init_tx.send(Err(e));
+            return;
+        }
+    };
+    tx_out.out_sr.store(meta.rate, Ordering::Relaxed);
+    tx_out.stream_error.store(false, Ordering::SeqCst);
+    let _ = init_tx.send(Ok(()));
+
+    let mut mono_buf: Vec<f32> = Vec::new();
+    let mut tap_buf: Vec<f64> = Vec::new();
+    let mut out_f32: Vec<f32> = Vec::new();
+    let mut out_i16: Vec<i16> = Vec::new();
+
+    while !closed.load(Ordering::Relaxed) {
+        let ch = meta.channels;
+        let frames = meta.period_frames;
+        let total_samples = frames * ch;
+
+        if meta.is_f32 {
+            out_f32.resize(total_samples, 0.0);
+            tx_out.fill_f32(&mut out_f32, ch, &mut mono_buf, &mut tap_buf);
+        } else {
+            out_i16.resize(total_samples, 0);
+            tx_out.fill_i16(&mut out_i16, ch, &mut mono_buf, &mut tap_buf);
+        }
+
+        let mut written_frames = 0usize;
+        let mut need_reopen = false;
+        while written_frames < frames && !closed.load(Ordering::Relaxed) {
+            if pcm.state() == State::Running {
+                match pcm.wait(Some(100)) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(e) => {
+                        if pcm.try_recover(e, true).is_err() {
+                            need_reopen = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let sample_off = written_frames * ch;
+            let write_res = if meta.is_f32 {
+                pcm.io_f32().and_then(|io| io.writei(&out_f32[sample_off..]))
+            } else {
+                pcm.io_i16().and_then(|io| io.writei(&out_i16[sample_off..]))
+            };
+            match write_res {
+                Ok(0) => thread::sleep(Duration::from_millis(5)),
+                Ok(n) => written_frames += n,
+                Err(e) => {
+                    if pcm.try_recover(e, true).is_err() {
+                        need_reopen = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if need_reopen && !closed.load(Ordering::Relaxed) {
+            tx_out.stream_error.store(true, Ordering::SeqCst);
+            eprintln!("[ohf-tx] ALSA PipeWire output stream lost; attempting reopen...");
+            thread::sleep(Duration::from_millis(250));
+            if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Playback) {
+                tx_out.out_sr.store(new_meta.rate, Ordering::Relaxed);
+                tx_out.stream_error.store(false, Ordering::SeqCst);
+                pcm = new_pcm;
+                meta = new_meta;
+            }
+        }
+    }
+}
+
+/// Cross-platform live 48 kHz soundcard backend powered by `cpal` (plus direct Linux `pipewire-alsa`
+/// node routing via `alsa`).
 pub struct SoundcardRigBackend {
-    output_device: Device,
+    tx_out: Arc<TxOutputShared>,
     ptt: Arc<PttWatchdog>,
     cat: CatPoller,
     ptt_lead_ms: f64,
@@ -627,15 +1328,15 @@ pub struct SoundcardRigBackend {
     on_audio_warning: Arc<Mutex<Option<AudioWarningFn>>>,
 
     in_stream_thread: Mutex<Option<JoinHandle<()>>>,
+    out_stream_thread: Mutex<Option<JoinHandle<()>>>,
     proc_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SoundcardRigBackend {
     pub fn open(cfg: SoundcardConfig) -> Result<Self, AudioError> {
         let host = cpal::default_host();
-        let in_dev = resolve_device(&host, cfg.input_device.as_deref(), true)?;
-        let out_dev = resolve_device(&host, cfg.output_device.as_deref(), false)?;
-        let (in_cfg, in_fmt) = pick_stream_config(&in_dev, true)?;
+        let in_target = resolve_audio_target(&host, cfg.input_device.as_deref(), true)?;
+        let out_target = resolve_audio_target(&host, cfg.output_device.as_deref(), false)?;
 
         let closed = Arc::new(AtomicBool::new(false));
         let tx_active = Arc::new(AtomicBool::new(false));
@@ -690,9 +1391,13 @@ impl SoundcardRigBackend {
         let on_audio_tap: Arc<Mutex<Option<AudioTapFn>>> = Arc::new(Mutex::new(None));
         let on_audio_warning: Arc<Mutex<Option<AudioWarningFn>>> = Arc::new(Mutex::new(None));
 
-        // Build input callback state
-        let in_channels = in_cfg.channels as usize;
-        let in_sr = in_cfg.sample_rate.0;
+        let tx_out = Arc::new(TxOutputShared::new(
+            Arc::clone(&tx_gain_bits),
+            Arc::clone(&tx_abort),
+            Arc::clone(&closed),
+            Arc::clone(&tx_abort_cv),
+            Arc::clone(&on_audio_tap),
+        ));
 
         let closed_c = Arc::clone(&closed);
         let tx_act_c = Arc::clone(&tx_active);
@@ -702,7 +1407,14 @@ impl SoundcardRigBackend {
         let levels_c = Arc::clone(&levels);
         let tap_c = Arc::clone(&on_audio_tap);
 
-        let make_callback_handler = move || {
+        let make_callback_handler = move |in_sr: u32| -> RxSampleHandler {
+            let closed_h = Arc::clone(&closed_c);
+            let tx_act_h = Arc::clone(&tx_act_c);
+            let raw_tx_h = raw_tx_c.clone();
+            let depth_h = Arc::clone(&depth_c);
+            let health_h = Arc::clone(&health_c);
+            let levels_h = Arc::clone(&levels_c);
+            let tap_h = Arc::clone(&tap_c);
             let mut accum: Vec<f64> = Vec::with_capacity(RX_BLOCK_SAMPLES * 2);
             let mut resampler = if in_sr != AUDIO_FS_HZ {
                 Some(SincResampler::new(in_sr, AUDIO_FS_HZ))
@@ -710,8 +1422,8 @@ impl SoundcardRigBackend {
                 None
             };
 
-            move |mono_samples: &[f64]| {
-                if closed_c.load(Ordering::Relaxed) || tx_act_c.load(Ordering::Relaxed) {
+            Box::new(move |mono_samples: &[f64]| {
+                if closed_h.load(Ordering::Relaxed) || tx_act_h.load(Ordering::Relaxed) {
                     accum.clear();
                     return;
                 }
@@ -723,7 +1435,7 @@ impl SoundcardRigBackend {
                 }
                 while accum.len() >= RX_BLOCK_SAMPLES {
                     let blk: Vec<f64> = accum.drain(..RX_BLOCK_SAMPLES).collect();
-                    if let Some(cb) = tap_c.lock().unwrap().clone() {
+                    if let Some(cb) = tap_h.lock().unwrap().clone() {
                         cb(&blk, false);
                     }
                     let mut pk = 0.0_f64;
@@ -737,7 +1449,7 @@ impl SoundcardRigBackend {
                     }
                     let rm = (sum_sq / (blk.len() as f64)).sqrt();
                     {
-                        let mut lv = levels_c.lock().unwrap();
+                        let mut lv = levels_h.lock().unwrap();
                         lv.0.push_back(pk);
                         lv.1.push_back(rm);
                         if lv.0.len() > 12 {
@@ -745,131 +1457,157 @@ impl SoundcardRigBackend {
                             lv.1.pop_front();
                         }
                     }
-                    match raw_tx_c.try_send(blk) {
+                    match raw_tx_h.try_send(blk) {
                         Ok(()) => {
-                            depth_c.fetch_add(1, Ordering::Relaxed);
+                            depth_h.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(_) => {
-                            health_c.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                            health_h.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
-            }
+            })
         };
 
-        let health_err = Arc::clone(&rx_health);
-        let err_cb = move |_err: cpal::StreamError| {
-            health_err.input_overflows.fetch_add(1, Ordering::Relaxed);
-        };
-
-        // Own the cpal input `Stream` on its own dedicated thread so `Stream` is created, played,
+        // Own the input stream on its own dedicated thread so `Stream`/`PCM` is created, played,
         // and dropped on the exact same thread (satisfies WASAPI/CoreAudio/ALSA thread affinity
         // without needing any `unsafe impl Send/Sync`).
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioError>>(1);
+        let (in_init_tx, in_init_rx) = mpsc::sync_channel::<Result<(), AudioError>>(1);
         let closed_in = Arc::clone(&closed);
         let cv_in = Arc::clone(&tx_abort_cv);
+        let health_in = Arc::clone(&rx_health);
         let in_stream_thread = thread::Builder::new()
             .name("ohf-rig-in".into())
             .spawn(move || {
-                let build_res = match in_fmt {
-                    SampleFormat::F32 => {
-                        let mut handle = make_callback_handler();
-                        let mut mono = Vec::new();
-                        in_dev.build_input_stream(
-                            &in_cfg,
-                            move |data: &[f32], _| {
-                                mono.clear();
-                                if in_channels <= 1 {
-                                    mono.extend(data.iter().map(|&s| s as f64));
-                                } else {
-                                    let inv = 1.0 / (in_channels as f64);
-                                    for frame in data.chunks_exact(in_channels) {
-                                        let sum: f64 = frame.iter().map(|&s| s as f64).sum();
-                                        mono.push(sum * inv);
-                                    }
-                                }
-                                handle(&mono);
-                            },
-                            err_cb,
-                            None,
-                        )
+                let make_handler = make_callback_handler;
+                match in_target {
+                    AudioTarget::Cpal(in_dev) => {
+                        let (in_cfg, in_fmt) = match pick_stream_config(&in_dev, true) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = in_init_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        let in_channels = in_cfg.channels as usize;
+                        let in_sr = in_cfg.sample_rate.0;
+                        let err_cb = move |_err: cpal::StreamError| {
+                            health_in.input_overflows.fetch_add(1, Ordering::Relaxed);
+                        };
+                        let build_res = match in_fmt {
+                            SampleFormat::F32 => {
+                                let mut handle = make_handler(in_sr);
+                                let mut mono = Vec::new();
+                                in_dev.build_input_stream(
+                                    &in_cfg,
+                                    move |data: &[f32], _| {
+                                        mono.clear();
+                                        if in_channels <= 1 {
+                                            mono.extend(data.iter().map(|&s| s as f64));
+                                        } else {
+                                            let inv = 1.0 / (in_channels as f64);
+                                            for frame in data.chunks_exact(in_channels) {
+                                                let sum: f64 = frame.iter().map(|&s| s as f64).sum();
+                                                mono.push(sum * inv);
+                                            }
+                                        }
+                                        handle(&mono);
+                                    },
+                                    err_cb,
+                                    None,
+                                )
+                            }
+                            SampleFormat::I16 => {
+                                let mut handle = make_handler(in_sr);
+                                let mut mono = Vec::new();
+                                in_dev.build_input_stream(
+                                    &in_cfg,
+                                    move |data: &[i16], _| {
+                                        mono.clear();
+                                        if in_channels <= 1 {
+                                            mono.extend(data.iter().map(|&s| (s as f64) / 32768.0));
+                                        } else {
+                                            let inv = 1.0 / ((in_channels as f64) * 32768.0);
+                                            for frame in data.chunks_exact(in_channels) {
+                                                let sum: f64 = frame.iter().map(|&s| s as f64).sum();
+                                                mono.push(sum * inv);
+                                            }
+                                        }
+                                        handle(&mono);
+                                    },
+                                    err_cb,
+                                    None,
+                                )
+                            }
+                            SampleFormat::U16 => {
+                                let mut handle = make_handler(in_sr);
+                                let mut mono = Vec::new();
+                                in_dev.build_input_stream(
+                                    &in_cfg,
+                                    move |data: &[u16], _| {
+                                        mono.clear();
+                                        if in_channels <= 1 {
+                                            mono.extend(data.iter().map(|&s| {
+                                                ((s as f64) - 32768.0) / 32768.0
+                                            }));
+                                        } else {
+                                            let inv = 1.0 / ((in_channels as f64) * 32768.0);
+                                            for frame in data.chunks_exact(in_channels) {
+                                                let sum: f64 = frame
+                                                    .iter()
+                                                    .map(|&s| (s as f64) - 32768.0)
+                                                    .sum();
+                                                mono.push(sum * inv);
+                                            }
+                                        }
+                                        handle(&mono);
+                                    },
+                                    err_cb,
+                                    None,
+                                )
+                            }
+                            other => {
+                                let _ = in_init_tx.send(Err(AudioError::Config(format!(
+                                    "unsupported input sample format: {other:?}"
+                                ))));
+                                return;
+                            }
+                        };
+                        let stream = match build_res {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = in_init_tx.send(Err(AudioError::Stream(e.to_string())));
+                                return;
+                            }
+                        };
+                        if let Err(e) = stream.play() {
+                            let _ = in_init_tx.send(Err(AudioError::Stream(e.to_string())));
+                            return;
+                        }
+                        let _ = in_init_tx.send(Ok(()));
+                        let mut g = cv_in.0.lock().unwrap();
+                        while !closed_in.load(Ordering::Relaxed) {
+                            let (ng, _) =
+                                cv_in.1.wait_timeout(g, Duration::from_millis(200)).unwrap();
+                            g = ng;
+                        }
+                        drop(stream);
                     }
-                    SampleFormat::I16 => {
-                        let mut handle = make_callback_handler();
-                        let mut mono = Vec::new();
-                        in_dev.build_input_stream(
-                            &in_cfg,
-                            move |data: &[i16], _| {
-                                mono.clear();
-                                if in_channels <= 1 {
-                                    mono.extend(data.iter().map(|&s| (s as f64) / 32768.0));
-                                } else {
-                                    let inv = 1.0 / ((in_channels as f64) * 32768.0);
-                                    for frame in data.chunks_exact(in_channels) {
-                                        let sum: f64 = frame.iter().map(|&s| s as f64).sum();
-                                        mono.push(sum * inv);
-                                    }
-                                }
-                                handle(&mono);
-                            },
-                            err_cb,
-                            None,
-                        )
+                    #[cfg(target_os = "linux")]
+                    AudioTarget::AlsaPipeWire { pcm_name } => {
+                        run_alsa_capture_thread(
+                            pcm_name,
+                            closed_in,
+                            health_in,
+                            in_init_tx,
+                            make_handler,
+                        );
                     }
-                    SampleFormat::U16 => {
-                        let mut handle = make_callback_handler();
-                        let mut mono = Vec::new();
-                        in_dev.build_input_stream(
-                            &in_cfg,
-                            move |data: &[u16], _| {
-                                mono.clear();
-                                if in_channels <= 1 {
-                                    mono.extend(
-                                        data.iter().map(|&s| ((s as f64) - 32768.0) / 32768.0),
-                                    );
-                                } else {
-                                    let inv = 1.0 / ((in_channels as f64) * 32768.0);
-                                    for frame in data.chunks_exact(in_channels) {
-                                        let sum: f64 =
-                                            frame.iter().map(|&s| (s as f64) - 32768.0).sum();
-                                        mono.push(sum * inv);
-                                    }
-                                }
-                                handle(&mono);
-                            },
-                            err_cb,
-                            None,
-                        )
-                    }
-                    other => {
-                        let _ = init_tx.send(Err(AudioError::Config(format!(
-                            "unsupported input sample format: {other:?}"
-                        ))));
-                        return;
-                    }
-                };
-                let stream = match build_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(AudioError::Stream(e.to_string())));
-                        return;
-                    }
-                };
-                if let Err(e) = stream.play() {
-                    let _ = init_tx.send(Err(AudioError::Stream(e.to_string())));
-                    return;
                 }
-                let _ = init_tx.send(Ok(()));
-                let mut g = cv_in.0.lock().unwrap();
-                while !closed_in.load(Ordering::Relaxed) {
-                    let (ng, _) = cv_in.1.wait_timeout(g, Duration::from_millis(200)).unwrap();
-                    g = ng;
-                }
-                drop(stream);
             })
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
-        match init_rx.recv() {
+        match in_init_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 closed.store(true, Ordering::SeqCst);
@@ -882,6 +1620,83 @@ impl SoundcardRigBackend {
                 let _ = in_stream_thread.join();
                 ptt.close();
                 return Err(AudioError::Stream("input audio thread exited during init".into()));
+            }
+        }
+
+        // Spawn persistent TX output stream thread (mirrors `in_stream_thread`).
+        let (out_init_tx, out_init_rx) = mpsc::sync_channel::<Result<(), AudioError>>(1);
+        let closed_out = Arc::clone(&closed);
+        let cv_out = Arc::clone(&tx_abort_cv);
+        let tx_out_thread = Arc::clone(&tx_out);
+        let out_stream_thread = thread::Builder::new()
+            .name("ohf-rig-out".into())
+            .spawn(move || match out_target {
+                AudioTarget::Cpal(out_dev) => {
+                    let mut stream_opt = match build_cpal_output_stream(&out_dev, &tx_out_thread) {
+                        Ok((s, _)) => Some(s),
+                        Err(e) => {
+                            let _ = out_init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = out_init_tx.send(Ok(()));
+                    let mut g = cv_out.0.lock().unwrap();
+                    while !closed_out.load(Ordering::Relaxed) {
+                        let (ng, _) =
+                            cv_out.1.wait_timeout(g, Duration::from_millis(200)).unwrap();
+                        g = ng;
+                        if closed_out.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if tx_out_thread.stream_error.load(Ordering::SeqCst) {
+                            drop(g);
+                            stream_opt.take();
+                            thread::sleep(Duration::from_millis(250));
+                            if !closed_out.load(Ordering::Relaxed) {
+                                if let Ok((new_stream, _)) =
+                                    build_cpal_output_stream(&out_dev, &tx_out_thread)
+                                {
+                                    stream_opt = Some(new_stream);
+                                }
+                            }
+                            g = cv_out.0.lock().unwrap();
+                        }
+                    }
+                    drop(g);
+                    drop(stream_opt);
+                }
+                #[cfg(target_os = "linux")]
+                AudioTarget::AlsaPipeWire { pcm_name } => {
+                    run_alsa_playback_thread(pcm_name, closed_out, tx_out_thread, out_init_tx);
+                }
+            })
+            .map_err(|e| AudioError::Stream(e.to_string()))?;
+
+        match out_init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                closed.store(true, Ordering::SeqCst);
+                {
+                    let _g = tx_abort_cv.0.lock().unwrap();
+                    tx_abort_cv.1.notify_all();
+                }
+                let _ = in_stream_thread.join();
+                let _ = out_stream_thread.join();
+                ptt.close();
+                return Err(e);
+            }
+            Err(_) => {
+                closed.store(true, Ordering::SeqCst);
+                {
+                    let _g = tx_abort_cv.0.lock().unwrap();
+                    tx_abort_cv.1.notify_all();
+                }
+                let _ = in_stream_thread.join();
+                let _ = out_stream_thread.join();
+                ptt.close();
+                return Err(AudioError::Stream(
+                    "output audio thread exited during init".into(),
+                ));
             }
         }
 
@@ -943,7 +1758,7 @@ impl SoundcardRigBackend {
         };
 
         Ok(Self {
-            output_device: out_dev,
+            tx_out,
             ptt,
             cat,
             ptt_lead_ms: cfg.ptt_lead_ms,
@@ -970,6 +1785,7 @@ impl SoundcardRigBackend {
             on_audio_tap,
             on_audio_warning,
             in_stream_thread: Mutex::new(Some(in_stream_thread)),
+            out_stream_thread: Mutex::new(Some(out_stream_thread)),
             proc_thread: Mutex::new(Some(proc_thread)),
         })
     }
@@ -998,169 +1814,48 @@ impl SoundcardRigBackend {
         self.tx_abort.load(Ordering::SeqCst)
     }
 
+    fn wait_for_output_stream_ready(&self) -> Result<(), AudioError> {
+        if !self.tx_out.stream_error.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.tx_out.stream_error.load(Ordering::SeqCst) {
+            if self.tx_abort.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+                return Err(AudioError::Stream("TX aborted while output stream recovering".into()));
+            }
+            if Instant::now() >= deadline {
+                return Err(AudioError::Stream("persistent output stream unavailable".into()));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
     fn play_oneshot_buffer(&self, samples_48k: &[f64]) -> Result<(), AudioError> {
-        let (out_cfg, out_fmt) = pick_stream_config(&self.output_device, false)?;
-        let out_sr = out_cfg.sample_rate.0;
-        let out_ch = out_cfg.channels as usize;
+        if samples_48k.is_empty()
+            || self.tx_abort.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        self.wait_for_output_stream_ready()?;
+        let out_sr = self.tx_out.sample_rate();
         let buf: Arc<Vec<f32>> = Arc::new(
             SincResampler::resample_buffer(samples_48k, AUDIO_FS_HZ, out_sr)
                 .into_iter()
                 .map(|v| v as f32)
                 .collect(),
         );
-        let pos = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        let abort_c = Arc::clone(&self.tx_abort);
-        let closed_c = Arc::clone(&self.closed);
-        let cv_c = Arc::clone(&self.tx_abort_cv);
-
-        let build_stream = || -> Result<Stream, cpal::BuildStreamError> {
-            let err_cb = |_| {};
-            match out_fmt {
-                SampleFormat::F32 => {
-                    let buf_c = Arc::clone(&buf);
-                    let pos_c = Arc::clone(&pos);
-                    let done_c = Arc::clone(&done);
-                    let abort_cb = Arc::clone(&abort_c);
-                    let closed_cb = Arc::clone(&closed_c);
-                    let cv_cb = Arc::clone(&cv_c);
-                    self.output_device.build_output_stream(
-                        &out_cfg,
-                        move |data: &mut [f32], _| {
-                            let frames = data.len() / out_ch.max(1);
-                            if abort_cb.load(Ordering::Relaxed)
-                                || closed_cb.load(Ordering::Relaxed)
-                                || done_c.load(Ordering::Relaxed)
-                            {
-                                data.fill(0.0);
-                                if !done_c.swap(true, Ordering::SeqCst) {
-                                    let _g = cv_cb.0.lock().unwrap();
-                                    cv_cb.1.notify_all();
-                                }
-                                return;
-                            }
-                            let p0 = pos_c.load(Ordering::Relaxed);
-                            let n = buf_c.len();
-                            for f in 0..frames {
-                                let s = if p0 + f < n { buf_c[p0 + f] } else { 0.0 };
-                                for ch in 0..out_ch.max(1) {
-                                    data[f * out_ch.max(1) + ch] = s;
-                                }
-                            }
-                            let next = (p0 + frames).min(n);
-                            pos_c.store(next, Ordering::Relaxed);
-                            if next >= n && !done_c.swap(true, Ordering::SeqCst) {
-                                let _g = cv_cb.0.lock().unwrap();
-                                cv_cb.1.notify_all();
-                            }
-                        },
-                        err_cb,
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let buf_c = Arc::clone(&buf);
-                    let pos_c = Arc::clone(&pos);
-                    let done_c = Arc::clone(&done);
-                    let abort_cb = Arc::clone(&abort_c);
-                    let closed_cb = Arc::clone(&closed_c);
-                    let cv_cb = Arc::clone(&cv_c);
-                    self.output_device.build_output_stream(
-                        &out_cfg,
-                        move |data: &mut [i16], _| {
-                            let frames = data.len() / out_ch.max(1);
-                            if abort_cb.load(Ordering::Relaxed)
-                                || closed_cb.load(Ordering::Relaxed)
-                                || done_c.load(Ordering::Relaxed)
-                            {
-                                data.fill(0);
-                                if !done_c.swap(true, Ordering::SeqCst) {
-                                    let _g = cv_cb.0.lock().unwrap();
-                                    cv_cb.1.notify_all();
-                                }
-                                return;
-                            }
-                            let p0 = pos_c.load(Ordering::Relaxed);
-                            let n = buf_c.len();
-                            for f in 0..frames {
-                                let s = if p0 + f < n {
-                                    (buf_c[p0 + f] * 32767.0).round().clamp(-32768.0, 32767.0) as i16
-                                } else {
-                                    0
-                                };
-                                for ch in 0..out_ch.max(1) {
-                                    data[f * out_ch.max(1) + ch] = s;
-                                }
-                            }
-                            let next = (p0 + frames).min(n);
-                            pos_c.store(next, Ordering::Relaxed);
-                            if next >= n && !done_c.swap(true, Ordering::SeqCst) {
-                                let _g = cv_cb.0.lock().unwrap();
-                                cv_cb.1.notify_all();
-                            }
-                        },
-                        err_cb,
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let buf_c = Arc::clone(&buf);
-                    let pos_c = Arc::clone(&pos);
-                    let done_c = Arc::clone(&done);
-                    let abort_cb = Arc::clone(&abort_c);
-                    let closed_cb = Arc::clone(&closed_c);
-                    let cv_cb = Arc::clone(&cv_c);
-                    self.output_device.build_output_stream(
-                        &out_cfg,
-                        move |data: &mut [u16], _| {
-                            let frames = data.len() / out_ch.max(1);
-                            if abort_cb.load(Ordering::Relaxed)
-                                || closed_cb.load(Ordering::Relaxed)
-                                || done_c.load(Ordering::Relaxed)
-                            {
-                                data.fill(32768);
-                                if !done_c.swap(true, Ordering::SeqCst) {
-                                    let _g = cv_cb.0.lock().unwrap();
-                                    cv_cb.1.notify_all();
-                                }
-                                return;
-                            }
-                            let p0 = pos_c.load(Ordering::Relaxed);
-                            let n = buf_c.len();
-                            for f in 0..frames {
-                                let s = if p0 + f < n {
-                                    ((buf_c[p0 + f] * 32767.0) + 32768.0)
-                                        .round()
-                                        .clamp(0.0, 65535.0) as u16
-                                } else {
-                                    32768
-                                };
-                                for ch in 0..out_ch.max(1) {
-                                    data[f * out_ch.max(1) + ch] = s;
-                                }
-                            }
-                            let next = (p0 + frames).min(n);
-                            pos_c.store(next, Ordering::Relaxed);
-                            if next >= n && !done_c.swap(true, Ordering::SeqCst) {
-                                let _g = cv_cb.0.lock().unwrap();
-                                cv_cb.1.notify_all();
-                            }
-                        },
-                        err_cb,
-                        None,
-                    )
-                }
-                _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
-            }
-        };
-
-        let stream = build_stream().map_err(|e| AudioError::Stream(e.to_string()))?;
-        stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
+        self.tx_out.start_oneshot(Arc::clone(&buf), Arc::clone(&done));
 
         let hard_deadline = Instant::now()
             + Duration::from_secs_f64((buf.len() as f64) / (out_sr as f64) + 3.0);
         let mut g = self.tx_abort_cv.0.lock().unwrap();
-        while !done.load(Ordering::SeqCst) && !self.tx_abort.load(Ordering::SeqCst) {
+        while !done.load(Ordering::SeqCst)
+            && !self.tx_abort.load(Ordering::SeqCst)
+            && !self.closed.load(Ordering::SeqCst)
+        {
             let Some(rem) = hard_deadline.checked_duration_since(Instant::now()) else {
                 println!("[ohf-tx] WARNING: TX OutputStream wait timed out; forcing clean TX recovery.");
                 break;
@@ -1173,7 +1868,7 @@ impl SoundcardRigBackend {
             g = ng;
         }
         drop(g);
-        drop(stream);
+        self.tx_out.clear_job();
         Ok(())
     }
 
@@ -1181,6 +1876,7 @@ impl SoundcardRigBackend {
         self.closed.store(true, Ordering::SeqCst);
         self.tx_stopped.store(true, Ordering::SeqCst);
         self.tx_abort.store(true, Ordering::SeqCst);
+        self.tx_out.clear_job();
         {
             let _g = self.tx_abort_cv.0.lock().unwrap();
             self.tx_abort_cv.1.notify_all();
@@ -1189,6 +1885,9 @@ impl SoundcardRigBackend {
             self.abort_tx();
         }
         if let Some(h) = self.in_stream_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.out_stream_thread.lock().unwrap().take() {
             let _ = h.join();
         }
         self.ptt.close();
@@ -1360,181 +2059,45 @@ impl L2RigBackend for SoundcardRigBackend {
         }
 
         if !self.tx_abort.load(Ordering::SeqCst) {
-            if let Ok((out_cfg, out_fmt)) = pick_stream_config(&self.output_device, false) {
-                let out_sr = out_cfg.sample_rate.0;
-                let out_ch = out_cfg.channels as usize;
-                let base = Arc::new(SincResampler::resample_buffer(loop_audio, AUDIO_FS_HZ, out_sr));
-                let pos = Arc::new(AtomicUsize::new(0));
-                let lead_left = Arc::new(AtomicUsize::new((0.04 * (out_sr as f64)) as usize));
-                let prev_gain = Arc::new(Mutex::new(self.get_tx_gain()));
-                let gain_bits = Arc::clone(&self.tx_gain_bits);
-                let abort_c = Arc::clone(&self.tx_abort);
-                let closed_c = Arc::clone(&self.closed);
-                let tap_c = Arc::clone(&self.on_audio_tap);
+            if let Err(e) = self.wait_for_output_stream_ready() {
+                eprintln!("[ohf-tx] Continuous output audio error: {e}");
+            } else {
+                let out_sr = self.tx_out.sample_rate();
+                let base = Arc::new(SincResampler::resample_buffer(
+                    loop_audio,
+                    AUDIO_FS_HZ,
+                    out_sr,
+                ));
+                let lead_left = (0.04 * (out_sr as f64)) as usize;
                 let deadline = t0 + Duration::from_secs_f64(limit);
                 let timed_out_flag = Arc::new(AtomicBool::new(false));
-                let to_c = Arc::clone(&timed_out_flag);
-                let cv_c = Arc::clone(&self.tx_abort_cv);
+                self.tx_out.start_continuous(
+                    base,
+                    lead_left,
+                    self.get_tx_gain(),
+                    deadline,
+                    Arc::clone(&timed_out_flag),
+                );
 
-                let stream_res = match out_fmt {
-                    SampleFormat::F32 => {
-                        let base_c = Arc::clone(&base);
-                        let pos_c = Arc::clone(&pos);
-                        let lead_c = Arc::clone(&lead_left);
-                        let pg_c = Arc::clone(&prev_gain);
-                        let gb_c = Arc::clone(&gain_bits);
-                        let ab_c = Arc::clone(&abort_c);
-                        let cl_c = Arc::clone(&closed_c);
-                        let tp_c = Arc::clone(&tap_c);
-                        let to_cb = Arc::clone(&to_c);
-                        let cv_cb = Arc::clone(&cv_c);
-                        let mut tap_buf = Vec::new();
-                        self.output_device.build_output_stream(
-                            &out_cfg,
-                            move |data: &mut [f32], _| {
-                                let frames = data.len() / out_ch.max(1);
-                                if ab_c.load(Ordering::Relaxed) || cl_c.load(Ordering::Relaxed) {
-                                    data.fill(0.0);
-                                    return;
-                                }
-                                if Instant::now() >= deadline {
-                                    to_cb.store(true, Ordering::SeqCst);
-                                    data.fill(0.0);
-                                    let _g = cv_cb.0.lock().unwrap();
-                                    cv_cb.1.notify_all();
-                                    return;
-                                }
-                                let ll = lead_c.load(Ordering::Relaxed);
-                                if ll >= frames {
-                                    lead_c.store(ll - frames, Ordering::Relaxed);
-                                    data.fill(0.0);
-                                    return;
-                                }
-                                let target_g = f64::from_bits(gb_c.load(Ordering::Relaxed));
-                                let mut pg = pg_c.lock().unwrap();
-                                let start_g = *pg;
-                                *pg = target_g;
-                                drop(pg);
-
-                                let mut p = pos_c.load(Ordering::Relaxed);
-                                let denom = (frames.saturating_sub(ll).saturating_sub(1)).max(1) as f64;
-                                tap_buf.clear();
-                                for f in 0..frames {
-                                    let s = if f < ll {
-                                        0.0
-                                    } else {
-                                        let raw = base_c[p];
-                                        p = (p + 1) % base_c.len();
-                                        let frac = ((f - ll) as f64) / denom;
-                                        let g = start_g + (target_g - start_g) * frac;
-                                        (raw * g).clamp(-0.99, 0.99)
-                                    };
-                                    tap_buf.push(s);
-                                    for ch in 0..out_ch.max(1) {
-                                        data[f * out_ch.max(1) + ch] = s as f32;
-                                    }
-                                }
-                                lead_c.store(0, Ordering::Relaxed);
-                                pos_c.store(p, Ordering::Relaxed);
-                                if let Some(cb) = tp_c.lock().unwrap().clone() {
-                                    cb(&tap_buf, true);
-                                }
-                            },
-                            |_| {},
-                            None,
-                        )
-                    }
-                    _ => {
-                        let base_c = Arc::clone(&base);
-                        let pos_c = Arc::clone(&pos);
-                        let lead_c = Arc::clone(&lead_left);
-                        let pg_c = Arc::clone(&prev_gain);
-                        let gb_c = Arc::clone(&gain_bits);
-                        let ab_c = Arc::clone(&abort_c);
-                        let cl_c = Arc::clone(&closed_c);
-                        let tp_c = Arc::clone(&tap_c);
-                        let to_cb = Arc::clone(&to_c);
-                        let cv_cb = Arc::clone(&cv_c);
-                        let mut tap_buf = Vec::new();
-                        self.output_device.build_output_stream(
-                            &out_cfg,
-                            move |data: &mut [i16], _| {
-                                let frames = data.len() / out_ch.max(1);
-                                if ab_c.load(Ordering::Relaxed) || cl_c.load(Ordering::Relaxed) {
-                                    data.fill(0);
-                                    return;
-                                }
-                                if Instant::now() >= deadline {
-                                    to_cb.store(true, Ordering::SeqCst);
-                                    data.fill(0);
-                                    let _g = cv_cb.0.lock().unwrap();
-                                    cv_cb.1.notify_all();
-                                    return;
-                                }
-                                let ll = lead_c.load(Ordering::Relaxed);
-                                if ll >= frames {
-                                    lead_c.store(ll - frames, Ordering::Relaxed);
-                                    data.fill(0);
-                                    return;
-                                }
-                                let target_g = f64::from_bits(gb_c.load(Ordering::Relaxed));
-                                let mut pg = pg_c.lock().unwrap();
-                                let start_g = *pg;
-                                *pg = target_g;
-                                drop(pg);
-                                let mut p = pos_c.load(Ordering::Relaxed);
-                                let denom = (frames.saturating_sub(ll).saturating_sub(1)).max(1) as f64;
-                                tap_buf.clear();
-                                for f in 0..frames {
-                                    let s = if f < ll {
-                                        0.0
-                                    } else {
-                                        let raw = base_c[p];
-                                        p = (p + 1) % base_c.len();
-                                        let frac = ((f - ll) as f64) / denom;
-                                        let g = start_g + (target_g - start_g) * frac;
-                                        (raw * g).clamp(-0.99, 0.99)
-                                    };
-                                    tap_buf.push(s);
-                                    let q = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-                                    for ch in 0..out_ch.max(1) {
-                                        data[f * out_ch.max(1) + ch] = q;
-                                    }
-                                }
-                                lead_c.store(0, Ordering::Relaxed);
-                                pos_c.store(p, Ordering::Relaxed);
-                                if let Some(cb) = tp_c.lock().unwrap().clone() {
-                                    cb(&tap_buf, true);
-                                }
-                            },
-                            |_| {},
-                            None,
-                        )
-                    }
-                };
-
-                if let Ok(stream) = stream_res {
-                    if stream.play().is_ok() {
-                        let mut g = self.tx_abort_cv.0.lock().unwrap();
-                        while !self.tx_abort.load(Ordering::SeqCst)
-                            && !timed_out_flag.load(Ordering::SeqCst)
-                        {
-                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                                timed_out_flag.store(true, Ordering::SeqCst);
-                                break;
-                            };
-                            let (ng, _) = self
-                                .tx_abort_cv
-                                .1
-                                .wait_timeout(g, rem.min(Duration::from_millis(50)))
-                                .unwrap();
-                            g = ng;
-                        }
-                        drop(g);
-                        timed_out = timed_out_flag.load(Ordering::SeqCst);
-                    }
-                    drop(stream);
+                let mut g = self.tx_abort_cv.0.lock().unwrap();
+                while !self.tx_abort.load(Ordering::SeqCst)
+                    && !self.closed.load(Ordering::SeqCst)
+                    && !timed_out_flag.load(Ordering::SeqCst)
+                {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        timed_out_flag.store(true, Ordering::SeqCst);
+                        break;
+                    };
+                    let (ng, _) = self
+                        .tx_abort_cv
+                        .1
+                        .wait_timeout(g, rem.min(Duration::from_millis(50)))
+                        .unwrap();
+                    g = ng;
                 }
+                drop(g);
+                self.tx_out.clear_job();
+                timed_out = timed_out_flag.load(Ordering::SeqCst);
             }
         }
 
@@ -1869,5 +2432,133 @@ mod tests {
             (rms_down - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02,
             "downsampled RMS {rms_down:.4} drifted from 1/sqrt(2)"
         );
+    }
+
+    fn make_tx_out(gain: f64) -> TxOutputShared {
+        TxOutputShared::new(
+            Arc::new(AtomicU64::new(gain.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new((Mutex::new(()), Condvar::new())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    #[test]
+    fn persistent_tx_outputs_exact_silence_while_idle_across_all_sample_formats() {
+        let tx = make_tx_out(0.5);
+        let mut mono = Vec::new();
+        let mut tap = Vec::new();
+
+        let mut f32_buf = vec![0.42_f32; 16];
+        tx.fill_f32(&mut f32_buf, 2, &mut mono, &mut tap);
+        assert!(f32_buf.iter().all(|&s| s == 0.0));
+
+        let mut i16_buf = vec![1234_i16; 16];
+        tx.fill_i16(&mut i16_buf, 2, &mut mono, &mut tap);
+        assert!(i16_buf.iter().all(|&s| s == 0));
+
+        let mut u16_buf = vec![99_u16; 16];
+        tx.fill_u16(&mut u16_buf, 2, &mut mono, &mut tap);
+        assert!(u16_buf.iter().all(|&s| s == 32768));
+    }
+
+    #[test]
+    fn persistent_tx_oneshot_streams_burst_signals_done_and_returns_to_silence() {
+        let tx = make_tx_out(0.5);
+        let done = Arc::new(AtomicBool::new(false));
+        let burst = Arc::new(vec![0.1_f32, 0.2, 0.3, 0.4, 0.5]);
+        tx.start_oneshot(burst, Arc::clone(&done));
+
+        let mut mono = Vec::new();
+        let mut tap = Vec::new();
+
+        // First callback reads 3 stereo frames -> [0.1, 0.1, 0.2, 0.2, 0.3, 0.3]
+        let mut buf = vec![-1.0_f32; 6];
+        tx.fill_f32(&mut buf, 2, &mut mono, &mut tap);
+        assert_eq!(buf, vec![0.1, 0.1, 0.2, 0.2, 0.3, 0.3]);
+        assert!(!done.load(Ordering::SeqCst));
+
+        // Second callback finishes remaining 2 frames and pads trailing frame with exact 0.0.
+        let mut buf2 = vec![-1.0_f32; 6];
+        tx.fill_f32(&mut buf2, 2, &mut mono, &mut tap);
+        assert_eq!(buf2, vec![0.4, 0.4, 0.5, 0.5, 0.0, 0.0]);
+        assert!(done.load(Ordering::SeqCst));
+        assert!(!tx.active.load(Ordering::Acquire));
+
+        // Subsequent idle callbacks remain exact silence.
+        let mut idle = vec![9.0_f32; 4];
+        tx.fill_f32(&mut idle, 1, &mut mono, &mut tap);
+        assert_eq!(idle, vec![0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn persistent_tx_abort_immediately_mutes_to_exact_silence() {
+        let tx = make_tx_out(0.5);
+        let done = Arc::new(AtomicBool::new(false));
+        tx.start_oneshot(Arc::new(vec![0.8_f32; 100]), Arc::clone(&done));
+
+        let mut mono = Vec::new();
+        let mut tap = Vec::new();
+        let mut first = vec![0.0_f32; 4];
+        tx.fill_f32(&mut first, 1, &mut mono, &mut tap);
+        assert_eq!(first, vec![0.8; 4]);
+
+        tx.tx_abort.store(true, Ordering::SeqCst);
+        let mut after_abort = vec![0.5_f32; 4];
+        tx.fill_f32(&mut after_abort, 1, &mut mono, &mut tap);
+        assert_eq!(after_abort, vec![0.0; 4]);
+        assert!(done.load(Ordering::SeqCst));
+        assert!(!tx.active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn persistent_tx_continuous_ramps_gain_calls_tap_and_expires_cleanly() {
+        let tx = make_tx_out(0.25);
+        let tapped: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let tap_c = Arc::clone(&tapped);
+        *tx.on_audio_tap.lock().unwrap() = Some(Arc::new(move |s: &[f64], is_tx: bool| {
+            assert!(is_tx);
+            tap_c.lock().unwrap().extend_from_slice(s);
+        }));
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let base = Arc::new(vec![1.0_f64; 4]);
+        tx.start_continuous(
+            base,
+            2, // 2 lead-zero frames
+            0.25,
+            Instant::now() + Duration::from_secs(5),
+            Arc::clone(&timed_out),
+        );
+
+        // Ramp gain to 0.75 before first callback; first 2 frames are lead zeros, next 3 ramp 0.25 -> 0.50 -> 0.75.
+        tx.tx_gain_bits.store(0.75_f64.to_bits(), Ordering::Relaxed);
+        let mut mono = Vec::new();
+        let mut tap = Vec::new();
+        let mut out = vec![0.0_f32; 5];
+        tx.fill_f32(&mut out, 1, &mut mono, &mut tap);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert!((out[2] - 0.25).abs() < 1e-6);
+        assert!((out[3] - 0.50).abs() < 1e-6);
+        assert!((out[4] - 0.75).abs() < 1e-6);
+        assert_eq!(tapped.lock().unwrap().len(), 5);
+        assert!(!timed_out.load(Ordering::SeqCst));
+
+        // Expired continuous job stops cleanly and writes exact zeros.
+        let timed_out2 = Arc::new(AtomicBool::new(false));
+        tx.start_continuous(
+            Arc::new(vec![1.0_f64; 4]),
+            0,
+            0.5,
+            Instant::now() - Duration::from_millis(1),
+            Arc::clone(&timed_out2),
+        );
+        let mut expired = vec![0.5_f32; 4];
+        tx.fill_f32(&mut expired, 1, &mut mono, &mut tap);
+        assert_eq!(expired, vec![0.0; 4]);
+        assert!(timed_out2.load(Ordering::SeqCst));
+        assert!(!tx.active.load(Ordering::Acquire));
     }
 }

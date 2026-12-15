@@ -870,7 +870,21 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
             let val = if selected && app.input_mode == InputMode::SetupEdit {
                 format!("{}_", app.setup_edit_buf)
             } else {
-                field.value_from(&st.config)
+                match field {
+                    SetupField::AudioIn if !st.audio_inputs.is_empty() => {
+                        ohf_app::audio_select::audio_selection_text(
+                            &st.config.audio_in,
+                            &st.audio_inputs,
+                        )
+                    }
+                    SetupField::AudioOut if !st.audio_outputs.is_empty() => {
+                        ohf_app::audio_select::audio_selection_text(
+                            &st.config.audio_out,
+                            &st.audio_outputs,
+                        )
+                    }
+                    _ => field.value_from(&st.config),
+                }
             };
             let style = if selected {
                 if app.input_mode == InputMode::SetupEdit {

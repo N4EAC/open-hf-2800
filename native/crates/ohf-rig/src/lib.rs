@@ -8,6 +8,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 pub mod audio;
 pub mod busy;
 pub mod detector;
+pub mod pipewire;
 pub mod ptt;
 pub mod rigctld;
 pub mod udp;
