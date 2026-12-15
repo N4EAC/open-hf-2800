@@ -427,6 +427,14 @@ fn run_busy_replay(wav: &Path, cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// One `--list-audio` line. Devices without a numeric index (PipeWire nodes) show `[--]`: they are
+/// selected only by their quoted ID, and a bare number would pick a different (ALSA/cpal) device.
+fn list_audio_line(d: &ohf_proto::AudioDeviceInfo) -> String {
+    let sr = d.sample_rates.first().copied().unwrap_or(48000);
+    let idx = d.index.map_or_else(|| "--".to_owned(), |i| format!("{i:2}"));
+    format!("  [{idx}] \"{}\" (default={}, sr={} Hz)", d.id, d.is_default, sr)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -477,26 +485,12 @@ fn main() -> ExitCode {
                     "Available audio devices. Use the quoted \"name, host API\" for --audio-in / --audio-out:"
                 );
                 println!("Inputs:");
-                for d in inputs {
-                    let sr = d.sample_rates.first().copied().unwrap_or(48000);
-                    println!(
-                        "  [{:2}] \"{}\" (default={}, sr={} Hz)",
-                        d.index.unwrap_or(0),
-                        d.id,
-                        d.is_default,
-                        sr
-                    );
+                for d in &inputs {
+                    println!("{}", list_audio_line(d));
                 }
                 println!("Outputs:");
-                for d in outputs {
-                    let sr = d.sample_rates.first().copied().unwrap_or(48000);
-                    println!(
-                        "  [{:2}] \"{}\" (default={}, sr={} Hz)",
-                        d.index.unwrap_or(0),
-                        d.id,
-                        d.is_default,
-                        sr
-                    );
+                for d in &outputs {
+                    println!("{}", list_audio_line(d));
                 }
                 return ExitCode::SUCCESS;
             }
@@ -1307,5 +1301,22 @@ mod tests {
         assert_eq!(build_version_from(Some(&bin)), "0.5.0-beta.1");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_audio_shows_no_index_for_pipewire_devices() {
+        let mut d = ohf_proto::AudioDeviceInfo {
+            id: "FTdx10, PipeWire".into(),
+            name: "FTdx10".into(),
+            is_default: false,
+            sample_rates: vec![48_000],
+            hostapi: Some("PipeWire".into()),
+            index: None,
+        };
+        // A bare "0" would select cpal device 0, not this node: never print one.
+        assert_eq!(crate::list_audio_line(&d), "  [--] \"FTdx10, PipeWire\" (default=false, sr=48000 Hz)");
+        d.id = "USB Audio CODEC, ALSA".into();
+        d.index = Some(3);
+        assert_eq!(crate::list_audio_line(&d), "  [ 3] \"USB Audio CODEC, ALSA\" (default=false, sr=48000 Hz)");
     }
 }

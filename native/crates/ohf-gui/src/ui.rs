@@ -5413,8 +5413,9 @@ fn audio_device_picker(
             )
             .on_hover_text(
                 "Any part of the device name; case doesn't matter and every word must match. \
-                 On Linux ALSA use the stable part (\"USB Audio CODEC\"), not the (hw:N,M) card number, \
-                 which changes after a replug or reboot.",
+                 On Linux PipeWire you can pick a WirePlumber device above or type its name \
+                 (e.g. \"FTdx10\"). On Linux ALSA use the stable part (\"USB Audio CODEC\"), \
+                 not the (hw:N,M) card number, which changes after a replug or reboot.",
             );
         });
         if missing {

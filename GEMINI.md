@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after Claude's second review of the issue #62 shared-radio interlock work (`fix/v0.5.2-shared-radio-interlock`, uncommitted working tree) and the fixes to it.
+Last updated 2026-12-14, after implementing Issue #63 (Linux PipeWire / WirePlumber device selection + persistent TX output stream for `pavucontrol`) on `feat/v0.5.2-pipewire-audio`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -426,6 +426,19 @@ Claude's review found three issues, all fixed with regression tests (each checke
 1. **A TNC hangup during DISCONNECTING aborted the teardown (important).** Pat/linbpq sending DISCONNECT and then closing the socket while the DISCONNECT (or EOT ID) waited for a clear channel triggered the hangup ABORT: the peer was never told (it kept repeating DATA, #62 symptom 2) and the station skipped its end-of-communication ID. The hangup ABORT now applies only while CONNECTING/CONNECTED; a disconnect already under way finishes. This is not an exception to the silent-ABORT decision above: it is a DISCONNECT the host asked for. Tests: step 8 of `winlink_ctrl_hangup_aborts_session_and_cwid_command_wires_engine_issue_62` and the matching step in the Python shim test.
 2. **`connect()` silently took over a live session (pre-existing).** It never checked the link state, so a Pat CONNECT (or a second GUI/API CONNECT) while CONNECTING/CONNECTED replaced the session with no DISCONNECT to the old peer. `connect()` now returns `EngineError::Busy` (Python raises `LinkBusyError`, a `RuntimeError`) unless IDLE or DISCONNECTING; the API servers return it as `ok: false`. Both Winlink shims answer `WRONG` and only claim session ownership after `connect()` succeeds. Tests: step 6b of the Rust shim test and the matching Python step.
 3. **This entry was missing (nit).**
+
+## Issue #63 — Linux PipeWire / WirePlumber device selection & persistent TX stream (`feat/v0.5.2-pipewire-audio`)
+
+Implemented on `feat/v0.5.2-pipewire-audio` off `main` (`45f2692`):
+- **Linux PipeWire discovery & direct per-stream routing (`ohf-rig/src/pipewire.rs`, `ohf-rig/src/audio.rs`):**
+  - When ALSA exposes `"pipewire"`, `probe_audio_devices()` queries live PipeWire endpoints via `pw-dump` (with `pactl -f json` fallback and bounded timeouts; silently skipped on headless ALSA-only hosts) and prepends `Audio/Source` / `Audio/Source/Virtual` / `Audio/Duplex` inputs and `Audio/Sink` / `Audio/Duplex` outputs with `hostapi: Some("PipeWire")` and `index: None` (avoiding legacy numeric index collisions).
+  - Unique WirePlumber `node.description` names get reboot-safe IDs `"<description>, PipeWire"` (resolved dynamically to the current `node.name` at open so identical PCM290x USB codecs whose `.2` suffix swaps across reboots still follow WirePlumber's port-pinned names); duplicate un-renamed descriptions fall back to `"pipewire:<node.name>"` with `[<node.name>]` label disambiguation in `ohf-app/src/audio_select.rs`.
+  - Direct per-stream routing uses `alsa = "0.9"` (already in `Cargo.lock`, zero new shared libs or env-var mutation) opening `pipewire:NODE="<escaped node.name>"`. Because `pipewire-alsa` silently falls back to the default sink on an unknown `NODE`, `resolve_pipewire_selector()` validates targets against live PipeWire nodes and returns `DeviceNotFound` when missing or ambiguous.
+- **Persistent TX output stream (`ohf-rig/src/audio.rs`):**
+  - `SoundcardRigBackend::open()` now keeps a persistent `out_stream_thread` open until `close()` across both `cpal` (Windows, macOS, Linux ALSA) and Linux `alsa` PipeWire targets, driven by `TxOutputShared` (atomic fast-path idle zeros for `f32`/`i16`/`u16`, seamless one-shot bursts, continuous `CALIBRATE_TX` with live gain ramp, instant abort-to-silence, and automatic stream reopen on error). Keeps `ohf-modemd`'s Playback slider persistently visible in `pavucontrol` while idle without triggering VOX.
+- **TUI parity (`ohf-tui/src/app.rs`, `ohf-tui/src/ui.rs`):** Setup `AudioIn`/`AudioOut` now display `ohf_app::audio_select::audio_selection_text()` and cycle `Default` + `stable_id_in()` matching `ohf-gui`.
+- **Rust-only note:** PipeWire node enumeration and persistent TX output stream apply to native `ohf-rig` / `ohf-modemd`; the Python reference daemon (`sounddevice`) is unchanged.
+- **Verification:** workspace tests (`--release --locked`) and clippy (`--all-targets --locked -D warnings`) pass on `random`; live `ohf-modemd` verified on `ghostwheel` (PipeWire + WirePlumber + `pactl`): `--list-audio-json` prepends PipeWire nodes, idle daemon holds persistent Playback (`HDMI1`, non-default sink) + Recording streams in `pactl`, SIGTERM exits cleanly in ~400 ms, and missing PipeWire nodes fail with `DeviceNotFound`.
 
 
 ## Ground rules that apply to all of the above

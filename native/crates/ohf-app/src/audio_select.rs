@@ -77,12 +77,16 @@ pub fn device_label(d: &AudioDeviceInfo) -> String {
     }
 }
 
-/// Human-readable picker text, disambiguated with `(#index)` when two devices share `(name, hostapi)`.
+/// Human-readable picker text, disambiguated with `(#index)` (PortAudio/ALSA) or
+/// `[<pipewire node>]` when two devices share `(name, hostapi)`.
 pub fn device_label_in(d: &AudioDeviceInfo, devices: &[AudioDeviceInfo]) -> String {
     let base = device_label(d);
     if !candidate_is_unique(d, devices) {
         if let Some(idx) = d.index {
             return format!("{base} (#{idx})");
+        }
+        if let Some(pw_node) = d.id.strip_prefix("pipewire:") {
+            return format!("{base} [{pw_node}]");
         }
     }
     base
@@ -468,5 +472,79 @@ mod save_tests {
         // Truly missing names (and stale numeric ids) keep the "not in the list" hint.
         assert!(missing_hint("Nonexistent Radio", &devs).starts_with("Not in the device list"));
         assert!(missing_hint("7", &devs).starts_with("Not in the device list"));
+    }
+
+    #[test]
+    fn pipewire_renamed_and_duplicate_nodes_resolve_and_disambiguate_cleanly() {
+        let renamed = vec![
+            AudioDeviceInfo {
+                id: "FTdx10, PipeWire".into(),
+                name: "FTdx10".into(),
+                is_default: true,
+                sample_rates: vec![48000],
+                hostapi: Some("PipeWire".into()),
+                index: None,
+            },
+            AudioDeviceInfo {
+                id: "SignaLink, PipeWire".into(),
+                name: "SignaLink".into(),
+                is_default: false,
+                sample_rates: vec![48000],
+                hostapi: Some("PipeWire".into()),
+                index: None,
+            },
+        ];
+        assert_eq!(
+            resolve_audio_selection("FTdx10, PipeWire", &renamed),
+            AudioSelection::Found {
+                id: "FTdx10, PipeWire".into(),
+                label: "FTdx10 — PipeWire".into(),
+            }
+        );
+        // Typing a WirePlumber friendly name matches uniquely and preserves what was typed.
+        match resolve_audio_selection("signalink", &renamed) {
+            AudioSelection::Found { id, label } => {
+                assert_eq!(id, "signalink");
+                assert!(label.starts_with("SignaLink — PipeWire"), "{label}");
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+
+        // Duplicate un-renamed USB codecs under PipeWire use distinct `pipewire:<node>` IDs
+        // and show the node name in brackets for disambiguation.
+        let dupes = vec![
+            AudioDeviceInfo {
+                id: "pipewire:alsa_output.usb-CODEC-00.analog-stereo".into(),
+                name: "USB Audio CODEC".into(),
+                is_default: false,
+                sample_rates: vec![48000],
+                hostapi: Some("PipeWire".into()),
+                index: None,
+            },
+            AudioDeviceInfo {
+                id: "pipewire:alsa_output.usb-CODEC-00.analog-stereo.2".into(),
+                name: "USB Audio CODEC".into(),
+                is_default: false,
+                sample_rates: vec![48000],
+                hostapi: Some("PipeWire".into()),
+                index: None,
+            },
+        ];
+        assert_eq!(
+            stable_id_in(&dupes[1], &dupes),
+            "pipewire:alsa_output.usb-CODEC-00.analog-stereo.2"
+        );
+        assert_eq!(
+            device_label_in(&dupes[1], &dupes),
+            "USB Audio CODEC — PipeWire [alsa_output.usb-CODEC-00.analog-stereo.2]"
+        );
+        assert_eq!(
+            resolve_audio_selection("pipewire:alsa_output.usb-CODEC-00.analog-stereo.2", &dupes),
+            AudioSelection::Found {
+                id: "pipewire:alsa_output.usb-CODEC-00.analog-stereo.2".into(),
+                label: "USB Audio CODEC — PipeWire [alsa_output.usb-CODEC-00.analog-stereo.2]"
+                    .into(),
+            }
+        );
     }
 }

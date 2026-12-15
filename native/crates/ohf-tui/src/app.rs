@@ -1112,23 +1112,43 @@ impl TuiApp {
                 self.setup_dirty = true;
             }
             SetupField::AudioIn if !st.audio_inputs.is_empty() => {
-                let names: Vec<String> = st.audio_inputs.iter().map(|d| d.name.clone()).collect();
-                let idx = names
+                use ohf_app::audio_select as asel;
+                let mut ids: Vec<String> = Vec::with_capacity(st.audio_inputs.len() + 1);
+                ids.push(String::new());
+                for d in &st.audio_inputs {
+                    ids.push(asel::stable_id_in(d, &st.audio_inputs));
+                }
+                let cur_id = match asel::resolve_audio_selection(&st.config.audio_in, &st.audio_inputs) {
+                    asel::AudioSelection::Default => String::new(),
+                    asel::AudioSelection::Found { id, .. } => id,
+                    asel::AudioSelection::Missing { .. } => st.config.audio_in.clone(),
+                };
+                let idx = ids
                     .iter()
-                    .position(|n| n == &st.config.audio_in)
-                    .map(|i| (i + 1) % names.len())
+                    .position(|id| id == &cur_id)
+                    .map(|i| (i + 1) % ids.len())
                     .unwrap_or(0);
-                st.config.audio_in = names[idx].clone();
+                st.config.audio_in = ids[idx].clone();
                 self.setup_dirty = true;
             }
             SetupField::AudioOut if !st.audio_outputs.is_empty() => {
-                let names: Vec<String> = st.audio_outputs.iter().map(|d| d.name.clone()).collect();
-                let idx = names
+                use ohf_app::audio_select as asel;
+                let mut ids: Vec<String> = Vec::with_capacity(st.audio_outputs.len() + 1);
+                ids.push(String::new());
+                for d in &st.audio_outputs {
+                    ids.push(asel::stable_id_in(d, &st.audio_outputs));
+                }
+                let cur_id = match asel::resolve_audio_selection(&st.config.audio_out, &st.audio_outputs) {
+                    asel::AudioSelection::Default => String::new(),
+                    asel::AudioSelection::Found { id, .. } => id,
+                    asel::AudioSelection::Missing { .. } => st.config.audio_out.clone(),
+                };
+                let idx = ids
                     .iter()
-                    .position(|n| n == &st.config.audio_out)
-                    .map(|i| (i + 1) % names.len())
+                    .position(|id| id == &cur_id)
+                    .map(|i| (i + 1) % ids.len())
                     .unwrap_or(0);
-                st.config.audio_out = names[idx].clone();
+                st.config.audio_out = ids[idx].clone();
                 self.setup_dirty = true;
             }
             other => {
@@ -1798,5 +1818,43 @@ mod tests {
             log.lock().unwrap().iter().any(|v| v["auto_bands"] == serde_json::json!(["15m"])),
             "auto_bands edit must push SET_QSY_CONFIG"
         );
+    }
+
+    #[test]
+    fn setup_tab_cycles_audio_devices_using_stable_ids() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.audio_inputs = vec![
+                ohf_proto::AudioDeviceInfo {
+                    id: "FTdx10, PipeWire".into(),
+                    name: "FTdx10".into(),
+                    is_default: true,
+                    sample_rates: vec![48_000],
+                    hostapi: Some("PipeWire".into()),
+                    index: None,
+                },
+                ohf_proto::AudioDeviceInfo {
+                    id: "pipewire:alsa_input.usb-CODEC-00.analog-stereo.2".into(),
+                    name: "USB Audio CODEC".into(),
+                    is_default: false,
+                    sample_rates: vec![48_000],
+                    hostapi: Some("PipeWire".into()),
+                    index: None,
+                },
+            ];
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+
+        // Starts at Default ("") -> first PipeWire device -> second PipeWire device -> back to Default.
+        app.activate_setup_field(SetupField::AudioIn);
+        assert_eq!(ctrl.state.lock().unwrap().config.audio_in, "FTdx10, PipeWire");
+        app.activate_setup_field(SetupField::AudioIn);
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.audio_in,
+            "pipewire:alsa_input.usb-CODEC-00.analog-stereo.2"
+        );
+        app.activate_setup_field(SetupField::AudioIn);
+        assert_eq!(ctrl.state.lock().unwrap().config.audio_in, "");
     }
 }
