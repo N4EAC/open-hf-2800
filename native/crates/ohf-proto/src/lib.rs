@@ -3,6 +3,7 @@
 pub mod bandplan;
 pub mod capacity;
 pub mod constants;
+pub mod pskreporter;
 pub mod control;
 pub mod telemetry;
 

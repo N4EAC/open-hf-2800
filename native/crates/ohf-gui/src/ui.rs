@@ -3000,27 +3000,12 @@ impl OhfGuiApp {
                                     .hint_text(rig_hint),
                             );
                         });
-                        if cfg.pskreporter_enabled {
-                            if cfg.callsign.trim().is_empty() || cfg.grid.trim().is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "Set both your callsign and Maidenhead grid above — PSKReporter pauses without them.",
-                                    )
+                        for warning in cfg.pskreporter_setup_warnings() {
+                            ui.label(
+                                RichText::new(warning)
                                     .size(11.0)
                                     .color(Color32::from_rgb(245, 200, 100)),
-                                );
-                            }
-                            let uses_cat = matches!(
-                                cfg.ptt_kind,
-                                PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
-                            ) && cfg.audio_backend != "udp";
-                            if !uses_cat && cfg.manual_freq_hz <= 0.0 {
-                                ui.label(
-                                    RichText::new("PSKReporter needs CAT or a manual dial frequency.")
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(245, 200, 100)),
-                                );
-                            }
+                            );
                         }
                     });
                     ui.end_row();

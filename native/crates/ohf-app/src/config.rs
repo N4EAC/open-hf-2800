@@ -364,8 +364,8 @@ fn default_bandplan_profile_id() -> String {
     ohf_proto::DEFAULT_PROFILE_ID.to_owned()
 }
 
-pub const DEFAULT_PSKREPORTER_HOST: &str = "report.pskreporter.info";
-pub const DEFAULT_PSKREPORTER_PORT: u16 = 4739;
+pub const DEFAULT_PSKREPORTER_HOST: &str = ohf_proto::pskreporter::DEFAULT_HOST;
+pub const DEFAULT_PSKREPORTER_PORT: u16 = ohf_proto::pskreporter::DEFAULT_PORT;
 pub const DEFAULT_PSKREPORTER_MODE: &str = "";
 
 fn default_pskreporter_host() -> String {
@@ -585,6 +585,42 @@ impl ClientConfig {
     /// Effective PSKReporter mode override (empty = per-spot mode, `OHF2800`/`OHF500`).
     pub fn effective_pskreporter_mode(&self) -> &str {
         self.pskreporter_mode.trim()
+    }
+
+    /// Whether the supervised daemon gets its dial frequency from CAT (so `--freq-hz` is not
+    /// passed). The simulated UDP backend never uses CAT.
+    pub fn uses_cat_dial_freq(&self) -> bool {
+        matches!(
+            self.ptt_kind,
+            PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
+        ) && self.audio_backend != "udp"
+    }
+
+    /// Why PSKReporter would send nothing with this config (empty when it is off or ready).
+    /// Shared by the GUI and TUI Setup tabs.
+    pub fn pskreporter_setup_warnings(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.pskreporter_enabled {
+            return out;
+        }
+        let call = self.callsign.trim();
+        if call.is_empty() || call.eq_ignore_ascii_case("N0CALL") {
+            out.push("Set your callsign — PSKReporter pauses without it.");
+        }
+        if ohf_proto::pskreporter::normalize_grid(&self.grid).is_empty() {
+            out.push("Set a valid Maidenhead grid (e.g. CN85 or CN85kc) — PSKReporter pauses without it.");
+        }
+        if !self.uses_cat_dial_freq() && self.manual_freq_hz <= 0.0 {
+            out.push("PSKReporter needs CAT or a manual dial frequency to report spots.");
+        }
+        if ohf_proto::pskreporter::udp_backend_blocks_live_reporting(
+            &self.audio_backend,
+            self.effective_pskreporter_host(),
+            self.effective_pskreporter_port(),
+        ) {
+            out.push("Simulated UDP backend: live reporting is skipped (use a loopback host to test).");
+        }
+        out
     }
 
     /// Auto-expire for pending TX in seconds, or `None` = never. Zero, negative and non-finite values count as never.
@@ -859,5 +895,39 @@ mod tests {
         // Named profiles also default to off
         let prof = ClientConfig::default_for_profile(Some("v05"));
         assert!(!prof.pskreporter_enabled);
+    }
+
+    #[test]
+    fn pskreporter_setup_warnings_cover_call_grid_freq_and_udp() {
+        let mut cfg = ClientConfig {
+            callsign: "K5PO".into(),
+            grid: "EM12ab".into(),
+            ptt_kind: PttKind::Rigctld,
+            ..Default::default()
+        };
+        assert!(cfg.pskreporter_setup_warnings().is_empty(), "off: no warnings");
+        cfg.pskreporter_enabled = true;
+        assert!(cfg.pskreporter_setup_warnings().is_empty(), "{:?}", cfg.pskreporter_setup_warnings());
+
+        // 8-character locators are fine (sent as 6); a malformed grid is not.
+        cfg.grid = "EM12ab34".into();
+        assert!(cfg.pskreporter_setup_warnings().is_empty());
+        cfg.grid = "EM1".into();
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("grid")));
+        cfg.grid = "EM12ab".into();
+
+        cfg.callsign = "N0CALL".into();
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("callsign")));
+        cfg.callsign = "K5PO".into();
+
+        // VOX with no manual dial frequency: spots would have no RF frequency.
+        cfg.ptt_kind = PttKind::Vox;
+        cfg.manual_freq_hz = 0.0;
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("CAT")));
+        cfg.manual_freq_hz = 14_116_000.0;
+        assert!(cfg.pskreporter_setup_warnings().is_empty());
+
+        cfg.audio_backend = "udp".into();
+        assert!(cfg.pskreporter_setup_warnings().iter().any(|w| w.contains("UDP")));
     }
 }

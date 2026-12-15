@@ -21,8 +21,9 @@ use ohf_l2::engine::NARROW_SNR_OFFSET_DB;
 use ohf_proto::amateur_band_for_freq_hz;
 use serde_json::Value as JsonValue;
 
-pub const DEFAULT_HOST: &str = "report.pskreporter.info";
-pub const DEFAULT_PORT: u16 = 4739;
+pub use ohf_proto::pskreporter::{
+    normalize_grid, udp_backend_blocks_live_reporting, DEFAULT_HOST, DEFAULT_PORT,
+};
 pub const DEFAULT_MODE: &str = "OHF2800";
 
 /// IPFIX protocol version (RFC 5101).
@@ -357,9 +358,11 @@ impl SessionEncoder {
     /// Advance session state after a datagram has been handed to the network.
     pub fn commit_sent(&mut self, prepared: &PreparedDatagram, now_mono: Duration) {
         self.packets_sent = self.packets_sent.saturating_add(1);
+        // RFC 7011 §3.1: the sequence number counts every Data Record sent, and each
+        // datagram carries one receiver (options) data record besides the sender records.
         self.sequence_number = self
             .sequence_number
-            .wrapping_add(prepared.reports_included as u32);
+            .wrapping_add(1 + prepared.reports_included as u32);
         if prepared.included_templates {
             self.last_templates_sent_at = Some(now_mono);
         }
@@ -446,35 +449,6 @@ pub fn is_valid_callsign(base_call: &str) -> bool {
         }
     }
     has_alpha && has_digit
-}
-
-/// Validate a 4- or 6-character Maidenhead grid locator and return canonical casing
-/// (`CN85` or `CN85ab`), or an empty string if invalid.
-pub fn normalize_grid(raw: &str) -> String {
-    let t = raw.trim();
-    let b = t.as_bytes();
-    if b.len() != 4 && b.len() != 6 {
-        return String::new();
-    }
-    let field_ok = |c: u8| matches!(c.to_ascii_uppercase(), b'A'..=b'R');
-    let square_ok = |c: u8| c.is_ascii_digit();
-    let sub_ok = |c: u8| matches!(c.to_ascii_uppercase(), b'A'..=b'X');
-    if !(field_ok(b[0]) && field_ok(b[1]) && square_ok(b[2]) && square_ok(b[3])) {
-        return String::new();
-    }
-    if b.len() == 6 && !(sub_ok(b[4]) && sub_ok(b[5])) {
-        return String::new();
-    }
-    let mut out = String::with_capacity(b.len());
-    out.push(b[0].to_ascii_uppercase() as char);
-    out.push(b[1].to_ascii_uppercase() as char);
-    out.push(b[2] as char);
-    out.push(b[3] as char);
-    if b.len() == 6 {
-        out.push(b[4].to_ascii_lowercase() as char);
-        out.push(b[5].to_ascii_lowercase() as char);
-    }
-    out
 }
 
 /// Band key for deduplication (`"20m"`, `"40m"`, etc., with a MHz bucket fallback outside
@@ -572,7 +546,9 @@ pub fn filter_spot_json(
     };
 
     Some(SpotCandidate {
-        sender_callsign,
+        // PSKReporter keys spots on the station's callsign: an L2 `-SSID` would make
+        // `NT7S-7` a different (invalid) callsign there, so report the base call.
+        sender_callsign: base_callsign.clone(),
         base_callsign,
         rf_freq_hz,
         band: band_for_freq_hz(rf_freq_hz),
@@ -765,30 +741,12 @@ impl Default for PskReporterConfig {
     }
 }
 
-/// Returns `true` when simulated `--backend udp` should skip live PSKReporter reporting.
-///
-/// Only blocks when `backend` is `"udp"` (case-insensitive, trimmed) and the effective target
-/// is the live PSKReporter service (`report.pskreporter.info`, or an empty host which defaults
-/// to it, ignoring case and any trailing DNS dot) on port `4739` (`DEFAULT_PORT`).
-/// Non-UDP backends, loopback or custom test hosts (`127.0.0.0/8`, `::1`, `localhost`, etc.),
-/// and non-4739 ports (such as the diagnostic test port `14739`) return `false`.
-pub fn udp_backend_blocks_live_reporting(backend: &str, host: &str, port: u16) -> bool {
-    if !backend.trim().eq_ignore_ascii_case("udp") {
-        return false;
-    }
-    let effective_port = if port == 0 { DEFAULT_PORT } else { port };
-    if effective_port != DEFAULT_PORT {
-        return false;
-    }
-    let norm_host = host.trim().trim_end_matches('.');
-    norm_host.is_empty() || norm_host.eq_ignore_ascii_case(DEFAULT_HOST)
-}
-
 impl PskReporterConfig {
     fn normalized_receiver(&self) -> ReceiverInfo {
         let callsign = extract_base_call(&self.receiver_callsign)
             .filter(|(_, base)| is_valid_callsign(base) && !base.eq_ignore_ascii_case("N0CALL"))
-            .map(|(norm, _)| norm)
+            // Report the station callsign, not an L2 `-SSID` alias (see `filter_spot_json`).
+            .map(|(_, base)| base)
             .unwrap_or_default();
         ReceiverInfo {
             callsign,
@@ -904,6 +862,80 @@ pub fn format_flush_log(host: &str, port: u16, spots_sent: usize) -> String {
     }
 }
 
+struct FlushCtx<'a> {
+    encoder: &'a mut SessionEncoder,
+    deduper: &'a mut SpotDeduper,
+    transport: &'a mut dyn DatagramTransport,
+    last_err_log: &'a mut Option<Instant>,
+}
+
+/// Send the pending batch (plus receiver record) in up to `MAX_OVERFLOW_PACKETS_PER_FLUSH`
+/// datagrams. Paused (no valid callsign/grid) means nothing is sent. `stop` aborts between
+/// datagrams when set; the final flush on shutdown passes `None`.
+fn flush_pending(
+    ctx: &mut FlushCtx<'_>,
+    receiver: &ReceiverInfo,
+    host: &str,
+    port: u16,
+    started_at: Instant,
+    stop: Option<&AtomicBool>,
+) {
+    if receiver.callsign.is_empty() || receiver.locator.is_empty() {
+        return;
+    }
+    let mut sent_datagrams = 0usize;
+    let mut sent_spots = 0usize;
+    for packet_idx in 0..MAX_OVERFLOW_PACKETS_PER_FLUSH {
+        if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            break;
+        }
+        let snapshot = ctx.deduper.pending_snapshot();
+        if packet_idx > 0 && snapshot.is_empty() {
+            break;
+        }
+        let reports: Vec<SenderReport> = snapshot.iter().map(|(_, r)| r.clone()).collect();
+        let now_mono = started_at.elapsed();
+        let prepared = ctx.encoder.build_next_datagram(
+            receiver,
+            &reports,
+            now_mono,
+            unix_now_secs(),
+            MAX_DATAGRAM_BYTES,
+        );
+        match ctx.transport.send_datagram(host, port, &prepared.bytes) {
+            Ok(()) => {
+                ctx.encoder.commit_sent(&prepared, now_mono);
+                sent_datagrams += 1;
+                sent_spots += prepared.reports_included;
+                if prepared.reports_included > 0 {
+                    let sent_meta: Vec<(DedupeKey, u64, String)> = snapshot
+                        [..prepared.reports_included]
+                        .iter()
+                        .map(|(k, r)| (k.clone(), r.freq_hz, r.mode.clone()))
+                        .collect();
+                    ctx.deduper.mark_sent(&sent_meta, now_mono);
+                }
+                if ctx.deduper.pending_len() == 0 {
+                    break;
+                }
+            }
+            Err(e) => {
+                let should_log = ctx
+                    .last_err_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
+                if should_log {
+                    eprintln!("[ohf-modemd] PSKReporter send to {host}:{port} failed: {e}");
+                    *ctx.last_err_log = Some(Instant::now());
+                }
+                break;
+            }
+        }
+    }
+    if sent_datagrams > 0 {
+        eprintln!("{}", format_flush_log(host, port, sent_spots));
+    }
+}
+
 /// Handle to the running PSKReporter background thread.
 pub struct PskReporter {
     tx: SyncSender<ReporterMsg>,
@@ -955,7 +987,7 @@ impl PskReporter {
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: receiver callsign \"{local_callsign}\" is not a valid station callsign."
             );
         } else if receiver.callsign.is_empty() || receiver.locator.is_empty() {
-            println!(
+            eprintln!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: set both callsign and valid Maidenhead grid to send reports."
             );
         }
@@ -1023,69 +1055,46 @@ impl PskReporter {
                             break;
                         }
 
-                        if !receiver.callsign.is_empty() && !receiver.locator.is_empty() {
-                            let mut sent_datagrams = 0usize;
-                            let mut sent_spots = 0usize;
-                            for packet_idx in 0..MAX_OVERFLOW_PACKETS_PER_FLUSH {
-                                if stop_worker.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let snapshot = deduper.pending_snapshot();
-                                if packet_idx > 0 && snapshot.is_empty() {
-                                    break;
-                                }
-                                let reports: Vec<SenderReport> =
-                                    snapshot.iter().map(|(_, r)| r.clone()).collect();
-                                let now_mono = started_at.elapsed();
-                                let prepared = encoder.build_next_datagram(
-                                    &receiver,
-                                    &reports,
-                                    now_mono,
-                                    unix_now_secs(),
-                                    MAX_DATAGRAM_BYTES,
-                                );
-                                match transport.send_datagram(&host, port, &prepared.bytes) {
-                                    Ok(()) => {
-                                        encoder.commit_sent(&prepared, now_mono);
-                                        sent_datagrams += 1;
-                                        sent_spots += prepared.reports_included;
-                                        if prepared.reports_included > 0 {
-                                            let sent_meta: Vec<(DedupeKey, u64, String)> = snapshot
-                                                [..prepared.reports_included]
-                                                .iter()
-                                                .map(|(k, r)| {
-                                                    (k.clone(), r.freq_hz, r.mode.clone())
-                                                })
-                                                .collect();
-                                            deduper.mark_sent(&sent_meta, now_mono);
-                                        }
-                                        if deduper.pending_len() == 0 {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let should_log = last_err_log.is_none_or(|t| {
-                                            t.elapsed() >= Duration::from_secs(300)
-                                        });
-                                        if should_log {
-                                            eprintln!(
-                                                "[ohf-modemd] PSKReporter send to {host}:{port} failed: {e}"
-                                            );
-                                            last_err_log = Some(Instant::now());
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            if sent_datagrams > 0 {
-                                eprintln!("{}", format_flush_log(&host, port, sent_spots));
-                            }
-                        }
+                        flush_pending(
+                            &mut FlushCtx {
+                                encoder: &mut encoder,
+                                deduper: &mut deduper,
+                                transport: transport.as_mut(),
+                                last_err_log: &mut last_err_log,
+                            },
+                            &receiver,
+                            &host,
+                            port,
+                            started_at,
+                            Some(&stop_worker),
+                        );
 
                         next_flush = Instant::now()
                             + send_interval_base
                             + rng.jitter_duration(jitter_max_secs);
                     }
+                }
+
+                // Stopping (Save & Start / Restart Modem, SIGTERM): send what is still pending
+                // instead of dropping up to one flush interval (5–6 min) of decodes. The
+                // bounded `stop()` wait detaches us if DNS or the send hangs.
+                while let Ok(ReporterMsg::Spot(cand)) = rx.try_recv() {
+                    deduper.submit(cand, started_at.elapsed());
+                }
+                if deduper.pending_len() > 0 {
+                    flush_pending(
+                        &mut FlushCtx {
+                            encoder: &mut encoder,
+                            deduper: &mut deduper,
+                            transport: transport.as_mut(),
+                            last_err_log: &mut last_err_log,
+                        },
+                        &receiver,
+                        &host,
+                        port,
+                        started_at,
+                        None,
+                    );
                 }
             })
             .ok()?;
@@ -1440,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn session_encoder_tracks_sequence_by_report_count_and_template_schedule() {
+    fn session_encoder_tracks_sequence_by_data_record_count_and_template_schedule() {
         let rx = sample_receiver();
         let mut enc = SessionEncoder::new(0xDEAD_BEEF);
         let two_spots = vec![
@@ -1448,35 +1457,36 @@ mod tests {
             sample_report("W1AW", 14_116_500, -4, "FN31", 1_700_000_010),
         ];
 
-        // Packet 1 (t=5m): templates YES, seq=0, 2 reports -> next seq=2
+        // Sequence = Data Records sent so far (RFC 7011): 1 receiver record + N sender records.
+        // Packet 1 (t=5m): templates YES, seq=0, 1 rx + 2 reports -> next seq=3
         let t1 = Duration::from_secs(300);
         let p1 = enc.build_next_datagram(&rx, &two_spots, t1, 1_700_000_300, MAX_DATAGRAM_BYTES);
         assert!(p1.included_templates);
         assert_eq!(p1.reports_included, 2);
         assert_eq!(u32::from_be_bytes(p1.bytes[8..12].try_into().unwrap()), 0);
         enc.commit_sent(&p1, t1);
-        assert_eq!(enc.sequence_number(), 2);
+        assert_eq!(enc.sequence_number(), 3);
 
-        // Packet 2 (t=10m, idle receiver-only): templates YES, seq=2, 0 reports -> next seq=2
+        // Packet 2 (t=10m, idle receiver-only): templates YES, seq=3, 1 rx record -> next seq=4
         let t2 = Duration::from_secs(600);
         let p2 = enc.build_next_datagram(&rx, &[], t2, 1_700_000_600, MAX_DATAGRAM_BYTES);
         assert!(p2.included_templates);
         assert_eq!(p2.reports_included, 0);
-        assert_eq!(u32::from_be_bytes(p2.bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(p2.bytes[8..12].try_into().unwrap()), 3);
         // Idle packet contains header(16) + rx_tpl(52) + tx_tpl(60) + rx_data, NO sender set
         let rx_data_len = encode_receiver_data_set(RECEIVER_TEMPLATE_ID, &rx).len();
         assert_eq!(p2.bytes.len(), 16 + 52 + 60 + rx_data_len);
         enc.commit_sent(&p2, t2);
-        assert_eq!(enc.sequence_number(), 2);
+        assert_eq!(enc.sequence_number(), 4);
 
-        // Packet 3 (t=15m, 1 report): templates YES (3rd packet), seq=2 -> next seq=3
+        // Packet 3 (t=15m, 1 report): templates YES (3rd packet), seq=4 -> next seq=6
         let t3 = Duration::from_secs(900);
         let p3 = enc.build_next_datagram(&rx, &two_spots[..1], t3, 1_700_000_900, MAX_DATAGRAM_BYTES);
         assert!(p3.included_templates);
         assert_eq!(p3.reports_included, 1);
-        assert_eq!(u32::from_be_bytes(p3.bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(p3.bytes[8..12].try_into().unwrap()), 4);
         enc.commit_sent(&p3, t3);
-        assert_eq!(enc.sequence_number(), 3);
+        assert_eq!(enc.sequence_number(), 6);
 
         // Packet 4 (t=20m, idle): templates NO, receiver record STILL included!
         let t4 = Duration::from_secs(1200);
@@ -1485,6 +1495,7 @@ mod tests {
         assert_eq!(p4.bytes.len(), 16 + rx_data_len);
         assert_eq!(u16::from_be_bytes([p4.bytes[16], p4.bytes[17]]), RECEIVER_TEMPLATE_ID);
         enc.commit_sent(&p4, t4);
+        assert_eq!(enc.sequence_number(), 7);
 
         // Packet 5 at t3 + 3599s: still < 1h since last templates -> templates NO
         let t5 = t3 + Duration::from_secs(3599);
@@ -1495,9 +1506,9 @@ mod tests {
         assert!(enc.templates_due(t6));
         let p6 = enc.build_next_datagram(&rx, &two_spots, t6, 1_700_004_500, MAX_DATAGRAM_BYTES);
         assert!(p6.included_templates);
-        assert_eq!(u32::from_be_bytes(p6.bytes[8..12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(p6.bytes[8..12].try_into().unwrap()), 7);
         enc.commit_sent(&p6, t6);
-        assert_eq!(enc.sequence_number(), 5);
+        assert_eq!(enc.sequence_number(), 10);
     }
 
     #[test]
@@ -1535,7 +1546,8 @@ mod tests {
             "tx_grid": "cn85ab",
         });
         let cand = filter_spot_json(&ok_spot, "K5PO-1", "", false, 1_700_000_000).unwrap();
-        assert_eq!(cand.sender_callsign, "NT7S-7");
+        // PSKReporter gets the station callsign, never the L2 `-SSID` alias.
+        assert_eq!(cand.sender_callsign, "NT7S");
         assert_eq!(cand.base_callsign, "NT7S");
         assert_eq!(cand.rf_freq_hz, 14_116_500);
         assert_eq!(cand.band, "20m");
@@ -1818,26 +1830,6 @@ mod tests {
     }
 
     #[test]
-    fn udp_backend_blocks_live_reporting_truth_table() {
-        // Simulated UDP backend targeting live PSKReporter is blocked.
-        assert!(udp_backend_blocks_live_reporting("udp", DEFAULT_HOST, DEFAULT_PORT));
-        assert!(udp_backend_blocks_live_reporting(" UDP ", "REPORT.PSKREPORTER.INFO.", 4739));
-        assert!(udp_backend_blocks_live_reporting("udp", "", 4739));
-        assert!(udp_backend_blocks_live_reporting("udp", "   ", 0));
-
-        // Loopback, custom test hosts, and non-4739 diagnostic ports are allowed.
-        assert!(!udp_backend_blocks_live_reporting("udp", "127.0.0.1", 4739));
-        assert!(!udp_backend_blocks_live_reporting("udp", "::1", 4739));
-        assert!(!udp_backend_blocks_live_reporting("udp", "localhost", 4739));
-        assert!(!udp_backend_blocks_live_reporting("udp", "psk-test.local", 4739));
-        assert!(!udp_backend_blocks_live_reporting("udp", DEFAULT_HOST, 14739));
-
-        // Non-UDP backends targeting live PSKReporter are allowed.
-        assert!(!udp_backend_blocks_live_reporting("sounddevice", DEFAULT_HOST, DEFAULT_PORT));
-        assert!(!udp_backend_blocks_live_reporting("sounddevice", "", 4739));
-    }
-
-    #[test]
     fn receiver_callsign_validation_pauses_placeholder_and_invalid_and_allows_valid() {
         for bad_call in ["N0CALL", "n0call", "N0CALL-1", "12345", "NOPE"] {
             let sent = Arc::new(Mutex::new(Vec::new()));
@@ -1870,7 +1862,7 @@ mod tests {
             );
         }
 
-        for (raw, expected) in [("K5PO", "K5PO"), ("K5PO-1", "K5PO-1"), ("k5po-0", "K5PO")] {
+        for (raw, expected) in [("K5PO", "K5PO"), ("K5PO-1", "K5PO"), ("k5po-0", "K5PO")] {
             let sent = Arc::new(Mutex::new(Vec::new()));
             let sent_c = Arc::clone(&sent);
             let cfg = PskReporterConfig {
@@ -1993,5 +1985,47 @@ mod tests {
             t1.elapsed() < Duration::from_millis(100),
             "second stop() should return immediately"
         );
+    }
+
+    #[test]
+    fn stop_flushes_pending_spots_instead_of_dropping_them() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent_c = Arc::clone(&sent);
+        let cfg = PskReporterConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 14739,
+            receiver_callsign: "K5PO".into(),
+            receiver_locator: "EM12ab".into(),
+            ..Default::default()
+        };
+        // Hour-long interval: no periodic flush can happen during the test.
+        let reporter = PskReporter::start_with_transport(
+            cfg,
+            Duration::from_secs(3600),
+            0,
+            move || Ok(Box::new(CaptureTransport { sent: sent_c })),
+        )
+        .expect("starts");
+        reporter.submit_spot_json(
+            &json!({
+                "src": "NT7S-7",
+                "rf_freq_hz": 14_116_500.0,
+                "snr_db": 6.0,
+                "mode": "OHF2800",
+                "tx_grid": "CN85",
+            }),
+            false,
+        );
+        thread::sleep(Duration::from_millis(150)); // let the worker take it off the channel
+        assert!(sent.lock().unwrap().is_empty(), "no periodic flush yet");
+        reporter.stop();
+
+        let pkts = sent.lock().unwrap();
+        assert_eq!(pkts.len(), 1, "stop must send the pending batch once");
+        let bytes = &pkts[0].2;
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"NT7S"), "spot must be in the final datagram");
+        assert!(!has(b"NT7S-7"), "SSID must not be reported");
     }
 }

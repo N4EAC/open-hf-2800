@@ -395,6 +395,17 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         help="Optional advertised VARA HF version string for the TNC VERSION command (default: 4.9.3)",
     )
     p.add_argument("--kiss-port", type=int, default=0, help="Optional KISS-over-TCP port for APRS/AX.25/BPQ32 (e.g. 8100; 0 to disable)")
+    # PSKReporter spotting is implemented in ohf-modemd only. The flags are accepted here so a
+    # supervisor that launches the Python reference daemon with them does not crash at startup.
+    p.add_argument("--pskreporter", dest="pskreporter", action="store_true", default=False,
+                   help="(ohf-modemd only) Opt-in PSKReporter spotting; ignored with a warning here")
+    p.add_argument("--no-pskreporter", dest="pskreporter", action="store_false")
+    p.add_argument("--pskreporter-host", default="report.pskreporter.info", help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-port", type=int, default=4739, help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-mode", default="", help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-antenna", default="", help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-rig", default="", help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-include-hdr-only", action="store_true", help=argparse.SUPPRESS)
     return p
 
 
@@ -425,6 +436,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
     args = build_daemon_parser().parse_args(argv)
     for warning in profile_arg_warnings(args.profile, args.enforce_bandplan):
         print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
+    if args.pskreporter:
+        print(
+            "[ohf-daemon] WARNING: PSKReporter spotting is only implemented in ohf-modemd; "
+            "the Python reference daemon ignores --pskreporter.",
+            file=sys.stderr,
+            flush=True,
+        )
     if args.relay and args.unattended:
         # Same refusal (and exit code) as ohf-modemd.
         print("[ohf-daemon] REFUSED: --relay (1-hop skip-zone relay) is attended-only and cannot run with --unattended.", flush=True)

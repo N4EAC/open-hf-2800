@@ -8,7 +8,7 @@ REMOTE_DIR="${REMOTE_DIR:-~/builds/open-hf-2800/native}"
 CARGO_CMD="${*:-test --workspace}"
 
 echo "[sync] Syncing native/, profiles/ and .github/ISSUE_TEMPLATE/ to ${REMOTE_HOST}:${REMOTE_DIR} ..."
-ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR} ${REMOTE_DIR}/../profiles ${REMOTE_DIR}/../.github/ISSUE_TEMPLATE"
+ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR} ${REMOTE_DIR}/../profiles"
 rsync -az --delete \
   --exclude 'target' \
   "${SCRIPT_DIR}/" "${REMOTE_HOST}:${REMOTE_DIR}/"
@@ -18,6 +18,7 @@ if [ -d "${SCRIPT_DIR}/../profiles" ]; then
 fi
 # ohf-app's issue-URL test cross-checks its query keys against the templates' `id:` fields.
 if [ -d "${SCRIPT_DIR}/../.github/ISSUE_TEMPLATE" ]; then
+  ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/../.github/ISSUE_TEMPLATE"
   rsync -az --delete \
     "${SCRIPT_DIR}/../.github/ISSUE_TEMPLATE/" "${REMOTE_HOST}:${REMOTE_DIR}/../.github/ISSUE_TEMPLATE/"
 fi

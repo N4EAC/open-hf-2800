@@ -192,7 +192,14 @@ impl SetupField {
         match self {
             Self::Callsign => cfg.callsign.clone(),
             Self::Grid => cfg.grid.clone(),
-            Self::PskReporterEnabled => yes_no(cfg.pskreporter_enabled).into(),
+            Self::PskReporterEnabled => {
+                let warnings = cfg.pskreporter_setup_warnings();
+                if warnings.is_empty() {
+                    yes_no(cfg.pskreporter_enabled).into()
+                } else {
+                    format!("{} — {}", yes_no(cfg.pskreporter_enabled), warnings.join(" "))
+                }
+            }
             Self::PskReporterAntenna => {
                 if cfg.pskreporter_antenna.is_empty() {
                     "(none)".into()
@@ -1968,10 +1975,22 @@ mod tests {
             assert_eq!(SetupField::PskReporterRig.value_from(cfg), "(none)");
         }
 
+        // VOX and no manual dial frequency: spots would have no RF frequency.
+        ctrl.state.lock().unwrap().config.manual_freq_hz = 0.0;
         // Toggle PSKReporter spotting on via Enter activation.
         app.activate_setup_field(SetupField::PskReporterEnabled);
         assert!(app.setup_dirty);
         assert!(ctrl.state.lock().unwrap().config.pskreporter_enabled);
+        // Same warnings as the GUI (shared `pskreporter_setup_warnings`): no call/grid/CAT yet.
+        let shown = SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config);
+        assert!(shown.starts_with("ON — "), "{shown}");
+        assert!(shown.contains("grid") && shown.contains("CAT or a manual dial frequency"), "{shown}");
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.callsign = "K5PO".into();
+            st.config.grid = "EM12ab".into();
+            st.config.manual_freq_hz = 14_116_000.0;
+        }
         assert_eq!(
             SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config),
             "ON"

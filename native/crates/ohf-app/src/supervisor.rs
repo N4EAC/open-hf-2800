@@ -414,21 +414,7 @@ fn with_resolvable_profile(
     (out, note)
 }
 
-fn udp_backend_blocks_live_pskreporter(backend: &str, host: &str, port: u16) -> bool {
-    if !backend.trim().eq_ignore_ascii_case("udp") {
-        return false;
-    }
-    let effective_port = if port == 0 {
-        crate::config::DEFAULT_PSKREPORTER_PORT
-    } else {
-        port
-    };
-    if effective_port != crate::config::DEFAULT_PSKREPORTER_PORT {
-        return false;
-    }
-    let norm_host = host.trim().trim_end_matches('.');
-    norm_host.is_empty() || norm_host.eq_ignore_ascii_case(crate::config::DEFAULT_PSKREPORTER_HOST)
-}
+use ohf_proto::pskreporter::udp_backend_blocks_live_reporting as udp_backend_blocks_live_pskreporter;
 
 fn pskreporter_udp_skip_notice(cfg: &ClientConfig) -> Option<String> {
     if cfg.pskreporter_enabled
@@ -508,9 +494,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push("--beacon-interval".into());
         args.push(format!("{:.0}", cfg.beacon_interval_sec));
     }
-    let uses_cat = matches!(cfg.ptt_kind, PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood)
-        && cfg.audio_backend != "udp";
-    if !uses_cat && cfg.manual_freq_hz > 0.0 {
+    if !cfg.uses_cat_dial_freq() && cfg.manual_freq_hz > 0.0 {
         args.push("--freq-hz".into());
         args.push(format!("{:.0}", cfg.manual_freq_hz));
     }

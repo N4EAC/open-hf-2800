@@ -545,6 +545,38 @@ Six findings, none blocking; all fixed in the working tree of `fix/v0.5.2-auto-n
 Verified on `random`: workspace tests **349 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean. Undo-check: reverting each of fixes 1, 2, 3 and 5 makes its test fail for the expected reason.
 
 
+## PR #66 (K5PO / `@krossphire`) — Opt-in, Receiver-Only PSKReporter Spotting (`cursor/upstream-pskreporter`)
+
+Prepared for Claude's full code review on `cursor/upstream-pskreporter` (merged `main` at `v0.5.2-beta.4` / `43c4112` via `3807705`, resolving one adjacent-test conflict in `ohf-app/src/supervisor.rs`):
+- **Scope (`git diff main`):** 11 files, +2,714/-1 lines — Rust-only feature (`ohf-modemd/src/pskreporter.rs` + `main.rs`, `ohf-app/src/config.rs`, `parity.rs`, `supervisor.rs`, `ohf-gui/src/ui.rs`, `ohf-tui/src/app.rs` + `parity.rs`, `packaging/linux/modemd.env.example`, `docs/08-operator-setup-guide.md`, `docs/16-gui-operator-guide.md`).
+- **Design decisions already confirmed by Jason & implemented by K5PO:**
+  - Opt-in (`--pskreporter`, off by default), receiver-only, IPFIX/UDP to `report.pskreporter.info:4739`.
+  - Per-spot canonical mode names: `OHF2800` (wide) and `OHF500` (narrow), with `--pskreporter-mode` as an optional override (default empty).
+  - Narrowband SNR normalized by subtracting `NARROW_SNR_OFFSET_DB` (7.8 dB) for `OHF500` spots before rounding/clamping to `i8`.
+  - Simulated `--backend udp` skips live reporting to `report.pskreporter.info:4739` in both supervisor and `ohf-modemd` (allowing loopback/custom hosts and non-4739 ports like `14739`).
+  - `UiFeature::PskReporterSpotting` wired into both GUI and TUI Setup tabs; receiver callsign validated via `is_valid_callsign()` and rejects `N0CALL`; DNS cached with 2 s bounded shutdown wait.
+- **Uncommitted fix ready for review (`native/crates/ohf-modemd/src/main.rs`):** replaced the fixed `60 ms` sleep in `tests::pskreporter_callback_chains_existing_on_spot_rx` (which flaked on macOS ARM64 CI) with a 2 s deadline poll loop matching `pskreporter.rs`.
+- **Verification on `random`:** `cargo test --workspace --release --locked` **382 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean.
+- **Note for review:** This branch has `maintainerCanModify: true` on K5PO's fork, so after Claude's review we can commit and push cleanly to PR #66 (keeping all of K5PO's commits and attribution).
+
+### Claude's review of PR #66 (2026-12-15)
+
+Eight findings (three important); all fixed in the working tree of `cursor/upstream-pskreporter`, on top of Gemini's flake fix:
+
+1. **Python daemon crashed with PSKReporter on (important).** `build_daemon_args` passes `--pskreporter*` to whichever daemon the supervisor launches, and the Python `ohf-daemon` (strict `parse_args`) exited with "unrecognized arguments" (the same trap as `--profile` earlier). `open_hf_l2/cli.py` now accepts all eight flags and logs that spotting is ohf-modemd-only. Test: `test_python_daemon_accepts_supervisor_pskreporter_flags` (`tests/test_gui_telemetry_and_cat.py`).
+2. **The systemd env example broke the service (important).** The unit expands `$EXTRA_ARGS` unquoted; systemd splits at spaces and keeps `\"` literal, so `--pskreporter-antenna \"EFHW 40-10m\"` reached clap as `"EFHW` + `40-10m"`. The example now uses `--pskreporter-antenna=EFHW-40-10m` and says values cannot contain spaces.
+3. **SSIDs went to PSKReporter (important).** Senders were reported as e.g. `NT7S-7` and the receiver as `K5PO-1`; PSKReporter keys on the callsign, so those spots would not show up for NT7S or K5PO. Senders and the receiver are now reported by base call (dedupe already keyed on it). This changes K5PO's original behaviour: the tests that expected `NT7S-7` / `K5PO-1` now expect `NT7S` / `K5PO`.
+4. **Pending spots were dropped on stop.** The worker now drains the channel and sends the pending batch once when it stops (Save & Start, restart, SIGTERM), still bounded by the 2 s `stop()` wait. The flush body is now `flush_pending()`. Test: `stop_flushes_pending_spots_instead_of_dropping_them`.
+5. **Grids:** `normalize_grid` now accepts 8- and 10-character locators and sends the first 6 (it paused reporting before). The "paused" startup line is on stderr like the other PSKReporter lines.
+6. **Setup warnings were GUI-only.** New `ClientConfig::pskreporter_setup_warnings()` (callsign/N0CALL, invalid grid, no CAT and no manual dial frequency, UDP backend skip) is shown by the GUI Setup tab and in the TUI's PSKReporter row; `ClientConfig::uses_cat_dial_freq()` replaces the CAT check that was copied in `supervisor.rs` and the GUI.
+7. **IPFIX sequence number** now counts the receiver data record in every datagram too (RFC 7011 §3.1 counts all Data Records). Not compared against WSJT-X; if PSKReporter ever complains, revert to counting sender records only.
+8. **Duplicated UDP-backend rule:** `ohf_proto::pskreporter` now holds `DEFAULT_HOST`/`DEFAULT_PORT`, `udp_backend_blocks_live_reporting` and `normalize_grid`; ohf-modemd re-exports them and ohf-app uses them.
+
+Also: `native/build_on_random.sh` now creates the remote `.github/ISSUE_TEMPLATE` only when it syncs it (an empty folder there made the issue #72 test fail for checkouts without `.github/`).
+
+Verified on `random`: workspace tests **385 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean. Python: `test_gui_telemetry_and_cat`, `test_tx_check`, `test_tx_queue_safety` pass. Undo-check: reverting fixes 1, 3, 4, 5, 6 and 7 each makes its test fail for the expected reason.
+
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
