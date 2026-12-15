@@ -49,6 +49,8 @@ pub struct OhfGuiApp {
     connect_peer_input: String,
     was_connected: bool,
     connect_gear: String,
+    last_wide_connect_gear: String,
+    last_narrow_only: bool,
     chat_input: String,
     cq_input: String,
     auto_cq_interval_sec: u32,
@@ -159,6 +161,7 @@ impl OhfGuiApp {
             tx_expire_text,
             default_tg_text,
             auto_bands_text,
+            narrow_only_init,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
@@ -174,6 +177,7 @@ impl OhfGuiApp {
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
+                st.config.narrow_only,
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -200,7 +204,9 @@ impl OhfGuiApp {
             capture_shot: Arc::new(Mutex::new(None)),
             connect_peer_input: if is_capture { "W7AW".into() } else { String::new() },
             was_connected: is_capture,
-            connect_gear: "G2".into(),
+            connect_gear: if narrow_only_init { "N1".into() } else { "G2".into() },
+            last_wide_connect_gear: "G2".into(),
+            last_narrow_only: narrow_only_init,
             chat_input: String::new(),
             cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
             auto_cq_interval_sec: acq_iv,
@@ -1031,8 +1037,9 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat) = {
+        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat, narrow_only_now) = {
             let st = self.ctrl.state.lock().unwrap();
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.keys().cloned().collect::<Vec<_>>(),
                 st.link_status.as_ref().map(|s| (s.state.clone(), s.peer.clone())),
@@ -1042,8 +1049,15 @@ impl OhfGuiApp {
                 st.auto_cq.clone(),
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
                 st.link_status.clone(),
+                narrow_only_now,
             )
         };
+        sync_connect_gear_for_mode(
+            &mut self.connect_gear,
+            &mut self.last_wide_connect_gear,
+            &mut self.last_narrow_only,
+            narrow_only_now,
+        );
 
         let state_str = link_state
             .as_ref()
@@ -1117,8 +1131,13 @@ impl OhfGuiApp {
                 .width(54.0)
                 .selected_text(&self.connect_gear)
                 .show_ui(ui, |ui| {
-                    for g in ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"] {
-                        ui.selectable_value(&mut self.connect_gear, g.into(), g);
+                    let gears: &[&str] = if narrow_only_now {
+                        &["G0", "N1", "N2", "N3"]
+                    } else {
+                        &["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"]
+                    };
+                    for g in gears {
+                        ui.selectable_value(&mut self.connect_gear, (*g).into(), *g);
                     }
                 });
             if !is_conn {
@@ -1731,12 +1750,24 @@ impl OhfGuiApp {
     }
 
     fn show_rapid_qso_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard, feed, qso_log, active_slot, slots_active, cfg_narrow_slots, mycall, mygrid, dial_hz) = {
+        let (
+            heard,
+            feed,
+            qso_log,
+            active_slot,
+            slots_active,
+            cfg_narrow_slots,
+            narrow_only_now,
+            mycall,
+            mygrid,
+            dial_hz,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
                 Some(ls) => !ls.narrow_slots_hz.is_empty(),
                 None => st.config.narrow_slots_enabled,
             };
+            let narrow_only_now = st.effective_narrow_only();
             (
                 st.heard.values().cloned().collect::<Vec<_>>(),
                 st.qso_feed.clone(),
@@ -1744,6 +1775,7 @@ impl OhfGuiApp {
                 st.active_slot_hz,
                 slots_active,
                 st.config.narrow_slots_enabled,
+                narrow_only_now,
                 st.config.callsign.clone(),
                 st.config.grid.clone(),
                 st.link_status
@@ -1797,10 +1829,10 @@ impl OhfGuiApp {
         ui.separator();
 
         // QSO Exchange Macro & ADIF Logging Bar
-        let qso_gear = if (active_slot - USB_CARRIER_HZ).abs() < 40.0 {
-            "G2"
-        } else {
+        let qso_gear = if narrow_only_now || (active_slot - USB_CARRIER_HZ).abs() >= 40.0 {
             "N2"
+        } else {
+            "G2"
         };
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
@@ -2720,7 +2752,7 @@ impl OhfGuiApp {
                 st.link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.tx_hold).unwrap_or(false),
                 st.link_status.as_ref().map(|s| s.unattended).unwrap_or(false),
-                st.link_status.as_ref().map(|s| s.narrow_only).unwrap_or(st.config.narrow_only),
+                st.effective_narrow_only(),
                 st.link_status.as_ref().and_then(|s| s.tx_gain),
             )
         };
@@ -5433,6 +5465,34 @@ fn txq_force_open(was_active: bool, active: bool) -> Option<bool> {
     (active && !was_active).then_some(true)
 }
 
+fn is_narrow_gear_id(gear: &str) -> bool {
+    matches!(gear.trim(), "G0" | "N1" | "N2" | "N3")
+}
+
+/// Issue #70: keep Chat & Files' gear selector aligned with live `narrow_only` mode so switching
+/// to a 500 Hz calling preset (with Auto-narrow enabled) or clicking "Switch to 500 Hz Narrow"
+/// immediately switches `G1`–`G7` -> `N1` instead of letting Send CQ / Connect fail a regulatory
+/// check, and restores the previous wide gear when switching back to Wide mode.
+fn sync_connect_gear_for_mode(
+    connect_gear: &mut String,
+    last_wide_gear: &mut String,
+    last_narrow_only: &mut bool,
+    narrow_only: bool,
+) {
+    if narrow_only {
+        if !*last_narrow_only {
+            // Remember the Wide-mode pick, even a manual narrow one (e.g. N2), for the way back.
+            *last_wide_gear = connect_gear.clone();
+        }
+        if !is_narrow_gear_id(connect_gear) {
+            *connect_gear = "N1".to_owned();
+        }
+    } else if *last_narrow_only && is_narrow_gear_id(connect_gear) {
+        *connect_gear = last_wide_gear.clone();
+    }
+    *last_narrow_only = narrow_only;
+}
+
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
     match gear.trim().to_ascii_uppercase().as_str() {
         "G0" | "N1" | "N2" | "N3" => active_slot,
@@ -5886,6 +5946,48 @@ mod cat_ui_tests {
             parse_qsy_input_for_profile("80m n", &uk),
             Some((3_581_000.0, Some(CallingMode::Narrow)))
         );
+    }
+
+    #[test]
+    fn sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70() {
+        let mut gear = "G2".to_owned();
+        let mut last_wide = "G2".to_owned();
+        let mut was_narrow = false;
+
+        // Switching to a 500 Hz preset flips narrow_only -> true: wide G2 snaps to N1.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N1");
+        assert_eq!(last_wide, "G2");
+        assert!(was_narrow);
+
+        // Operator chooses N2 while narrow: must stay N2 across frames.
+        gear = "N2".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N2");
+
+        // Switching back to a Wide preset flips narrow_only -> false: restores saved wide G2.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "G2");
+        assert!(!was_narrow);
+
+        // Manual narrow pick while in Wide mode is preserved (not overridden).
+        gear = "N2".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "N2");
+
+        // ...including across a Wide -> Narrow -> Wide round trip: N2 comes back, not G2.
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N2");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "N2");
+
+        // A wide pick made after that round trip is again restored after the next one.
+        gear = "G5".to_owned();
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, true);
+        assert_eq!(gear, "N1");
+        sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
+        assert_eq!(gear, "G5");
     }
 
     #[test]

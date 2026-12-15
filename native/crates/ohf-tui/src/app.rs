@@ -809,7 +809,7 @@ impl TuiApp {
                                     None
                                 }
                             });
-                        let sub = if st.config.narrow_only {
+                        let sub = if st.effective_narrow_only() {
                             "OHF500".to_owned()
                         } else {
                             "OHF2800".to_owned()
@@ -1745,6 +1745,64 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(notice(&app).contains("press s again"), "{}", notice(&app));
         assert_eq!(app.pending_confirm.map(|p| p.0), Some('s'));
+    }
+
+    #[test]
+    fn heard_list_log_key_uses_live_narrow_submode_issue_70() {
+        let tmp = std::env::temp_dir().join(format!("ohf_tui_heard_log_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            narrow_only: false, // Setup's permanent narrow lock is OFF
+            adif_log_path: tmp.join("log.adi").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.heard.insert(
+                "W7AW".into(),
+                ohf_app::HeardEntry {
+                    callsign: "W7AW".into(),
+                    last_seen: chrono::Utc::now(),
+                    snr_db: 6.0,
+                    evm_db: -18.0,
+                    carrier_hz: 1150.0,
+                    rf_freq_hz: None,
+                    gear: "N1".into(),
+                    grid: "CN87".into(),
+                    caps: Vec::new(),
+                    last_kind: "CQ".into(),
+                    rx_count: 1,
+                },
+            );
+            // Session switched to 500 Hz narrow live (`/qsy 40m n` with auto-narrow on).
+            st.link_status = Some(
+                serde_json::from_value(serde_json::json!({
+                    "callsign": "NT7S", "state": "IDLE", "peer": null, "session_id": 0,
+                    "tx_gear": "N1", "tx_bps": 240,
+                    "narrow_only": true, "narrow_locked": false, "unattended": false,
+                    "regulatory_blocks": 0, "channel_busy": false, "ignore_busy": false,
+                    "session_carrier_hz": 1500.0, "narrow_slots_hz": [],
+                    "monitor_dgrams": false, "dial_freq_hz": 7_044_000.0, "rx_snr_db": null, "rx_evm_db": null,
+                    "tx_check": { "state": "none", "reports": 0 },
+                    "rx_cfo_hz": 0.0, "hum_freq_hz": 0.0, "delay_spread_ms": 0.0,
+                    "doppler_coherence": 1.0, "tx_queue_bytes": 0, "pending_dgrams": 0,
+                    "pending_beacons": 0, "heard_count": 1, "in_flight_seq": null,
+                    "in_flight_rv": null, "frames_tx": 0, "frames_rx": 0, "harq_repairs_tx": 0,
+                    "harq_repairs_rx": 0, "bytes_tx_app": 0, "bytes_rx_app": 0,
+                    "bytes_tx_wire": 0, "id_due_in_sec": 580.0
+                }))
+                .unwrap(),
+            );
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+        app.active_tab = TuiTab::RapidQso;
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+
+        let submode = ctrl.state.lock().unwrap().qso_log.last().map(|q| q.submode.clone());
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(submode.as_deref(), Some("OHF500"));
     }
 
     #[test]

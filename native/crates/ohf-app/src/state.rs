@@ -368,6 +368,36 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Live session `narrow_only` while a modem is reporting status, else Setup's saved option.
+    /// Shared by the GUI and TUI (Issue #70) so CQ / Auto-CQ / ADIF submode all agree.
+    pub fn effective_narrow_only(&self) -> bool {
+        self.link_status
+            .as_ref()
+            .map(|ls| ls.narrow_only)
+            .unwrap_or(self.config.narrow_only)
+    }
+
+    /// Issue #70: a running Auto-CQ keeps the gear it was started with. Once the session goes
+    /// 500 Hz narrow (auto-narrow preset or "Switch to 500 Hz Narrow"), a wide gear would be
+    /// refused on every call, so move it to N1. Narrow gears are legal in Wide mode and stay.
+    pub(crate) fn narrow_auto_cq_gear_if_needed(&mut self) {
+        if !self.auto_cq.active || !self.effective_narrow_only() {
+            return;
+        }
+        let is_wide = ohf_proto::GearId::from_str_id(&self.auto_cq.gear)
+            .map(|g| g.is_wide())
+            .unwrap_or(false);
+        if is_wide {
+            let old = std::mem::replace(&mut self.auto_cq.gear, "N1".to_owned());
+            self.push_chat(
+                "AUTO-CQ",
+                format!("Session is 500 Hz Narrow: Auto-CQ gear {} -> N1", old.trim()),
+                false,
+                true,
+            );
+        }
+    }
+
     pub fn new(config: ClientConfig, profile_name: Option<String>) -> Self {
         Self {
             profile_name,
@@ -763,6 +793,7 @@ impl AppState {
                     self.push_chat("SYSTEM", summary.one_line_summary(), false, true);
                 }
                 self.link_status = Some(*st);
+                self.narrow_auto_cq_gear_if_needed();
             }
             ServerEvent::State { state, peer } => {
                 let p = peer.clone().unwrap_or_else(|| "none".into());
@@ -3578,11 +3609,13 @@ impl AppController {
     pub fn set_narrow_only_live(&self, enabled: bool) {
         let prev = {
             let mut st = self.state.lock().unwrap();
-            st.link_status.as_mut().map(|ls| {
+            let prev = st.link_status.as_mut().map(|ls| {
                 let old = ls.narrow_only;
                 ls.narrow_only = enabled;
                 old
-            })
+            });
+            st.narrow_auto_cq_gear_if_needed();
+            prev
         };
         (self.wake_ui)();
         let conn = self.conn.lock().unwrap().clone();
@@ -3956,6 +3989,7 @@ impl AppController {
                                 wake_now = true;
                             } else {
                                 st.auto_cq.deferred_busy = false;
+                                st.narrow_auto_cq_gear_if_needed();
                                 st.auto_cq.sent_count += 1;
                                 let iv = st.auto_cq.interval_sec as u64;
                                 st.auto_cq.next_tx_at = Some(now + Duration::from_secs(iv));

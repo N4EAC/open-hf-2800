@@ -517,6 +517,34 @@ Claude's review of `c74a900` (2026-12-15) found two remaining collisions, fixed 
 - **160m Wide sat on FT8 (nit).** `1.840` (uk-rsgb, iaru-r1) and `1.842` (others) overlapped the `1.840–1.843` FT8 slot; all six profiles and the fallbacks now use **`1.845 MHz`**.
 - **Tests:** the ACDS-overlap check in `l2_engine_tests.rs` now also covers `us-fcc` (its `wide` segments are the precise § 97.221 subbands; R1/R2/R3/unrestricted mark broad segments, so they are covered by explicit preset asserts). `bandplan.rs` asserts 160m = `1.845` for all six profiles, 17m = `18.095` for us-fcc/iaru-r2/unrestricted and 12m = `24.908` for us-fcc/unrestricted. Profile revisions stay `2026-12-15` (unpublished); manifest digests updated.
 
+## Issues #70 & #72 — Auto-Narrow Gear Sync & GitHub Issue Template URL Mapping (`fix/v0.5.2-auto-narrow-and-issue-url`)
+
+Implemented on `fix/v0.5.2-auto-narrow-and-issue-url` off `main` (`915d574`):
+- **Issue #70 (Auto-narrow gear sync in GUI & TUI):**
+  - `ohf-gui/src/ui.rs`: added `sync_connect_gear_for_mode()` tracking `last_wide_connect_gear` and `last_narrow_only` against live `ls.narrow_only` (falling back to `config.narrow_only` offline). When `narrow_only` flips `true` (e.g. selecting `40m N` with `Auto-narrow on 500 Hz presets` enabled or clicking `Switch to 500 Hz Narrow`), any wide gear (`G1`–`G7`) in `Chat & Files` immediately snaps to `N1` and the gear dropdown restricts to `G0`/`N1`–`N3`; switching back to Wide restores the previous wide gear (`G2`), while manual narrow picks in Wide mode are preserved.
+  - `ohf-gui/src/ui.rs` (`show_rapid_qso_tab`): `qso_gear` now chooses `N2` whenever live `narrow_only` is active, even at `1500 Hz`.
+  - `ohf-tui/src/commands.rs`: added `effective_narrow_only()` reading live `ls.narrow_only` (fallback `config.narrow_only`) for `/cq`, `/autocq`, and `/log` ADIF submode so `/qsy 40m n` followed by `/cq` sends `N1` instead of `G2`.
+- **Issue #72 (GitHub Issue URL field mapping for all 3 templates):**
+  - `ohf-app/src/diagnostics.rs` (`build_github_issue_url`): mapped query parameters per `ReportKind` to match the actual `id:` fields in `.github/ISSUE_TEMPLATE/`:
+    - `Bug` → `bug_report.yml`: `version`, `rig`, `band_mode`, `summary`
+    - `Enhancement` → `feature_request.yml`: `problem` (transfers the user's entered text)
+    - `TrialReport` → `trial_report.yml`: `rig`, `path`, `metrics`, `notes` (also fixed dropped summary/version on Field Trial reports!)
+- **Tests & verification:** `github_issue_urls_match_actual_issue_template_field_ids_issue_72` (`ohf-app`, asserts exact query keys for all 3 `ReportKind`s unconditionally and also cross-checks against `.github/ISSUE_TEMPLATE/*.yml` `id:` definitions when running in a full checkout/CI), `sync_connect_gear_switches_between_wide_and_narrow_on_preset_mode_change_issue_70` (`ohf-gui`), and `cq_uses_narrow_gear_when_live_session_narrow_only_is_active_issue_70` (`ohf-tui`). Verified on `random`: `cargo test --workspace --release --locked` **347 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean. Rust-only changes (no Python files modified).
+
+### Claude's review of the #70 / #72 fixes (2026-12-15)
+
+Six findings, none blocking; all fixed in the working tree of `fix/v0.5.2-auto-narrow-and-issue-url`:
+
+1. **TUI heard-list log (`l` on Rapid QSO) still used `config.narrow_only`** for the ADIF submode, so after `/qsy 40m n` it logged OHF2800 while `/log` logged OHF500 (`ohf-tui/src/app.rs`). Now uses the live mode. Test: `heard_list_log_key_uses_live_narrow_submode_issue_70`.
+2. **A running Auto-CQ kept its start gear** after an auto-narrow preset switch, so every later CQ went out as e.g. G2 in a narrow session. New `AppState::narrow_auto_cq_gear_if_needed()` moves a wide Auto-CQ gear to N1 (with an AUTO-CQ chat line) on each `LinkStatus`, in `set_narrow_only_live`, and before each Auto-CQ fires; narrow gears are left alone when going back to Wide. Test: `running_auto_cq_moves_off_wide_gear_when_session_goes_narrow_issue_70`.
+3. **GUI gear round trip:** `sync_connect_gear_for_mode` saved the Wide-mode gear only when it was wide, so a manual N2 in Wide came back as the stale G2 after Wide → Narrow → Wide. It now saves whatever gear was selected on the Wide → Narrow transition. The existing test gained the round-trip cases.
+4. **Parity rule:** the "live `narrow_only`, else Setup's" check was in `ohf-tui` and inlined twice in `ohf-gui`. It is now `AppState::effective_narrow_only()` in `ohf-app`, used by `/cq`, `/autocq`, `/log`, the heard-list log, the GUI Chat & Files and Rapid QSO tabs and the GUI Setup tab.
+5. **Field Trial URL:** the template's `rig` field is "Transceiver, Power & Antenna", so the report form's band & power text now goes into `rig` as well as `path`. The issue #72 test asserts it.
+6. **The template `id:` cross-check never ran on `random`:** `build_on_random.sh` only synced `native/` and `profiles/`, so `tmpl_dir.is_dir()` was false and the check was skipped silently. The script now also syncs `.github/ISSUE_TEMPLATE/`. Verified: renaming `notes` to `session_notes` in `trial_report.yml` makes the test fail with "emits unknown query param 'notes'".
+
+Verified on `random`: workspace tests **349 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean. Undo-check: reverting each of fixes 1, 2, 3 and 5 makes its test fail for the expected reason.
+
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
