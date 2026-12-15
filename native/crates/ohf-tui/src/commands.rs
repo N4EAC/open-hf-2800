@@ -1099,7 +1099,7 @@ mod tests {
             other => panic!("expected Notice, got {other:?}"),
         }
         match execute_input_line("/qsy 80m", &ctrl, 1500.0) {
-            CommandOutcome::Notice(m) => assert!(m.contains("3.6050"), "got {m}"),
+            CommandOutcome::Notice(m) => assert!(m.contains("3.6350"), "got {m}"),
             other => panic!("expected Notice, got {other:?}"),
         }
         match execute_input_line("/qsy 80m n", &ctrl, 1500.0) {

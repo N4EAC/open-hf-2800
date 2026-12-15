@@ -56,10 +56,10 @@ pub const BAND_CALLING_FREQS_HZ: &[(&str, f64)] = &[
     ("30m", 10_133_000.0),
     ("20m", 14_145_000.0),
     ("17m", 18_106_000.0),
-    ("15m", 21_115_000.0),
+    ("15m", 21_165_000.0),
     ("12m", 24_926_000.0),
     ("10m", 28_110_000.0),
-    ("6m", 50_320_000.0),
+    ("6m", 50_330_000.0),
 ];
 
 /// Parse an operator QSY frequency string (band preset, `14.145MHz`, `14145kHz`, or bare number)
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(parse_freq_input_hz("60m3"), Ok(5_357_000.0));
         assert_eq!(parse_freq_input_hz("60m4"), Ok(5_371_500.0));
         assert_eq!(parse_freq_input_hz("60mch5"), Ok(5_403_500.0));
-        assert_eq!(parse_freq_input_hz("6m"), Ok(50_320_000.0));
+        assert_eq!(parse_freq_input_hz("6m"), Ok(50_330_000.0));
 
         // Explicit units with whitespace and commas
         assert_eq!(parse_freq_input_hz("14.115 MHz"), Ok(14_115_000.0));

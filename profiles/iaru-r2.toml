@@ -307,9 +307,9 @@ edges_hz = [21000000, 21450000]
 
   [[bands.calling]]
   label = "15m"
-  dial_hz = 21115000
+  dial_hz = 21165000
   mode = "wide"
-  note = "R2/R1 15m calling"
+  note = "Global 15m wide calling"
 
 [[bands]]
 band = "12m"
@@ -439,6 +439,6 @@ edges_hz = [50000000, 54000000]
 
   [[bands.calling]]
   label = "6m"
-  dial_hz = 50320000
+  dial_hz = 50330000
   mode = "wide"
-  note = "6m digital calling"
+  note = "6m digital calling (clear of FT8/FT4)"

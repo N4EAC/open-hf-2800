@@ -459,6 +459,20 @@ Claude's review (2026-12-15) found no code bugs; two documentation nits are fixe
 - **The bug-report template** example frequency is now `14.145 MHz`.
 Open design question, not changed: the `±5 kHz` quick buttons are poor choices next to the 14.145 channel; offsets taken from the profile's segment edges would serve every band better.
 
+### Follow-up full bandplan audit & Issue #71 (folded into PR #74)
+
+Audited all 12 bands across all 6 shipped profiles against RSGB 2026 / IARU R1/R2/R3 unattended ACDS segments and FT8/FT4/DV/QRP centres of activity, fixing Issue #71 plus all remaining preset collisions:
+- **80m Wide (Issue #71):** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `3.605 MHz` (inside `3.600–3.620` unattended ACDS) to **`3.635 MHz`** (above `3.620` ACDS and `3.630` DV CoA, below `3.650+` SSB). Updated `uk-rsgb.toml` 80m advisory notes.
+- **160m Narrow:** added `160m N` (`1.838 MHz`, inside `1.838–1.840` ≤500 Hz) to `uk-rsgb` and `iaru-r1` alongside `1.840` Wide (shared w/ FT8).
+- **20m Narrow:** moved `uk-rsgb`, `iaru-r1`, `iaru-r3`, and `unrestricted` from `14.095 MHz` (inside `14.089–14.099` ACDS / WSPR) to **`14.085 MHz`** (attended `14.070–14.089`, above FT4).
+- **17m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `18.112 MHz` (inside `18.111–18.120` ACDS) to **`18.122 MHz`** (below `18.130` QRP CoA), and Narrow from `18.105 MHz` (inside `18.105–18.109` ACDS) to **`18.097 MHz`** (`uk-rsgb`/`iaru-r1`) and **`18.102 MHz`** (`iaru-r3`, where R3 narrow starts at `18.100`).
+- **15m Wide & Narrow:** unified **all 6 profiles** onto **`21.165 MHz`** Wide (strictly inside US FCC § 97.305(c) `21.000–21.200` data AND RSGB/IARU R1/R2/R3 `21.151–21.450` all-modes, clear of `21.110–21.120` ACDS, `21.150` IBP beacon, and `21.180` DV CoA); moved `uk-rsgb`/`iaru-r1`/`iaru-r3` Narrow from `21.095` (`21.090–21.110` ACDS) to **`21.085 MHz`**.
+- **12m Wide & Narrow:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `24.932 MHz` (`24.931–24.940` ACDS) to **`24.942 MHz`** (below `24.950` QRP CoA) and Narrow from `24.925 MHz` (`24.925–24.929` ACDS) to **`24.923 MHz`**.
+- **10m Wide:** moved `uk-rsgb`, `iaru-r1`, and `iaru-r3` Wide from `28.310 MHz` (`28.300–28.320` ACDS) to **`28.322 MHz`** (below `28.330` DV CoA).
+- **6m & 4m:** moved all 6 profiles' 6m preset from `50.320 MHz` (edge of FT4/JS8 `50.318` and EME `50.310–50.320`) to **`50.330 MHz`**, and `uk-rsgb` 4m from `70.154 MHz` (4m FT8 calling frequency) to **`70.270 MHz`** (official RSGB 4m MGM CoA).
+- **Automated compliance guard (`ohf-l2/tests/l2_engine_tests.rs`):** asserts that **every calling preset in all 6 built-in profiles** passes `evaluate_tx_policy_with_profile(enforce=true)` with zero blocks and zero advisories, AND that **zero HF calling presets in `uk-rsgb`** overlap any unattended ACDS segment (`unattended != None`).
+- Updated `profiles/manifest.json` SHA-256s, Rust/Python `BAND_CALLING_FREQS_HZ` (`15m` = `21.165`, `6m` = `50.330`), tests, and `docs/08-operator-setup-guide.md`.
+
 
 ## Ground rules that apply to all of the above
 

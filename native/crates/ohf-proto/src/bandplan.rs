@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn qsy_preset_resolution_handles_wide_and_narrow_per_profile() {
         let uk = builtin_profile("uk-rsgb").unwrap();
-        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_605_000.0, CallingMode::Wide)));
+        assert_eq!(uk.resolve_calling_preset("80m"), Some((3_635_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_581_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_055_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("40m narrow"), Some((7_044_000.0, CallingMode::Narrow)));
@@ -1115,6 +1115,16 @@ mod tests {
                 prof.resolve_calling_preset("20m"),
                 Some((14_145_000.0, CallingMode::Wide)),
                 "{id} must resolve 20m to the unified 14.145 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("15m"),
+                Some((21_165_000.0, CallingMode::Wide)),
+                "{id} must resolve 15m to the unified 21.165 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.resolve_calling_preset("6m"),
+                Some((50_330_000.0, CallingMode::Wide)),
+                "{id} must resolve 6m to 50.330 MHz"
             );
             assert_eq!(
                 prof.default_dial_hz(),

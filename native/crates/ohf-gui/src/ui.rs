@@ -5760,9 +5760,9 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("60m ch1"), Some(5_330_500.0));
         assert_eq!(parse_qsy_input_hz("60m5"), Some(5_403_500.0));
         assert_eq!(parse_qsy_input_hz("17m"), Some(18_106_000.0));
-        assert_eq!(parse_qsy_input_hz("15m"), Some(21_115_000.0));
+        assert_eq!(parse_qsy_input_hz("15m"), Some(21_165_000.0));
         assert_eq!(parse_qsy_input_hz("12m"), Some(24_926_000.0));
-        assert_eq!(parse_qsy_input_hz("6m"), Some(50_320_000.0));
+        assert_eq!(parse_qsy_input_hz("6m"), Some(50_330_000.0));
         assert_eq!(parse_qsy_input_hz(""), None);
         assert_eq!(parse_qsy_input_hz("abc"), None);
         assert_eq!(parse_qsy_input_hz("-7.088"), None);
@@ -5796,11 +5796,11 @@ mod cat_ui_tests {
         // 3.585-3.600 MHz is the 80 m Winlink ACDS segment; the calling dial must be below it.
         assert!(b80.unwrap() < 3_585_000.0);
 
-        // UK/RSGB splits 80m Wide (3.605 MHz) and 80m Narrow (3.581 MHz).
+        // UK/RSGB splits 80m Wide (3.635 MHz, above 3.600-3.620 ACDS & 3.630 DV) and 80m Narrow (3.581 MHz).
         let uk = ohf_proto::builtin_profile("uk-rsgb").unwrap();
         assert_eq!(
             parse_qsy_input_for_profile("80m", &uk),
-            Some((3_605_000.0, Some(CallingMode::Wide)))
+            Some((3_635_000.0, Some(CallingMode::Wide)))
         );
         assert_eq!(
             parse_qsy_input_for_profile("80m n", &uk),

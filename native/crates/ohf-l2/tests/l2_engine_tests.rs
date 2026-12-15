@@ -2210,25 +2210,58 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
     assert!(global_20m.allowed && global_20m.advisory.is_none());
     for pid in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
         let prof = builtin_profile(pid).unwrap();
-        let d = evaluate_tx_policy_with_profile(
-            &prof,
-            true,
-            TxPolicyInput {
-                unattended: false,
-                narrow_locked: false,
-                dial_hz: Some(14_145_000.0),
-                has_live_cat: true,
-                gear: GearId::G2,
-                carrier_hz: 1500.0,
-                tx_kind: "data",
-                stream_id: Some(StreamId::Chat as u8),
-                is_interrogation_reply: false,
-            },
-        );
-        assert!(
-            d.allowed && d.advisory.is_none(),
-            "{pid} must allow wide G2 TX at unified 14.145 MHz calling channel without advisory, got: {d:?}"
-        );
+        for band in &prof.bands {
+            for preset in &band.calling {
+                let gear = if preset.mode.is_narrow() {
+                    GearId::N1
+                } else {
+                    GearId::G2
+                };
+                let d = evaluate_tx_policy_with_profile(
+                    &prof,
+                    true,
+                    TxPolicyInput {
+                        unattended: false,
+                        narrow_locked: false,
+                        dial_hz: Some(preset.dial_hz as f64),
+                        has_live_cat: true,
+                        gear,
+                        carrier_hz: 1500.0,
+                        tx_kind: "data",
+                        stream_id: Some(StreamId::Chat as u8),
+                        is_interrogation_reply: false,
+                    },
+                );
+                assert!(
+                    d.allowed && d.advisory.is_none(),
+                    "{pid} preset '{}' ({} Hz, {:?}) must pass strict evaluation cleanly, got: {d:?}",
+                    preset.label,
+                    preset.dial_hz,
+                    preset.mode
+                );
+                // In UK RSGB 2026, no HF (160m..10m) attended calling preset may land in an unattended ACDS segment.
+                if pid == "uk-rsgb" && !matches!(band.band.as_str(), "6m" | "4m") {
+                    let center = preset.dial_hz + 1500;
+                    let half = if preset.mode.is_narrow() { 250 } else { 1250 };
+                    let lo = center - half;
+                    let hi = center + half;
+                    for seg in &band.segments {
+                        if seg.lo_hz < hi && lo < seg.hi_hz {
+                            assert_eq!(
+                                seg.unattended,
+                                ohf_proto::UnattendedRule::None,
+                                "uk-rsgb HF preset '{}' ({} Hz) overlaps unattended ACDS segment {}..{} Hz ({})",
+                                preset.label,
+                                preset.dial_hz,
+                                seg.lo_hz,
+                                seg.hi_hz,
+                                seg.note
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. UK 30m: RSGB says unattended stations should avoid 10 MHz.
