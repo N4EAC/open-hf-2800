@@ -5965,6 +5965,9 @@ impl FrontendParity for GuiParity {
             UiFeature::CoordinatedCatQsy => FeatureSupport::Supported(
                 "Chat & Files Coord QSY bar (+5/-5/target + cross-band confirm modal), incoming QSY approval dialog, HUD QSY pill, and Setup auto_bands whitelist",
             ),
+            UiFeature::PskReporterSpotting => FeatureSupport::Supported(
+                "Setup & Calibration opt-in PSKReporter checkbox plus optional Antenna and Rig fields",
+            ),
         }
     }
 }

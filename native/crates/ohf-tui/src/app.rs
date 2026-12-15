@@ -86,6 +86,9 @@ pub enum InputMode {
 pub enum SetupField {
     Callsign,
     Grid,
+    PskReporterEnabled,
+    PskReporterAntenna,
+    PskReporterRig,
     PwrDbm,
     DaemonMode,
     RemoteHost,
@@ -118,6 +121,9 @@ impl SetupField {
     pub const ALL: &'static [Self] = &[
         Self::Callsign,
         Self::Grid,
+        Self::PskReporterEnabled,
+        Self::PskReporterAntenna,
+        Self::PskReporterRig,
         Self::PwrDbm,
         Self::DaemonMode,
         Self::RemoteHost,
@@ -150,6 +156,9 @@ impl SetupField {
         match self {
             Self::Callsign => "Callsign",
             Self::Grid => "Maidenhead Grid",
+            Self::PskReporterEnabled => "PSKReporter Spotting (Enter=toggle)",
+            Self::PskReporterAntenna => "PSKReporter Antenna (optional)",
+            Self::PskReporterRig => "PSKReporter Rig (optional)",
             Self::PwrDbm => "TX Power (dBm)",
             Self::DaemonMode => "Daemon Mode (Enter=toggle)",
             Self::RemoteHost => "Remote Daemon Host",
@@ -183,6 +192,21 @@ impl SetupField {
         match self {
             Self::Callsign => cfg.callsign.clone(),
             Self::Grid => cfg.grid.clone(),
+            Self::PskReporterEnabled => yes_no(cfg.pskreporter_enabled).into(),
+            Self::PskReporterAntenna => {
+                if cfg.pskreporter_antenna.is_empty() {
+                    "(none)".into()
+                } else {
+                    cfg.pskreporter_antenna.clone()
+                }
+            }
+            Self::PskReporterRig => {
+                if cfg.pskreporter_rig.is_empty() {
+                    "(none)".into()
+                } else {
+                    cfg.pskreporter_rig.clone()
+                }
+            }
             Self::PwrDbm => cfg.pwr_dbm.to_string(),
             Self::DaemonMode => match cfg.daemon_mode {
                 DaemonMode::ManagedLocal => "ManagedLocal (supervised)".into(),
@@ -1017,6 +1041,10 @@ impl TuiApp {
     fn activate_setup_field(&mut self, field: SetupField) {
         let mut st = self.ctrl.state.lock().unwrap();
         match field {
+            SetupField::PskReporterEnabled => {
+                st.config.pskreporter_enabled = !st.config.pskreporter_enabled;
+                self.setup_dirty = true;
+            }
             SetupField::DaemonMode => {
                 st.config.daemon_mode = match st.config.daemon_mode {
                     DaemonMode::ManagedLocal => DaemonMode::Remote,
@@ -1153,6 +1181,8 @@ impl TuiApp {
             }
             other => {
                 let cur = match other {
+                    SetupField::PskReporterAntenna => st.config.pskreporter_antenna.clone(),
+                    SetupField::PskReporterRig => st.config.pskreporter_rig.clone(),
                     SetupField::AudioIn => st.config.audio_in.clone(),
                     SetupField::AudioOut => st.config.audio_out.clone(),
                     SetupField::TxExpireSec => st
@@ -1187,6 +1217,8 @@ impl TuiApp {
             match field {
                 SetupField::Callsign => st.config.callsign = trimmed.to_ascii_uppercase(),
                 SetupField::Grid => st.config.grid = trimmed.to_owned(),
+                SetupField::PskReporterAntenna => st.config.pskreporter_antenna = trimmed.to_owned(),
+                SetupField::PskReporterRig => st.config.pskreporter_rig = trimmed.to_owned(),
                 SetupField::PwrDbm => match trimmed.parse::<u8>() {
                     Ok(v) if v <= 60 => st.config.pwr_dbm = v,
                     _ => err = Some("TX Power dBm must be 0..=60".into()),
@@ -1856,5 +1888,56 @@ mod tests {
         );
         app.activate_setup_field(SetupField::AudioIn);
         assert_eq!(ctrl.state.lock().unwrap().config.audio_in, "");
+    }
+
+    #[test]
+    fn setup_tab_toggles_and_edits_pskreporter_fields() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+
+        assert_eq!(SetupField::PskReporterEnabled.label(), "PSKReporter Spotting (Enter=toggle)");
+        assert_eq!(SetupField::PskReporterAntenna.label(), "PSKReporter Antenna (optional)");
+        assert_eq!(SetupField::PskReporterRig.label(), "PSKReporter Rig (optional)");
+
+        {
+            let cfg = &ctrl.state.lock().unwrap().config;
+            assert!(!cfg.pskreporter_enabled);
+            assert_eq!(SetupField::PskReporterEnabled.value_from(cfg), "OFF");
+            assert_eq!(SetupField::PskReporterAntenna.value_from(cfg), "(none)");
+            assert_eq!(SetupField::PskReporterRig.value_from(cfg), "(none)");
+        }
+
+        // Toggle PSKReporter spotting on via Enter activation.
+        app.activate_setup_field(SetupField::PskReporterEnabled);
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.pskreporter_enabled);
+        assert_eq!(
+            SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config),
+            "ON"
+        );
+
+        // Entering edit mode on empty Antenna/Rig starts with an empty buffer, not "(none)".
+        app.activate_setup_field(SetupField::PskReporterAntenna);
+        assert_eq!(app.input_mode, InputMode::SetupEdit);
+        assert_eq!(app.setup_edit_buf, "");
+        app.input_mode = InputMode::Normal;
+
+        app.setup_dirty = false;
+        app.apply_setup_text_edit(SetupField::PskReporterAntenna, "  EFHW 40-10  ");
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.pskreporter_antenna, "EFHW 40-10");
+        assert_eq!(
+            SetupField::PskReporterAntenna.value_from(&ctrl.state.lock().unwrap().config),
+            "EFHW 40-10"
+        );
+
+        app.setup_dirty = false;
+        app.apply_setup_text_edit(SetupField::PskReporterRig, "IC-7300");
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.pskreporter_rig, "IC-7300");
+        assert_eq!(
+            SetupField::PskReporterRig.value_from(&ctrl.state.lock().unwrap().config),
+            "IC-7300"
+        );
     }
 }

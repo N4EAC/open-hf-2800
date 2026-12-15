@@ -79,6 +79,9 @@ impl FrontendParity for TuiParity {
             UiFeature::CoordinatedCatQsy => {
                 FeatureSupport::Supported("/qsy-peer, /qsy-accept, /qsy-decline, /qsy-cancel, header QSY badge, Tab 5 QSY auto-same-band & auto_bands whitelist")
             }
+            UiFeature::PskReporterSpotting => {
+                FeatureSupport::Supported("Tab 5 Setup opt-in PSKReporter Spotting toggle plus optional Antenna and Rig fields")
+            }
         }
     }
 }
