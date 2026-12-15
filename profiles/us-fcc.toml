@@ -8,7 +8,7 @@ callsign_prefixes = ["K", "N", "W", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "A
 authority = "FCC 47 CFR Part 97 & ARRL HF Band Plan"
 source_url = "https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97"
 effective_date = "2024-01-08"
-revision = "2026-12-14"
+revision = "2026-12-15"
 summary = "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
 
 [rules]
@@ -296,9 +296,9 @@ power_note = "1500 W PEP (General/Extra)"
 
   [[bands.calling]]
   label = "20m"
-  dial_hz = 14115000
+  dial_hz = 14145000
   mode = "wide"
-  note = "Primary US skywave / DX calling"
+  note = "Global 20m wide calling (QSY off-channel for long sessions)"
 
 [[bands]]
 band = "17m"

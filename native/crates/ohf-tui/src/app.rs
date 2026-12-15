@@ -1555,7 +1555,7 @@ mod tests {
         let cmd_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < cmd_deadline {
             let cmds = received_cmds.lock().unwrap();
-            let saw_freq = cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000"));
+            let saw_freq = cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14145000"));
             let saw_abort = cmds.iter().any(|c| c.contains("\"ABORT\""));
             if saw_freq && saw_abort {
                 break;
@@ -1566,8 +1566,8 @@ mod tests {
         {
             let cmds = received_cmds.lock().unwrap();
             assert!(
-                cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000")),
-                "expected SET_FREQ 14115000, got: {cmds:?}"
+                cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14145000")),
+                "expected SET_FREQ 14145000, got: {cmds:?}"
             );
             assert!(
                 cmds.iter().any(|c| c.contains("\"ABORT\"")),

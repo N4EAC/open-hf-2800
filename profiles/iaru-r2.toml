@@ -8,7 +8,7 @@ callsign_prefixes = ["VA", "VE", "VY", "VO", "XE", "XF", "PY", "LU", "CE", "HK",
 authority = "IARU Region 2 HF Band Plan (verify national regulations; US operators use us-fcc)"
 source_url = "https://www.iaru-r2.org/en/reference/band-plans/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
 
 [rules]
@@ -214,9 +214,9 @@ edges_hz = [14000000, 14350000]
 
   [[bands.calling]]
   label = "20m"
-  dial_hz = 14115000
+  dial_hz = 14145000
   mode = "wide"
-  note = "R2 20m calling"
+  note = "Global 20m wide calling"
 
 [[bands]]
 band = "17m"

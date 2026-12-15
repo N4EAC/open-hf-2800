@@ -8,7 +8,7 @@ callsign_prefixes = ["JA", "JE", "JF", "JG", "JH", "JI", "JJ", "JK", "JL", "JM",
 authority = "IARU Region 3 HF Band Plan (verify national regulations)"
 source_url = "https://www.iaru-r3.org/band-plan/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "General IARU Region 3 HF bandplan (Asia-Pacific, 2.7 kHz wide & 500 Hz narrow tiers, WRC-15 60m)."
 
 [rules]
@@ -238,9 +238,9 @@ edges_hz = [14000000, 14350000]
 
   [[bands.calling]]
   label = "20m Wide"
-  dial_hz = 14105000
+  dial_hz = 14145000
   mode = "wide"
-  note = "R3 2.7k digi"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
   label = "20m N"

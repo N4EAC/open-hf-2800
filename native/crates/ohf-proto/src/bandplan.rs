@@ -648,7 +648,7 @@ impl BandplanProfile {
         self.all_calling_presets()
             .first()
             .map(|(_, c)| c.dial_hz as f64)
-            .unwrap_or(14_115_000.0)
+            .unwrap_or(14_145_000.0)
     }
 
     /// Clone this profile as a new editable custom profile with a new `id` and `name`.
@@ -1109,6 +1109,19 @@ mod tests {
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("60m ch3"), Some((5_357_000.0, CallingMode::Wide)));
+        for id in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            assert_eq!(
+                prof.resolve_calling_preset("20m"),
+                Some((14_145_000.0, CallingMode::Wide)),
+                "{id} must resolve 20m to the unified 14.145 MHz wide calling frequency"
+            );
+            assert_eq!(
+                prof.default_dial_hz(),
+                14_145_000.0,
+                "{id} default_dial_hz must be 14.145 MHz"
+            );
+        }
     }
 
     #[test]

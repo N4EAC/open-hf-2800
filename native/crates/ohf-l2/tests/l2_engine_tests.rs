@@ -2199,12 +2199,37 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
     assert!(n_3575.allowed && n_3575.advisory.is_some(), "500 Hz N1 in 3570-3580 (200 Hz) must warn");
     assert!(eval(3_605_000.0, GearId::G2, 1500.0, true, true).allowed, "3600-3620 allows unattended wide");
 
-    // 3. UK 20m: 14.112-14.125 excludes digimodes -> US 14.115 warns under uk-rsgb, 14.105 is clean.
+    // 3. UK 20m: 14.112-14.125 excludes digimodes -> 14.115 warns under uk-rsgb, while 14.105 (ACDS)
+    //    and the unified global calling channel 14.145 (14.125-14.350 all modes) are clean.
     let us_20m = eval(14_115_000.0, GearId::G2, 1500.0, false, false);
     assert!(us_20m.allowed);
     assert_eq!(us_20m.advisory.as_ref().map(|a| a.kind), Some(AdvisoryKind::ModeOrChannel));
     let uk_20m = eval(14_105_000.0, GearId::G2, 1500.0, true, true);
     assert!(uk_20m.allowed && uk_20m.advisory.is_none());
+    let global_20m = eval(14_145_000.0, GearId::G2, 1500.0, false, true);
+    assert!(global_20m.allowed && global_20m.advisory.is_none());
+    for pid in ["us-fcc", "uk-rsgb", "iaru-r1", "iaru-r2", "iaru-r3", "unrestricted"] {
+        let prof = builtin_profile(pid).unwrap();
+        let d = evaluate_tx_policy_with_profile(
+            &prof,
+            true,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked: false,
+                dial_hz: Some(14_145_000.0),
+                has_live_cat: true,
+                gear: GearId::G2,
+                carrier_hz: 1500.0,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: false,
+            },
+        );
+        assert!(
+            d.allowed && d.advisory.is_none(),
+            "{pid} must allow wide G2 TX at unified 14.145 MHz calling channel without advisory, got: {d:?}"
+        );
+    }
 
     // 4. UK 30m: RSGB says unattended stations should avoid 10 MHz.
     assert!(!eval(10_133_000.0, GearId::N1, 1500.0, true, false).allowed);

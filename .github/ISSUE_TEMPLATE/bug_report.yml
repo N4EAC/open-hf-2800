@@ -45,7 +45,7 @@ body:
     id: band_mode
     attributes:
       label: Band, Mode & TX Check EVM
-      placeholder: e.g., 20m 14.115 MHz USB-D, Wide G4, tx_check -24.5 dB
+      placeholder: e.g., 20m 14.145 MHz USB-D, Wide G4, tx_check -24.5 dB
   - type: textarea
     id: repro
     attributes:

@@ -8,7 +8,7 @@ callsign_prefixes = ["DL", "DA", "DB", "DC", "DD", "DF", "DG", "DH", "DJ", "DK",
 authority = "IARU Region 1 HF Band Plan (check your national licence for legal overrides)"
 source_url = "https://www.iaru-r1.org/about-us/committees-and-working-groups/hf-committee-c4/hf-band-plan/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "General IARU Region 1 HF bandplan (2.7 kHz wide & 500 Hz narrow segments, WRC-15 60m, 10-min ID)."
 
 [rules]
@@ -299,9 +299,9 @@ power_note = "IARU Region 1 20m"
 
   [[bands.calling]]
   label = "20m Wide"
-  dial_hz = 14105000
+  dial_hz = 14145000
   mode = "wide"
-  note = "R1 2.7k digi"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
   label = "20m N"

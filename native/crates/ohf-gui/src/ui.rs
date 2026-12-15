@@ -422,15 +422,15 @@ impl OhfGuiApp {
 
                 ui.add_enabled_ui(!calibrating_tx, |ui| {
                     let qsy_hint = if cat_live {
-                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY to tune via CAT"
+                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY to tune via CAT"
                     } else {
-                        "Enter frequency in MHz (14.115), kHz (14115), Hz, or band (20m) and press Enter or QSY"
+                        "Enter frequency in MHz (14.145), kHz (14145), Hz, or band (20m) and press Enter or QSY"
                     };
                     let resp = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.freq_mhz_input)
                                 .desired_width(68.0)
-                                .hint_text("14.115"),
+                                .hint_text("14.145"),
                         )
                         .on_hover_text(qsy_hint);
                     let enter_pressed =
@@ -455,7 +455,7 @@ impl OhfGuiApp {
                             }
                         } else {
                             self.ctrl.state.lock().unwrap().last_notice = Some(
-                                "Invalid QSY frequency — enter MHz (14.115), kHz (14115), Hz, or band (20m, 80m n)."
+                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n)."
                                     .into(),
                             );
                         }
@@ -1294,7 +1294,7 @@ impl OhfGuiApp {
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.qsy_peer_input)
-                                    .hint_text("+5 / 14.120 / 40m")
+                                    .hint_text("-3 / 14.142 / 40m")
                                     .desired_width(110.0),
                             );
                             ui.checkbox(&mut self.qsy_peer_narrow, "500 Hz")
@@ -4232,7 +4232,7 @@ impl OhfGuiApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.report_input.band_power)
                                 .desired_width(310.0)
-                                .hint_text("e.g., 20m 14.115 MHz, 25W, dipole"),
+                                .hint_text("e.g., 20m 14.145 MHz, 25W, dipole"),
                         );
                         ui.end_row();
                     });
@@ -5752,7 +5752,7 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("7088 kHz"), Some(7_088_000.0));
         assert_eq!(parse_qsy_input_hz("14115000"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
-        assert_eq!(parse_qsy_input_hz("20m"), Some(14_115_000.0));
+        assert_eq!(parse_qsy_input_hz("20m"), Some(14_145_000.0));
         assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
         assert_eq!(parse_qsy_input_hz("160m"), Some(1_842_000.0));
         assert_eq!(parse_qsy_input_hz("80m"), Some(3_581_000.0));

@@ -54,7 +54,7 @@ pub const BAND_CALLING_FREQS_HZ: &[(&str, f64)] = &[
     ("60mch5", 5_403_500.0),
     ("40m", 7_088_000.0),
     ("30m", 10_133_000.0),
-    ("20m", 14_115_000.0),
+    ("20m", 14_145_000.0),
     ("17m", 18_106_000.0),
     ("15m", 21_115_000.0),
     ("12m", 24_926_000.0),
@@ -62,7 +62,7 @@ pub const BAND_CALLING_FREQS_HZ: &[(&str, f64)] = &[
     ("6m", 50_320_000.0),
 ];
 
-/// Parse an operator QSY frequency string (band preset, `14.115MHz`, `14115kHz`, or bare number)
+/// Parse an operator QSY frequency string (band preset, `14.145MHz`, `14145kHz`, or bare number)
 /// into Hz, matching `rig_io.parse_freq_input_hz()`.
 pub fn parse_freq_input_hz(text: &str) -> Result<f64, String> {
     let raw: String = text
@@ -116,7 +116,7 @@ mod tests {
         // Band presets (including beta.9 80m = 3.581 MHz and US 60m Ch 1-5)
         assert_eq!(parse_freq_input_hz("80m"), Ok(3_581_000.0));
         assert_eq!(parse_freq_input_hz(" 40M "), Ok(7_088_000.0));
-        assert_eq!(parse_freq_input_hz("20m"), Ok(14_115_000.0));
+        assert_eq!(parse_freq_input_hz("20m"), Ok(14_145_000.0));
         assert_eq!(parse_freq_input_hz("60m1"), Ok(5_330_500.0));
         assert_eq!(parse_freq_input_hz("60mch2"), Ok(5_346_500.0));
         assert_eq!(parse_freq_input_hz("60m3"), Ok(5_357_000.0));

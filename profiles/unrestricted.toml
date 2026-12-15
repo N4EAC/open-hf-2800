@@ -8,7 +8,7 @@ callsign_prefixes = []
 authority = "Operator Responsibility — no regional subband TX locks; IBP beacon advisories only"
 source_url = "https://www.ncdxf.org/beacon/"
 effective_date = "2026-01-01"
-revision = "2026-12-13"
+revision = "2026-12-15"
 summary = "No statutory subband blocks; keeps NCDXF/IARU beacon keep-out warnings and editable global calling presets."
 
 [rules]
@@ -152,16 +152,16 @@ edges_hz = [14000000, 14350000]
   enforcement = "bandplan"
 
   [[bands.calling]]
-  label = "20m (14.105)"
-  dial_hz = 14105000
+  label = "20m"
+  dial_hz = 14145000
   mode = "wide"
-  note = "R1/R3 wide"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
-  label = "20m (14.115)"
-  dial_hz = 14115000
-  mode = "wide"
-  note = "R2 wide"
+  label = "20m N"
+  dial_hz = 14095000
+  mode = "narrow"
+  note = "500 Hz"
 
 [[bands]]
 band = "17m"

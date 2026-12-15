@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after implementing Issue #63 (Linux PipeWire / WirePlumber device selection + persistent TX output stream for `pavucontrol`) on `feat/v0.5.2-pipewire-audio`.
+Last updated 2026-12-15, after Claude's review of Gemini's unified 20m global wide calling frequency update (`14.145 MHz` USB across all 6 shipped profiles, defaults, and docs) on `feat/v0.5.2-20m-calling-14145`.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -439,6 +439,25 @@ Implemented on `feat/v0.5.2-pipewire-audio` off `main` (`45f2692`):
 - **TUI parity (`ohf-tui/src/app.rs`, `ohf-tui/src/ui.rs`):** Setup `AudioIn`/`AudioOut` now display `ohf_app::audio_select::audio_selection_text()` and cycle `Default` + `stable_id_in()` matching `ohf-gui`.
 - **Rust-only note:** PipeWire node enumeration and persistent TX output stream apply to native `ohf-rig` / `ohf-modemd`; the Python reference daemon (`sounddevice`) is unchanged.
 - **Verification:** workspace tests (`--release --locked`) and clippy (`--all-targets --locked -D warnings`) pass on `random`; live `ohf-modemd` verified on `ghostwheel` (PipeWire + WirePlumber + `pactl`): `--list-audio-json` prepends PipeWire nodes, idle daemon holds persistent Playback (`HDMI1`, non-default sink) + Recording streams in `pactl`, SIGTERM exits cleanly in ~400 ms, and missing PipeWire nodes fail with `DeviceNotFound`.
+
+
+## Unified Global 20m Wide Calling Frequency (`14.145 MHz` USB, `feat/v0.5.2-20m-calling-14145`)
+
+Implemented on `feat/v0.5.2-20m-calling-14145` off `main` (`915d574`) in response to M9IAN's UK RSGB 2026 feedback:
+- **Why `14.145 MHz` USB:** `14.105 MHz` sits inside the UK RSGB / IARU R1 `14.101–14.112 MHz` unattended ACDS segment (and on top of VarAC), while `14.115 MHz` falls inside UK RSGB's `14.112–14.125 MHz` "all modes excluding digimodes" segment. `14.125–14.150 MHz` is the sole band overlap of US FCC § 97.305(c) data (`≤14.1500 MHz`), UK RSGB 2026 all-modes (`14.125–14.350 MHz`), and IARU R1/R2/R3; `14.145 MHz` USB (occupied `14.14525–14.14775 MHz`) clears `14.130` Digital Voice, `14.135` R2 EmComm, and `14.140` TransCanada Net while keeping a 2.8 kHz USB passband cleanly below `14.1500 MHz`.
+- **Profiles & manifest (`profiles/*.toml`, `profiles/manifest.json`):**
+  - Updated all 6 built-in profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) to use `14145000` Hz for 20m Wide calling (keeping `14095000` Hz for 20m 500 Hz Narrow where present, and adding `20m N` to `unrestricted`).
+  - Updated `uk-rsgb.toml`'s `14.112–14.125` advisory note to suggest `14.125–14.350 MHz` (e.g. `14.145 MHz`) or `14.101–14.112 MHz` for unattended ACDS.
+  - Bumped `revision = "2026-12-15"` on all 6 profiles and updated `profiles/manifest.json` revisions, `updated_utc`, and SHA-256 digests (`PUBLISHED_PROFILE_REVISIONS` in `ohf-proto` kept intact so every bumped revision is verified newer than published `2026-12-13` / `2026-12-14` revisions).
+- **Code defaults, tests & docs:**
+  - Updated default 20m preset from `14_115_000.0` to `14_145_000.0` in `ohf-proto/src/bandplan.rs` (`default_dial_hz` fallback), `ohf-rig/src/lib.rs` (`BAND_CALLING_FREQS_HZ`), `ohf-app/src/adif.rs`, `ohf-app/src/config.rs` (`ClientConfig::default`), and Python `modem/open_hf_l2/rig_io.py` (`BAND_CALLING_FREQS_HZ`).
+  - Updated GUI/TUI QSY hint text, CLI examples, `README.md`, `docs/08-operator-setup-guide.md`, `docs/15-daemon-ipc-and-telemetry.md`, `docs/16-gui-operator-guide.md` (Playbook G updated to `14.145 -> 14.142 MHz` `-3 kHz` so it stays below `14.150 MHz`), and `docs/17-qsl-templates-and-agent-guide.md`.
+  - Added cross-profile regression assertions in `ohf-proto/src/bandplan.rs` verifying all 6 built-in profiles resolve `"20m"` to `14.145 MHz` Wide and allow wide `G2` TX cleanly with zero advisories, plus `14.145 MHz` check in `ohf-l2/tests/l2_engine_tests.rs`.
+
+Claude's review (2026-12-15) found no code bugs; two documentation nits are fixed:
+- **Playbook G named a GUI button that doesn't exist.** The Coord QSY strip only has `-5 kHz` / `+5 kHz`. The playbook now has the operator type `-3` in the strip's box and click `QSY Peer`, and warns that `+5 kHz` from `14.145` lands on `14.150 MHz` (refused under `us-fcc`) and `-5 kHz` on the `14.140` TransCanada Net. The box's hint text changed from `+5 / 14.120 / 40m` to `-3 / 14.142 / 40m` (14.120 is in the UK no-digimodes segment).
+- **The bug-report template** example frequency is now `14.145 MHz`.
+Open design question, not changed: the `±5 kHz` quick buttons are poor choices next to the 14.145 channel; offsets taken from the profile's segment edges would serve every band better.
 
 
 ## Ground rules that apply to all of the above

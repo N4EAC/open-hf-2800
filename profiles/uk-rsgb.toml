@@ -12,7 +12,7 @@ callsign_prefixes = [
 authority = "Ofcom Amateur Radio Licence & RSGB 2026 Band Plan"
 source_url = "https://rsgb.services/public/bandplans/html/260125_rsgb_band_plan_2026.htm"
 effective_date = "2026-01-25"
-revision = "2026-12-14"
+revision = "2026-12-15"
 summary = "UK Ofcom licence + RSGB 2026 bandplan (2.7 kHz wide & 500/200 Hz narrow segments, UK 60m bandlets, 6m/4m, 15-min ID)."
 
 [rules]
@@ -400,7 +400,7 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
   modes = ["voice", "image"]
   unattended = "none"
   enforcement = "bandplan"
-  note = "RSGB bandplan: 14.112–14.125 MHz is all modes excluding digimodes (use 14.101–14.112 MHz, e.g. 14.105 MHz)"
+  note = "RSGB bandplan: 14.112–14.125 MHz is all modes excluding digimodes (use 14.125–14.350 MHz, e.g. 14.145 MHz, or 14.101–14.112 MHz for unattended ACDS)"
 
   [[bands.segments]]
   lo_hz = 14125000
@@ -413,9 +413,9 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
 
   [[bands.calling]]
   label = "20m Wide"
-  dial_hz = 14105000
+  dial_hz = 14145000
   mode = "wide"
-  note = "RSGB 2.7k digi"
+  note = "Global 20m wide calling"
 
   [[bands.calling]]
   label = "20m N"

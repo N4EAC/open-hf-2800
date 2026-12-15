@@ -106,7 +106,7 @@ BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "60mch5": 5_403_500.0,
     "40m": 7_088_000.0,
     "30m": 10_133_000.0,
-    "20m": 14_115_000.0,
+    "20m": 14_145_000.0,
     "17m": 18_106_000.0,
     "15m": 21_115_000.0,
     "12m": 24_926_000.0,
@@ -118,11 +118,11 @@ BAND_CALLING_FREQS_HZ: dict[str, float] = {
 def parse_freq_input_hz(text: str) -> float:
     """Parse an operator QSY frequency string into Hz.
 
-    Accepts band presets (e.g. ``40m``, ``20m``), explicit units (``14.115MHz``,
-    ``14115kHz``, ``14115000Hz``), or bare numbers using standard ham convention:
-      - ``< 1500`` -> MHz (e.g. ``14.115`` -> 14,115,000 Hz)
-      - ``1500 .. < 1_500_000`` -> kHz (e.g. ``14115`` -> 14,115,000 Hz)
-      - ``>= 1_500_000`` -> Hz (e.g. ``14115000`` -> 14,115,000 Hz)
+    Accepts band presets (e.g. ``40m``, ``20m``), explicit units (``14.145MHz``,
+    ``14145kHz``, ``14145000Hz``), or bare numbers using standard ham convention:
+      - ``< 1500`` -> MHz (e.g. ``14.145`` -> 14,145,000 Hz)
+      - ``1500 .. < 1_500_000`` -> kHz (e.g. ``14145`` -> 14,145,000 Hz)
+      - ``>= 1_500_000`` -> Hz (e.g. ``14145000`` -> 14,145,000 Hz)
     """
     raw = str(text or "").strip().lower().replace(",", "").replace(" ", "")
     if not raw:
