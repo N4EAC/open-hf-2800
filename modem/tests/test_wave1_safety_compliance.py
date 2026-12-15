@@ -374,9 +374,16 @@ def test_real_detector_arq_turnaround_and_busy_dead_peer() -> None:
         sa.forced_rx_active = True
         ea2.send_stream_data(1, b"hello dead peer on busy channel")
         deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and ea2.state == "CONNECTED":
+            time.sleep(0.1)
+        assert ea2.state in ("DISCONNECTING", "IDLE"), f"Dead peer was hidden by busy channel (still {ea2.state})!"
+        # Issue #62: the session's end-of-communication ID (§ 97.119) waits for a clear channel while
+        # DISCONNECTING; once the channel clears it goes out and the engine reaches IDLE.
+        sa.forced_rx_active = False
+        deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline and ea2.state != "IDLE":
             time.sleep(0.1)
-        assert ea2.state == "IDLE", f"Dead peer was hidden by busy channel (still {ea2.state})!"
+        assert ea2.state == "IDLE", f"EOT ID never completed after the channel cleared (still {ea2.state})"
     finally:
         ea2.stop()
         eb2.stop()

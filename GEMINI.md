@@ -1,6 +1,6 @@
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
-Last updated 2026-12-14, after Claude's final v0.5.2 review pass of `feat/v0.5.2-coordinated-qsy` (through `dce3430`) and the two fixes from it.
+Last updated 2026-12-14, after Claude's second review of the issue #62 shared-radio interlock work (`fix/v0.5.2-shared-radio-interlock`, uncommitted working tree) and the fixes to it.
 
 Branches stack in order: `feat/v0.5-ohf-phy` (M1) → `feat/v0.5-ohf-l2` (M2) → `feat/v0.5-ohf-rig-modemd` (M3) → `feat/v0.5-packaging` (M4), all on `main` at v0.4.0-beta.10 (`f05b4ae`). Do new work on `feat/v0.5-packaging`.
 
@@ -395,6 +395,38 @@ Reviewed `ec604cc` (unattended bulletin guard, Auto-Join Talkgroups) plus the un
 **Open items:**
 - The two-generals residual in item 4.
 - The new `"commit"` stage is a wire change that older builds of this branch reject as malformed. That is fine before release.
+
+## Issue #62 shared-radio interlock (`fix/v0.5.2-shared-radio-interlock`) — review results
+
+Reviewed Gemini's uncommitted fix for KG9NI's field report (ID sent after the link was down; a peer repeating DATA after an abort). Kept as designed: periodic ID only while CONNECTING/CONNECTED (idle DGRAMs and beacons already count as explicit IDs, so the 10-minute rule still holds); the silent-cycle HARQ cap with a jump to the survival gear; the DISCONNECTING hold until the EOT ID is sent after a peer DISCONNECT; the `CWID ON/OFF` TNC command; ABORT on control-socket hangup. Six findings, five fixed with regression tests (each checked by undoing its fix):
+
+1. **The new Winlink test failed every time (important).** The shim writes `OK` before running the deferred `engine.connect()`, so the test saw `Idle`. The test now waits for the link to leave Idle.
+2. **Timeouts skipped the end-of-communication ID (important, § 97.119(a)).** `finish_disconnect_to_idle_locked` clears the ID debt, so a dead-peer timeout never identified after un-ID'd session DATA. New `queue_eot_id_locked` / `end_session_after_eot_locked` (Rust) and `_queue_eot_id_locked` / `_end_session_after_eot_locked` (Python) send the owed CW ID or EOT `ID_FRAME` and hold DISCONNECTING until it goes out, is dropped or expires. The peer-DISCONNECT path now uses the same helper; both watchdogs (HARQ and busy-channel) use it. The CW ID uses the `peer_disconnect` reason so it waits for a clear channel (15 s TTL). Tests: `dead_peer_timeout_caps_retries_and_jumps_to_g0_issue_62` (Rust) and `test_dead_peer_timeout_caps_retries_and_jumps_to_g0` (Python) now also require exactly one EOT ID and a DISCONNECTING phase. `test_wave1_safety_compliance` part 3 now expects DISCONNECTING while the channel stays busy, then IDLE once it clears.
+   - **Decided (Jason, 2026-12-14): ABORT stays silent.** ABORT, including the control-socket-hangup ABORT, ends immediately with no EOT ID and clears the ID debt, as KG9NI asked: the host is handing the shared radio to another modem. Do not add an EOT ID to ABORT.
+3. **LISTEN OFF silently paused much more than inbound calls (important).** It now also gates auto-beacons, datagram SACKs, auto-relays and stale-session DISCONNECT replies. That stays, as the shared-radio interlock, but: the flag is reset to ON when the last TNC control client disconnects (Rust and Python shims); `LinkStatus.accept_inbound_connects` (serde default `true`) reports it; GUI and TUI headers show a `LISTEN OFF` badge. Tests: steps 5 of `winlink_ctrl_hangup_aborts_session_and_cwid_command_wires_engine_issue_62` and of the Python shim test, and `header_shows_listen_off_while_a_tnc_client_has_paused_the_modem` (ohf-tui). The GUI pill has no automated test.
+4. **A Pat hangup could abort a session Pat did not own (nit).** Writing to the data socket no longer marks a session Winlink-owned, and an inbound session counts only if the client had LISTEN on. Test: step 4 of both shim tests.
+5. **`--max-link-timeouts 1` dropped without trying the survival gear (nit).** The `at_survival_floor` guard is back (Rust and Python); the final-cycle jump to the floor means it costs at most one extra cycle. Tests: `dead_peer_with_one_link_timeout_still_tries_the_survival_floor` (Rust and Python).
+6. **Missing Python tests (withdrawn).** The review missed the untracked `modem/tests/test_issue62_shared_radio.py`. It was extended for items 2, 4 and 5.
+
+**Status:** workspace 329 passed, 0 failed, 1 ignored on `random`; clippy clean; all Python suites pass, including `test_issue62_shared_radio.py`. Not tested on the air or with real Pat/linbpq.
+
+### Second pass (Gemini) and Claude's review of it
+
+Gemini's second pass (uncommitted, no notes left here — please add a short entry for each future pass) kept the design and added, in Rust and Python:
+- `purge_session_control_tx_locked` / `_purge_session_control_tx_locked`: every session teardown drops session-bound control frames, `ends_disconnect` frames, periodic `ID_FRAME`s (`is_periodic_id`) and any non-manual CW ID, so nothing keys PTT after IDLE.
+- `disconnect()` is a no-op while DISCONNECTING (no duplicate DISCONNECT). A second Disconnect no longer forces IDLE; teardown is bounded by `DISCONNECT_MAX_HOLD_SEC` (30 s) and the CW TTL, and ABORT is the immediate way out.
+- `PendingCwId.ends_disconnect` (Python: 5th tuple element) replaces the reason-string checks; a manual CW ID that overwrites a disconnect CW ID inherits it so teardown never wedges.
+- The EOT `ID_FRAME` of a remote-originated session is flagged `is_interrogation_reply`, so it may go out under § 97.221(c)(2) in unattended mode.
+- Inbound CONNECT: the regulatory check now runs before the DISCONNECTING EOT state is cleared, so a rejected unattended call no longer wipes it.
+- `set_accept_inbound_connects` pushes a status update when it changes. **Rust/Python difference:** Rust also clears queued auto-relays on LISTEN OFF; Python has no auto-relay, so there is nothing to clear.
+- Winlink shims: CONNECT with an invalid callsign returns `WRONG`; `tnc_action_mu` / `_tnc_action_lock` serialize LISTEN, CONNECT and hangup teardown; `tx_pending` makes a CONNECT timeout emit CANCELPENDING even through DISCONNECTING.
+- `next_timer_deadline()` reports `cw.expires` once the CW ID is ready, so the bench runner does not spin on a busy channel.
+
+Claude's review found three issues, all fixed with regression tests (each checked by undoing its fix):
+1. **A TNC hangup during DISCONNECTING aborted the teardown (important).** Pat/linbpq sending DISCONNECT and then closing the socket while the DISCONNECT (or EOT ID) waited for a clear channel triggered the hangup ABORT: the peer was never told (it kept repeating DATA, #62 symptom 2) and the station skipped its end-of-communication ID. The hangup ABORT now applies only while CONNECTING/CONNECTED; a disconnect already under way finishes. This is not an exception to the silent-ABORT decision above: it is a DISCONNECT the host asked for. Tests: step 8 of `winlink_ctrl_hangup_aborts_session_and_cwid_command_wires_engine_issue_62` and the matching step in the Python shim test.
+2. **`connect()` silently took over a live session (pre-existing).** It never checked the link state, so a Pat CONNECT (or a second GUI/API CONNECT) while CONNECTING/CONNECTED replaced the session with no DISCONNECT to the old peer. `connect()` now returns `EngineError::Busy` (Python raises `LinkBusyError`, a `RuntimeError`) unless IDLE or DISCONNECTING; the API servers return it as `ok: false`. Both Winlink shims answer `WRONG` and only claim session ownership after `connect()` succeeds. Tests: step 6b of the Rust shim test and the matching Python step.
+3. **This entry was missing (nit).**
+
 
 ## Ground rules that apply to all of the above
 

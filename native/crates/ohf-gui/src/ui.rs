@@ -677,6 +677,19 @@ impl OhfGuiApp {
                         )
                         .on_hover_text(nav_tip);
                     }
+                    if !st.accept_inbound_connects {
+                        pill(
+                            ui,
+                            "LISTEN OFF",
+                            Color32::from_rgb(110, 40, 40),
+                            Color32::from_rgb(255, 205, 205),
+                        )
+                        .on_hover_text(
+                            "A Winlink/VARA TNC client sent LISTEN OFF: inbound calls are refused and \
+                             auto-beacons, roundtable/PING acknowledgements and relays are paused. \
+                             Clears when that client sends LISTEN ON or disconnects.",
+                        );
+                    }
                     if st.csma_backoff_sec > 0.05 {
                         pill(
                             ui,
@@ -774,7 +787,10 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 238, 175),
                         ),
                         "DISCONNECTING" => (
-                            format!("DISCONNECTING · {}", peer_s),
+                            match st.peer.as_deref() {
+                                Some(p) => format!("DISCONNECTING · {p}"),
+                                None => "DISCONNECTING · EOT ID".to_owned(),
+                            },
                             Color32::from_rgb(100, 62, 24),
                             Color32::from_rgb(255, 224, 180),
                         ),

@@ -141,15 +141,19 @@ fn tx_hold_qsy_drop_expire_abort_and_cw_id() {
         .any(|h| h.state == "expired"));
     rig.set_busy(false);
 
-    // Periodic § 97.119 CW ID fires when timer is overdue
+    // Periodic § 97.119 CW ID must NOT fire while IDLE (issue #62), and DOES fire during an active link
+    engine.force_periodic_id_due();
+    engine.run_tick(Duration::from_millis(5));
+    assert_eq!(rig.cw_tx_count(), 0);
+    assert_eq!(engine.get_status().cw_id_tx_count, 0);
+
+    // Active link + overdue periodic ID triggers CW ID; ABORT clears session + queue cleanly
+    engine.connect("KH6/W1ABC", None, None).unwrap();
+    assert_eq!(engine.link_state(), LinkState::Connecting);
     engine.force_periodic_id_due();
     engine.run_tick(Duration::from_millis(5));
     assert_eq!(rig.cw_tx_count(), 1);
     assert_eq!(engine.get_status().cw_id_tx_count, 1);
-
-    // ABORT clears connecting session + queue cleanly
-    engine.connect("KH6/W1ABC", None, None).unwrap();
-    assert_eq!(engine.link_state(), LinkState::Connecting);
     engine.abort();
     assert_eq!(engine.link_state(), LinkState::Idle);
     assert_eq!(

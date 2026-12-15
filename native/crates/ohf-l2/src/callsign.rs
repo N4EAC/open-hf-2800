@@ -236,6 +236,12 @@ impl StationIdTracker {
         self.id_count += 1;
     }
 
+    /// Clear any pending periodic/EOT station-ID debt without claiming an explicit ID was sent
+    /// (used when a session ends via ABORT or timeout so an idle modem never keys up minutes later).
+    pub fn clear_pending_id(&mut self) {
+        self.tx_since_last_id = false;
+    }
+
     pub fn id_due_periodic(&self, now: MonoTime) -> bool {
         if !self.tx_since_last_id {
             return false;

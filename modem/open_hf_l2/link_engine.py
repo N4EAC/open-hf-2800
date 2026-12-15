@@ -97,6 +97,10 @@ def build_calibration_waveform(
     return wav.astype(np.float32, copy=False), cal_gear
 
 
+class LinkBusyError(RuntimeError):
+    """Raised by ``connect()`` while a session is CONNECTING/CONNECTED (Rust ``EngineError::Busy``)."""
+
+
 @dataclass
 class PendingDatagram:
     """Queued connectionless FEC-only datagram with optional Chase RV, slot carrier, and LBT backoff."""
@@ -139,6 +143,8 @@ class PendingControl:
     session_bound: bool = False
     is_interrogation_reply: bool = False
     expect_peer_followup: bool = False
+    ends_disconnect: bool = False
+    is_periodic_id: bool = False
     held_since: float | None = None
     ctx_dial_hz: float | None = None
     ctx_ignore_busy: bool = False
@@ -221,6 +227,8 @@ FLAG_WIDE_N1_BRIDGE = FLAG_FIN
 # Another station calling while our session peer has been silent this long triggers a liveness probe (#3)
 PEER_SILENT_PROBE_SEC = 30.0
 PEER_PROBE_ATTEMPTS = 3
+# Cap HARQ retries on consecutive zero-response timeout cycles (no NACK / no RV0 heard) to RV0+RV3
+SILENT_CYCLE_HARQ_ATTEMPTS = 2
 # Rate-limit explicit CONN_BUSY rejections per caller to avoid reply storms (#3)
 CONN_BUSY_COOLDOWN_SEC = 4.0
 # A queued § 97.119 ID_FRAME that is dropped (canceled, stale after QSY, expired) is re-queued after this.
@@ -410,7 +418,7 @@ class OpenHFLinkEngine:
         self.cw_id_tone_hz: float = float(cw_id_tone_hz)
         self.cw_id_tx_count: int = 0
         self._session_had_tx: bool = False
-        self._pending_cw_id: tuple[str, str, float, float] | None = None  # (reason, text, not_before, expires)
+        self._pending_cw_id: tuple[str, str, float, float, bool] | None = None  # (reason, text, not_before, expires, ends_disconnect)
         self.monitor_dgrams = bool(monitor_dgrams)
         self.auto_ack_anycast_dgrams = bool(auto_ack_anycast_dgrams)
         self.dgram_dedup_ttl_sec = float(dgram_dedup_ttl_sec)
@@ -651,10 +659,71 @@ class OpenHFLinkEngine:
             if not st.tx_buf:
                 st.tx_closed = False
 
+    def _purge_session_control_tx_locked(self) -> None:
+        self._pending_control_tx = [
+            c for c in self._pending_control_tx if not c.session_bound and not c.ends_disconnect and not c.is_periodic_id
+        ]
+        if self._pending_cw_id is not None and self._pending_cw_id[0] != "manual":
+            self._pending_cw_id = None
+
+    def _finish_disconnect_to_idle_locked(self) -> None:
+        self._reset_session_state()
+        self._purge_session_control_tx_locked()
+        self.state = "IDLE"
+        self.peer_addr = None
+        self.active_called_addr = None
+        self.connect_originator = ""
+        self.session_carrier_hz = USB_CARRIER_HZ
+        self._restore_base_narrow_mode()
+        self.id_tracker.clear_pending_id()
+        self._id_retry_after = 0.0
+
+    def _queue_eot_id_locked(self, *, cw_delay_sec: float = 0.0) -> bool:
+        """Queue the end-of-communication ID (47 CFR § 97.119(a)) this session still owes.
+
+        Audio CW ID when enabled, else an EOT ID_FRAME marked ``ends_disconnect``. Returns False when no ID
+        is owed or TX is held. Must run while ``peer_addr``/``session_id``/``connect_originator`` are still set.
+        Mirrors Rust ``queue_eot_id_locked``."""
+        if self.tx_hold:
+            return False
+        if self.cw_id_enabled:
+            if self._session_had_tx or self.id_tracker.id_due_eot():
+                self._queue_cw_id_locked("peer_disconnect", delay_sec=cw_delay_sec, ttl_sec=15.0)
+                return True
+            return False
+        if not self.id_tracker.id_due_eot():
+            return False
+        self.send_station_id(
+            f"DE {self.local_addr.format()} 73",
+            ends_disconnect=True,
+            is_interrogation_reply=(self.connect_originator == "remote"),
+        )
+        return True
+
+    def _end_session_after_eot_locked(self, *, cw_delay_sec: float = 0.0) -> None:
+        """End the session; when an EOT ID is owed, hold DISCONNECTING (peer cleared) until it is sent,
+        dropped or expires, so a shared-radio host never sees IDLE while PTT is still about to key."""
+        self._purge_session_control_tx_locked()
+        if self._queue_eot_id_locked(cw_delay_sec=cw_delay_sec):
+            self._reset_session_state()
+            self.state = "DISCONNECTING"
+            self.peer_addr = None
+            self.active_called_addr = None
+            self.connect_originator = ""
+            self.session_carrier_hz = USB_CARRIER_HZ
+        else:
+            self._finish_disconnect_to_idle_locked()
+
     def connect(self, peer_callsign: str, initial_gear: str | None = None, carrier_hz: float | None = None) -> None:
         with self._lock:
-            if self._pending_cw_id is not None and self._pending_cw_id[0] in ("disconnect", "peer_disconnect"):
+            if self.state in ("CONNECTING", "CONNECTED"):
+                # Issue #62: never take over a live session silently (the old peer would keep repeating
+                # DATA with no DISCONNECT). Mirrors Rust ``EngineError::Busy``.
+                cur = self.peer_addr.format() if self.peer_addr is not None else ""
+                raise LinkBusyError(f"link busy: {self.state} with {cur}; disconnect first")
+            if self._pending_cw_id is not None and self._pending_cw_id[4]:
                 self._pending_cw_id = None
+            self._pending_control_tx = [c for c in self._pending_control_tx if not c.ends_disconnect]
             self._restore_base_narrow_mode()
             # Data queued while IDLE is meant for this peer; data left from another session is not
             self._reset_session_state(keep_queued=self.peer_addr is None)
@@ -715,26 +784,37 @@ class OpenHFLinkEngine:
             self._pending_dgrams_tx.clear()
             self._pending_beacons_tx.clear()
             self._pending_cw_id = None
-            self._reset_session_state()
+            self._last_disconnected_session = None
+            self._finish_disconnect_to_idle_locked()
             self.last_disconnect_reason = "aborted"
-            self.state = "IDLE"
-            self.peer_addr = None
-            self.active_called_addr = None
-            self.connect_originator = ""
-            self.session_carrier_hz = USB_CARRIER_HZ
-            self._restore_base_narrow_mode()
             self._tx_event_seq += 1
             self._trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE")
             self._emit_state()
 
+    def set_accept_inbound_connects(self, accept: bool) -> None:
+        accept_b = bool(accept)
+        with self._lock:
+            changed = self.accept_inbound_connects != accept_b
+            self.accept_inbound_connects = accept_b
+        if changed:
+            self._emit_status()
+
     def set_cw_id_enabled(self, enabled: bool) -> bool:
         """Enable or disable audio CW ID after disconnect and on periodic § 97.119 expiry."""
+        emit_idle = False
         with self._lock:
             self.cw_id_enabled = bool(enabled)
             if not self.cw_id_enabled and self._pending_cw_id is not None and self._pending_cw_id[0] != "manual":
+                is_disc_cw = bool(self._pending_cw_id[4])
                 self._pending_cw_id = None
+                if is_disc_cw and self.state == "DISCONNECTING":
+                    self._finish_disconnect_to_idle_locked()
+                    emit_idle = True
             self._trace(f"[ID] Audio CW ID {'enabled' if self.cw_id_enabled else 'disabled'}")
-            return self.cw_id_enabled
+            cur = self.cw_id_enabled
+        if emit_idle:
+            self._emit_state()
+        return cur
 
     def _queue_cw_id_locked(
         self,
@@ -748,7 +828,10 @@ class OpenHFLinkEngine:
         msg = text.strip().upper() if text.strip() else cw_callsign_text(self.local_addr.format())
         not_before = now + max(0.0, float(delay_sec))
         expires = not_before + max(2.0, float(ttl_sec))
-        self._pending_cw_id = (reason, msg, not_before, expires)
+        ends_disconnect = (reason in ("disconnect", "peer_disconnect")) or (
+            self._pending_cw_id is not None and bool(self._pending_cw_id[4])
+        )
+        self._pending_cw_id = (reason, msg, not_before, expires, ends_disconnect)
 
     def send_cw_id_now(self, text: str = "") -> None:
         """Queue an immediate raised-cosine audio CW station ID (§ 97.119(b)(1))."""
@@ -818,25 +901,39 @@ class OpenHFLinkEngine:
             return queued + retry_b + inflight
 
     def disconnect(self) -> None:
+        emit_idle = False
         with self._lock:
-            if self.peer_addr is None:
-                self.state = "IDLE"
+            if self.state == "DISCONNECTING":
                 return
-            self.state = "DISCONNECTING"
-            if self.session_id != 0:
-                self._last_disconnected_session = (self.peer_addr.format(), int(self.session_id), time.monotonic())
-            seq = self._alloc_seq()
-            frame = L2Frame(
-                ftype=FrameType.DISCONNECT,
-                src=self._session_local_addr(),
-                dst=self.peer_addr,
-                seq=seq,
-                session_id=self.session_id,
-                flags=make_flags(eot_id=True),
-                meta={"id": f"DE {self.local_addr.format()} SK"},
-            )
-            self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=False)
-            self._in_flight = None
+            if self.peer_addr is None:
+                if self.state != "IDLE":
+                    self._finish_disconnect_to_idle_locked()
+                    emit_idle = True
+            else:
+                self._purge_session_control_tx_locked()
+                self.state = "DISCONNECTING"
+                if self.session_id != 0:
+                    self._last_disconnected_session = (self.peer_addr.format(), int(self.session_id), time.monotonic())
+                seq = self._alloc_seq()
+                frame = L2Frame(
+                    ftype=FrameType.DISCONNECT,
+                    src=self._session_local_addr(),
+                    dst=self.peer_addr,
+                    seq=seq,
+                    session_id=self.session_id,
+                    flags=make_flags(eot_id=True),
+                    meta={"id": f"DE {self.local_addr.format()} SK"},
+                )
+                self._queue_control_tx(
+                    frame,
+                    self.control_gear,
+                    self.session_carrier_hz,
+                    session_bound=False,
+                    ends_disconnect=True,
+                )
+                self._in_flight = None
+        if emit_idle:
+            self._emit_state()
 
     def open_stream(
         self,
@@ -1348,6 +1445,8 @@ class OpenHFLinkEngine:
         session_bound: bool = False,
         is_interrogation_reply: bool = False,
         expect_peer_followup: bool = False,
+        ends_disconnect: bool = False,
+        is_periodic_id: bool = False,
     ) -> None:
         with self._lock:
             ctx_dial, ctx_ignore, ctx_narrow = self._tx_context()
@@ -1359,6 +1458,8 @@ class OpenHFLinkEngine:
                     session_bound=session_bound,
                     is_interrogation_reply=is_interrogation_reply,
                     expect_peer_followup=expect_peer_followup,
+                    ends_disconnect=ends_disconnect,
+                    is_periodic_id=is_periodic_id,
                     ctx_dial_hz=ctx_dial,
                     ctx_ignore_busy=ctx_ignore,
                     ctx_narrow=ctx_narrow,
@@ -1429,18 +1530,13 @@ class OpenHFLinkEngine:
                 len(item.frame.payload),
             )
             with self._lock:
-                if item.frame.ftype == FrameType.ID_FRAME:
+                if (item.frame.ftype == FrameType.DISCONNECT or item.ends_disconnect) and self.state == "DISCONNECTING":
+                    self._finish_disconnect_to_idle_locked()
+                    self._emit_state()
+                elif item.frame.ftype == FrameType.ID_FRAME:
                     # § 97.119: never disarm the ID timer because a queued ID was dropped. It stays due
                     # (tx_since_last_id is untouched); re-queue after a short back-off.
                     self._id_retry_after = max(self._id_retry_after, now + ID_DROP_RETRY_SEC)
-                elif item.frame.ftype == FrameType.DISCONNECT and self.state == "DISCONNECTING":
-                    self._reset_session_state()
-                    self.state = "IDLE"
-                    self.peer_addr = None
-                    self.connect_originator = ""
-                    self.session_carrier_hz = USB_CARRIER_HZ
-                    self._restore_base_narrow_mode()
-                    self._emit_state()
         self._trace(f"[TX QUEUE] {state.upper()}: {kind} seq={seq} — {reason}")
         self._record_tx_item(state, kind=kind, seq=seq, gear=gear, size=size, reason=reason, held_sec=held)
 
@@ -1448,6 +1544,7 @@ class OpenHFLinkEngine:
         """Expire or drop held/stale queued transmissions; runs before and after RX on every tick."""
         blocked = busy_held or self.tx_hold
         drops: list[tuple[PendingDatagram | PendingBeacon | PendingControl, str, str]] = []
+        cw_disc_emit_state = False
         with self._lock:
             dial, cur_ignore, cur_narrow = self._tx_context()
             for queue_ in (self._pending_dgrams_tx, self._pending_beacons_tx, self._pending_control_tx):
@@ -1496,7 +1593,7 @@ class OpenHFLinkEngine:
                             reason = f"channel stayed busy {timeout:.0f} s" if not self.tx_hold else f"TX Hold / busy for {timeout:.0f} s"
                         elif (
                             is_ctrl
-                            and item.frame.ftype == FrameType.DISCONNECT
+                            and (item.frame.ftype == FrameType.DISCONNECT or item.ends_disconnect)
                             and held >= DISCONNECT_MAX_HOLD_SEC
                         ):
                             # Bounded even with auto-expire off: otherwise a DISCONNECT held by BUSY leaves the
@@ -1522,6 +1619,15 @@ class OpenHFLinkEngine:
                     else:
                         keep.append(item)
                 queue_[:] = keep
+            # Expire pending CW ID even under tx_hold so DISCONNECTING never wedges.
+            if self._pending_cw_id is not None and now > self._pending_cw_id[3]:
+                is_disc_cw = bool(self._pending_cw_id[4])
+                self._pending_cw_id = None
+                if is_disc_cw and self.state == "DISCONNECTING":
+                    self._finish_disconnect_to_idle_locked()
+                    cw_disc_emit_state = True
+        if cw_disc_emit_state:
+            self._emit_state()
         for item, state, reason in drops:
             self._drop_pending_item(item, state, reason, now)  # also traces the drop
         if drops:
@@ -1926,7 +2032,14 @@ class OpenHFLinkEngine:
         items.sort(key=lambda h: h.last_seen_mono, reverse=True)
         return [h.to_dict() for h in items]
 
-    def send_station_id(self, text: str = "") -> None:
+    def send_station_id(
+        self,
+        text: str = "",
+        *,
+        ends_disconnect: bool = False,
+        is_interrogation_reply: bool = False,
+        is_periodic_id: bool = False,
+    ) -> None:
         """Queue an explicit 47 CFR § 97.119 cleartext ID_FRAME."""
         with self._lock:
             dst = self.peer_addr or CallsignAddress.parse("CQ")
@@ -1939,7 +2052,15 @@ class OpenHFLinkEngine:
                 flags=make_flags(eot_id=True),
                 meta={"id": text or f"DE {self.local_addr.format()} OPEN-HF-2800"},
             )
-            self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=False)
+            self._queue_control_tx(
+                frame,
+                self.control_gear,
+                self.session_carrier_hz,
+                session_bound=False,
+                is_interrogation_reply=is_interrogation_reply,
+                ends_disconnect=ends_disconnect,
+                is_periodic_id=is_periodic_id,
+            )
 
     def _record_tx_quality(self, peer_evm: float | None, gear_id: str, peer: str) -> None:
         """Feed a peer's EVM report on our burst to the transmitter check; log reports and first confirmation."""
@@ -2030,6 +2151,7 @@ class OpenHFLinkEngine:
                 "session_carrier_hz": round(self.session_carrier_hz, 1),
                 "narrow_slots_hz": self.backend.get_narrow_slots_hz(),
                 "monitor_dgrams": self.monitor_dgrams,
+                "accept_inbound_connects": bool(self.accept_inbound_connects),
                 "dial_freq_hz": round(dial_hz, 1) if dial_hz is not None else None,
                 **cat,
                 **rx_health,
@@ -2748,15 +2870,15 @@ class OpenHFLinkEngine:
             if self.tx_hold or self._calibrating_tx:
                 return
 
-            # 2. Enforce § 97.119 periodic 10-minute ID timer (with backoff if regulatory-blocked)
+            # 2. Enforce § 97.119 periodic 10-minute ID timer (active links only — never key up while IDLE)
             now = time.monotonic()
             with self._lock:
-                if self.id_tracker.id_due_periodic() and now >= self._id_retry_after:
+                if self.state in ("CONNECTING", "CONNECTED") and self.id_tracker.id_due_periodic() and now >= self._id_retry_after:
                     if self.cw_id_enabled:
                         if self._pending_cw_id is None:
                             self._queue_cw_id_locked("periodic", delay_sec=0.0, ttl_sec=30.0)
                     elif not any(c.frame.ftype == FrameType.ID_FRAME for c in self._pending_control_tx):
-                        self.send_station_id()
+                        self.send_station_id(is_periodic_id=True)
 
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: PendingControl | None = None
@@ -2829,37 +2951,59 @@ class OpenHFLinkEngine:
                     # Avoid 20 Hz retry spam when CAT is offline and ID_FRAME is due
                     with self._lock:
                         self._id_retry_after = time.monotonic() + 5.0
-                if frm.ftype == FrameType.DISCONNECT and not held_mid_encode and (ctrl_gate_passed or not ctrl_held_or_gone):
+                if (frm.ftype == FrameType.DISCONNECT or ctrl_item.ends_disconnect) and not held_mid_encode and (ctrl_gate_passed or not ctrl_held_or_gone):
                     with self._lock:
                         if self.state == "DISCONNECTING":
-                            self._reset_session_state()
-                            self.state = "IDLE"
-                            self.peer_addr = None
-                            self.connect_originator = ""
-                            self.session_carrier_hz = USB_CARRIER_HZ
-                            self._restore_base_narrow_mode()
-                            if self.cw_id_enabled and sent_ctrl and not self._stopping and not self.tx_hold:
+                            if (
+                                frm.ftype == FrameType.DISCONNECT
+                                and self.cw_id_enabled
+                                and sent_ctrl
+                                and not self._stopping
+                                and not self.tx_hold
+                            ):
+                                self._reset_session_state()
+                                self._purge_session_control_tx_locked()
+                                self.peer_addr = None
+                                self.active_called_addr = None
+                                self.connect_originator = ""
+                                self.session_carrier_hz = USB_CARRIER_HZ
                                 self._queue_cw_id_locked("disconnect", delay_sec=0.0, ttl_sec=15.0)
-                            self._emit_state()
+                            else:
+                                self._finish_disconnect_to_idle_locked()
+                                self._emit_state()
                 return
 
             # 3a. Drain queued audio CW ID (disconnect EOT, 10-min periodic expiry, or manual CW ID)
-            cw_job: tuple[str, str, float, float] | None = None
+            cw_job: tuple[str, str, float, float, bool] | None = None
+            cw_expired_emit = False
             now_cw = time.monotonic()
             with self._lock:
                 if self._pending_cw_id is not None:
-                    cw_reason, cw_text, cw_not_before, cw_expires = self._pending_cw_id
+                    cw_reason, cw_text, cw_not_before, cw_expires, cw_ends_disc = self._pending_cw_id
                     if now_cw > cw_expires:
                         self._pending_cw_id = None
+                        if cw_ends_disc and self.state == "DISCONNECTING":
+                            self._finish_disconnect_to_idle_locked()
+                            cw_expired_emit = True
                     elif now_cw >= cw_not_before:
                         if cw_reason != "peer_disconnect" or not self.is_tx_held():
                             cw_job = self._pending_cw_id
                             self._pending_cw_id = None
+            if cw_expired_emit:
+                self._emit_state()
             if cw_job is not None:
                 sent_cw = self._transmit_cw_id(cw_job[0], cw_job[1])
                 if not sent_cw and cw_job[0] == "periodic" and not self.tx_hold:
                     with self._lock:
                         self._id_retry_after = time.monotonic() + 5.0
+                if cw_job[4]:
+                    emit_idle = False
+                    with self._lock:
+                        if self.state == "DISCONNECTING":
+                            self._finish_disconnect_to_idle_locked()
+                            emit_idle = True
+                    if emit_idle:
+                        self._emit_state()
                 return
 
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
@@ -2886,12 +3030,8 @@ class OpenHFLinkEngine:
                                 peer=peer_s,
                                 silent_sec=round(now - self._busy_tx_wait_since, 2),
                             )
-                        self._reset_session_state()
-                        self.state = "IDLE"
-                        self.peer_addr = None
-                        self.connect_originator = ""
-                        self.session_carrier_hz = USB_CARRIER_HZ
-                        self._restore_base_narrow_mode()
+                        self._end_session_after_eot_locked()
+                        self.last_disconnect_reason = "timeout"
                         self._emit_state()
                         return
                 else:
@@ -3015,6 +3155,7 @@ class OpenHFLinkEngine:
                     queued_beacon = True
                 elif (
                     self.state == "IDLE"
+                    and self.accept_inbound_connects
                     and self._in_flight is None
                     and self._beacon_cfg.get("enabled", False)
                     and now >= float(self._beacon_cfg.get("next_tx_mono", 0.0))
@@ -3145,12 +3286,24 @@ class OpenHFLinkEngine:
                         probe_limit = min(PEER_PROBE_ATTEMPTS, self.max_harq_attempts)
                         probe_failed = inf.is_probe and inf.attempts >= probe_limit
                         is_data_like = inf.frame.ftype in (FrameType.DATA, FrameType.DATA_BURST)
-                        if probe_failed or inf.attempts >= self.max_harq_attempts:
+                        attempt_limit = (
+                            min(self.max_harq_attempts, SILENT_CYCLE_HARQ_ATTEMPTS)
+                            if (
+                                is_data_like
+                                and not inf.is_probe
+                                and self._consecutive_link_timeouts > 0
+                                and not inf.had_harq_nack
+                                and not inf.peer_has_rv0
+                            )
+                            else self.max_harq_attempts
+                        )
+                        if probe_failed or inf.attempts >= attempt_limit:
                             self._consecutive_link_timeouts += 1
                             min_gear_id = self.acm.ladder[self.acm.min_idx].gear_id
+                            # DATA only gives up after a cycle at the survival floor (#4); the final cycle
+                            # below jumps straight there, so this costs at most one extra cycle.
                             at_survival_floor = (not is_data_like) or (inf.gear_id == min_gear_id)
                             if probe_failed or (at_survival_floor and self._consecutive_link_timeouts >= self.max_link_timeouts):
-                                # Dead-peer watchdog: only give up after probing the most robust survival gear (#4)!
                                 peer_s = self.peer_addr.format() if self.peer_addr else "peer"
                                 self._trace(
                                     f"[WATCHDOG] Peer {peer_s} unresponsive after {self._consecutive_link_timeouts} cycles (tried {inf.gear_id}) — auto-disconnecting to IDLE"
@@ -3162,17 +3315,17 @@ class OpenHFLinkEngine:
                                         cycles=self._consecutive_link_timeouts,
                                         last_gear=inf.gear_id,
                                     )
-                                self._reset_session_state()
+                                self._end_session_after_eot_locked()
                                 self.last_disconnect_reason = "timeout"
-                                self.state = "IDLE"
-                                self.peer_addr = None
-                                self.connect_originator = ""
-                                self.session_carrier_hz = USB_CARRIER_HZ
-                                self._restore_base_narrow_mode()
                                 self._emit_state()
                                 return
-                            # Exhausted HARQ attempts: step down ACM, re-chunk DATA/DATA_BURST to fit new gear, and retry fresh RV0 (#4, #11)
-                            new_gear = self.acm.update_from_feedback(acked=False)
+                            # Exhausted HARQ attempts: jump straight to survival floor on final cycle, else step down ACM
+                            final_cycle = self._consecutive_link_timeouts >= max(0, self.max_link_timeouts - 1)
+                            if final_cycle:
+                                self.acm.reset_to(min_gear_id)
+                                new_gear = min_gear_id
+                            else:
+                                new_gear = self.acm.update_from_feedback(acked=False)
                             if is_data_like:
                                 rechunked = self._rechunk_in_flight_for_current_gear(inf)
                                 if rechunked is not None:
@@ -3189,7 +3342,7 @@ class OpenHFLinkEngine:
                                     inf.wire_bytes = pack_l2_frame(inf.frame)
                             else:
                                 # Control frame (e.g. CONNECT): drop to survival min_gear on final attempt if needed
-                                inf.gear_id = min_gear_id if self._consecutive_link_timeouts >= (self.max_link_timeouts - 1) else self.control_gear
+                                inf.gear_id = min_gear_id if final_cycle else self.control_gear
                                 inf.rv = 0
                                 inf.attempts = 0
                                 inf.nack_ready = False
@@ -3236,12 +3389,7 @@ class OpenHFLinkEngine:
                             inf.attempts = max(0, inf.attempts - 1)
                         elif inf.frame.ftype == FrameType.CONNECT:
                             # Unsolicited CONNECT blocked by regulatory policy — return cleanly to IDLE
-                            self._reset_session_state()
-                            self.state = "IDLE"
-                            self.peer_addr = None
-                            self.connect_originator = ""
-                            self.session_carrier_hz = USB_CARRIER_HZ
-                            self._restore_base_narrow_mode()
+                            self._finish_disconnect_to_idle_locked()
                             self._emit_state()
                         else:
                             # DATA blocked (e.g., temporary CAT dropout): KEEP queued and retry without losing bytes!
@@ -3256,12 +3404,8 @@ class OpenHFLinkEngine:
                                 self._trace(
                                     f"[REGULATORY] Session with {peer_s} aborted: TX remained blocked for {now_b - inf.blocked_since:.1f}s"
                                 )
-                                self._reset_session_state()
-                                self.state = "IDLE"
-                                self.peer_addr = None
-                                self.connect_originator = ""
-                                self.session_carrier_hz = USB_CARRIER_HZ
-                                self._restore_base_narrow_mode()
+                                self._finish_disconnect_to_idle_locked()
+                                self.last_disconnect_reason = "regulatory_abort"
                                 self._emit_state()
                     elif self._in_flight is not None and self._in_flight.seq == to_tx[2]:
                         self._in_flight.blocked_until = 0.0
@@ -3429,7 +3573,7 @@ class OpenHFLinkEngine:
     def _maybe_reply_stale_disconnect_locked(self, frame: L2Frame, rx: HARQRxResult, pkt: RxBurstPacket) -> None:
         """If we recently disconnected from (frame.src, frame.session_id) and our DISCONNECT collided
         in half-duplex (#39), send one rate-limited DISCONNECT so the peer stops retrying."""
-        if self.state != "IDLE" or self.tx_hold or frame.session_id == 0:
+        if self.state != "IDLE" or self.tx_hold or not self.accept_inbound_connects or frame.session_id == 0:
             return
         last = getattr(self, "_last_disconnected_session", None)
         if last is None:
@@ -4027,6 +4171,7 @@ class OpenHFLinkEngine:
             if (
                 frame.is_ack_req
                 and not self.tx_hold
+                and self.accept_inbound_connects
                 and (addressed_to_us or (frame.dst.broadcast and self.auto_ack_anycast_dgrams))
             ):
                 self._last_interrogation_mono = time.monotonic()
@@ -4172,8 +4317,8 @@ class OpenHFLinkEngine:
                 )
 
                 # In --unattended mode, verify live CAT frequency and recalculate § 97.221(b) vs § 97.221(c)(2) on EVERY call
-                if not is_dup_connect:
-                    self._restore_base_narrow_mode()
+                # Check regulatory policy BEFORE clearing any active DISCONNECTING EOT state so a rejected call never wedges teardown.
+                force_session_narrow = False
                 if self.unattended:
                     dial_hz = self.backend.get_dial_freq_hz()
                     if not self.backend.has_live_cat_freq() or dial_hz is None or dial_hz <= 0:
@@ -4197,18 +4342,26 @@ class OpenHFLinkEngine:
                                 "outside US HF RTTY/data subbands authorized under § 97.221."
                             )
                             return
-                        # Outside § 97.221(b): temporarily force 500 Hz narrow for this session (never sticks after QSY!)
-                        self._session_forced_narrow = True
-                        self.narrow_only = True
-                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
-                        self.control_gear = "N1"
-                elif self.narrow_only or self.narrow_locked or frame.is_narrow or (rx.header.narrow_mode and abs(rx_slot_hz - USB_CARRIER_HZ) > 50.0):
-                    # If caller requested 500 Hz narrow (FLAG_NARROW or off-center slot), keep this session narrow!
-                    if not self.narrow_only:
-                        self._session_forced_narrow = True
-                        self.narrow_only = True
-                        self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
-                        self.control_gear = "N1"
+                        force_session_narrow = True
+                else:
+                    effective_base_narrow = self.narrow_only if is_dup_connect else self._base_narrow_only
+                    if (
+                        self.narrow_locked
+                        or frame.is_narrow
+                        or (rx.header.narrow_mode and abs(rx_slot_hz - USB_CARRIER_HZ) > 50.0)
+                    ) and not effective_base_narrow:
+                        force_session_narrow = True
+
+                if not is_dup_connect:
+                    if self._pending_cw_id is not None and self._pending_cw_id[4]:
+                        self._pending_cw_id = None
+                    self._pending_control_tx = [c for c in self._pending_control_tx if not c.ends_disconnect]
+                    self._restore_base_narrow_mode()
+                if force_session_narrow and not self.narrow_only:
+                    self._session_forced_narrow = True
+                    self.narrow_only = True
+                    self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                    self.control_gear = "N1"
 
                 if not is_dup_connect:
                     # Issue #2: Reset all stream offsets/state cleanly at every new session start!
@@ -4346,19 +4499,8 @@ class OpenHFLinkEngine:
                         f"[L2] Ignored DISCONNECT from {frame.src.format()} (sid=0x{frame.session_id:04x}, active=0x{self.session_id:04x})"
                     )
                     return
-                had_tx = self._session_had_tx or self.id_tracker.id_due_eot()
-                if self.cw_id_enabled:
-                    if had_tx:
-                        self._queue_cw_id_locked("peer_disconnect", delay_sec=0.15, ttl_sec=15.0)
-                elif self.id_tracker.id_due_eot():
-                    self.send_station_id(f"DE {self.local_addr.format()} 73")
-                self._reset_session_state()
+                self._end_session_after_eot_locked(cw_delay_sec=0.15)
                 self.last_disconnect_reason = "peer_disconnect"
-                self.state = "IDLE"
-                self.peer_addr = None
-                self.connect_originator = ""
-                self.session_carrier_hz = USB_CARRIER_HZ
-                self._restore_base_narrow_mode()
                 self._emit_state()
             return
 
