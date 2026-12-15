@@ -33,8 +33,9 @@ struct WinlinkState {
     /// departing control client cannot overwrite a newly-reconnected client's `LISTEN OFF` or abort
     /// its new `CONNECT`. Never acquired inside engine callbacks (lock order: `tnc_action_mu` -> `engine` -> `state`).
     tnc_action_mu: Arc<Mutex<()>>,
-    ctrl_clients: Vec<TcpStream>,
-    data_clients: Vec<TcpStream>,
+    next_client_id: u64,
+    ctrl_clients: Vec<(u64, TcpStream)>,
+    data_clients: Vec<(u64, TcpStream)>,
 }
 
 /// Grace period after `is_burst_active()` clears before the watcher emits a fallback
@@ -97,6 +98,7 @@ impl WinlinkTncShim {
             pending_ping_seqs: HashSet::new(),
             winlink_session_active: false,
             tnc_action_mu: Arc::new(Mutex::new(())),
+            next_client_id: 1,
             ctrl_clients: Vec::new(),
             data_clients: Vec::new(),
         }));
@@ -118,7 +120,7 @@ impl WinlinkTncShim {
                 cbs.on_stream_data = Some(Arc::new(move |stream_id, offset, data, fin| {
                     if stream_id == Self::STREAM_ID && !data.is_empty() {
                         let mut st = st_stream.lock().unwrap();
-                        st.data_clients.retain_mut(|c| c.write_all(&data).is_ok());
+                        st.data_clients.retain_mut(|(_, c)| c.write_all(&data).is_ok());
                     }
                     if let Some(ref p) = prev_stream {
                         p(stream_id, offset, data, fin);
@@ -280,16 +282,24 @@ impl WinlinkTncShim {
                                     let _ = stream.set_nonblocking(false);
                                     let _ = stream
                                         .set_read_timeout(Some(Duration::from_millis(500)));
-                                    if let Ok(w) = stream.try_clone() {
-                                        st.lock().unwrap().ctrl_clients.push(w);
-                                    }
+                                    let client_id = {
+                                        let mut g = st.lock().unwrap();
+                                        let id = g.next_client_id;
+                                        g.next_client_id = g.next_client_id.wrapping_add(1).max(1);
+                                        if let Ok(w) = stream.try_clone() {
+                                            g.ctrl_clients.push((id, w));
+                                        }
+                                        id
+                                    };
                                     let eng_c = Arc::clone(&eng);
                                     let run_c = Arc::clone(&run);
                                     let st_c = Arc::clone(&st);
                                     let _ = thread::Builder::new()
                                         .name("ohf-tnc-ctrl-c".into())
                                         .spawn(move || {
-                                            Self::handle_ctrl_client(stream, eng_c, run_c, st_c)
+                                            Self::handle_ctrl_client(
+                                                client_id, stream, eng_c, run_c, st_c,
+                                            )
                                         });
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -317,16 +327,24 @@ impl WinlinkTncShim {
                                     let _ = stream.set_nonblocking(false);
                                     let _ = stream
                                         .set_read_timeout(Some(Duration::from_millis(500)));
-                                    if let Ok(w) = stream.try_clone() {
-                                        st.lock().unwrap().data_clients.push(w);
-                                    }
+                                    let client_id = {
+                                        let mut g = st.lock().unwrap();
+                                        let id = g.next_client_id;
+                                        g.next_client_id = g.next_client_id.wrapping_add(1).max(1);
+                                        if let Ok(w) = stream.try_clone() {
+                                            g.data_clients.push((id, w));
+                                        }
+                                        id
+                                    };
                                     let eng_c = Arc::clone(&eng);
                                     let run_c = Arc::clone(&run);
                                     let st_c = Arc::clone(&st);
                                     let _ = thread::Builder::new()
                                         .name("ohf-tnc-data-c".into())
                                         .spawn(move || {
-                                            Self::handle_data_client(stream, eng_c, run_c, st_c)
+                                            Self::handle_data_client(
+                                                client_id, stream, eng_c, run_c, st_c,
+                                            )
                                         });
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -404,7 +422,7 @@ impl WinlinkTncShim {
         let wire = format!("{line}\r");
         let bytes = wire.as_bytes();
         let mut st = state.lock().unwrap();
-        st.ctrl_clients.retain_mut(|c| c.write_all(bytes).is_ok());
+        st.ctrl_clients.retain_mut(|(_, c)| c.write_all(bytes).is_ok());
     }
 
     /// Advance inbound scan-hold `PENDING` / `CANCELPENDING` state on each watcher tick.
@@ -474,15 +492,23 @@ impl WinlinkTncShim {
 
     /// Drop this connection's writer clone from the broadcast list and close the socket (Python's `finally`):
     /// otherwise a disconnected or rejected client stays open until a later broadcast write happens to fail.
+    /// Uses the client's immutable `client_id` rather than `peer_addr()`, because on Linux a TCP RST
+    /// arriving concurrently (e.g. when the client closes with unread `PENDING\r` in its buffer) makes
+    /// `peer_addr()` flip from `Ok(addr)` to `Err(ENOTCONN)` mid-check, which would leave the dead
+    /// entry in `ctrl_clients` and skip hangup cleanup.
     /// When the last control client leaves, returns `(abort, restore_listen)`: `abort` if it owned
     /// the current over-the-air session (orphaned link/retries must stop), and `restore_listen` if it
     /// had sent `LISTEN OFF` (which must not outlive the client that set it).
-    fn forget_client(state: &Arc<Mutex<WinlinkState>>, stream: &TcpStream, data: bool) -> (bool, bool) {
-        let key = (stream.peer_addr().ok(), stream.local_addr().ok());
+    fn forget_client(
+        state: &Arc<Mutex<WinlinkState>>,
+        client_id: u64,
+        stream: &TcpStream,
+        data: bool,
+    ) -> (bool, bool) {
         let out = {
             let mut st = state.lock().unwrap();
             let list = if data { &mut st.data_clients } else { &mut st.ctrl_clients };
-            list.retain(|c| (c.peer_addr().ok(), c.local_addr().ok()) != key);
+            list.retain(|(id, _)| *id != client_id);
             if !data && st.ctrl_clients.is_empty() {
                 let abort = std::mem::take(&mut st.winlink_session_active);
                 let restore_listen = !st.listen_enabled;
@@ -497,6 +523,7 @@ impl WinlinkTncShim {
     }
 
     fn handle_ctrl_client(
+        client_id: u64,
         mut stream: TcpStream,
         engine: Arc<OpenHFLinkEngine>,
         running: Arc<AtomicBool>,
@@ -545,7 +572,7 @@ impl WinlinkTncShim {
         }
         let action_mu = Arc::clone(&state.lock().unwrap().tnc_action_mu);
         let _action_guard = action_mu.lock().unwrap();
-        let (abort, restore_listen) = Self::forget_client(&state, &stream, false);
+        let (abort, restore_listen) = Self::forget_client(&state, client_id, &stream, false);
         if restore_listen {
             engine.set_accept_inbound_connects(true);
         }
@@ -752,6 +779,7 @@ impl WinlinkTncShim {
     }
 
     fn handle_data_client(
+        client_id: u64,
         mut stream: TcpStream,
         engine: Arc<OpenHFLinkEngine>,
         running: Arc<AtomicBool>,
@@ -787,7 +815,7 @@ impl WinlinkTncShim {
                 Err(_) => break,
             }
         }
-        Self::forget_client(&state, &stream, true);
+        Self::forget_client(&state, client_id, &stream, true);
     }
 
     pub fn stop(&self) {
@@ -838,6 +866,7 @@ mod tests {
             pending_ping_seqs: HashSet::new(),
             winlink_session_active: false,
             tnc_action_mu: Arc::new(Mutex::new(())),
+            next_client_id: 1,
             ctrl_clients: Vec::new(),
             data_clients: Vec::new(),
         }));
