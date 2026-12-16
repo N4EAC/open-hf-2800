@@ -750,6 +750,15 @@ impl Default for PskReporterConfig {
     }
 }
 
+/// Collector `(host, port)` the reporter actually sends to: the sanitized host, or [`DEFAULT_HOST`]
+/// when blank, and [`DEFAULT_PORT`] for port 0. `main.rs` logs this same target in the `startup`
+/// JSONL event so the session log never disagrees with where spots go.
+pub fn effective_target(host: &str, port: u16) -> (String, u16) {
+    let h = sanitize_text_field(host);
+    let h = if h.is_empty() { DEFAULT_HOST.to_owned() } else { h };
+    (h, if port > 0 { port } else { DEFAULT_PORT })
+}
+
 impl PskReporterConfig {
     fn normalized_receiver(&self) -> ReceiverInfo {
         // Report the station base callsign, not an L2 `-SSID` alias (see `filter_spot_json`).
@@ -764,20 +773,11 @@ impl PskReporterConfig {
     }
 
     fn effective_host(&self) -> String {
-        let t = sanitize_text_field(&self.host);
-        if t.is_empty() {
-            DEFAULT_HOST.to_owned()
-        } else {
-            t
-        }
+        effective_target(&self.host, self.port).0
     }
 
     fn effective_port(&self) -> u16 {
-        if self.port > 0 {
-            self.port
-        } else {
-            DEFAULT_PORT
-        }
+        effective_target(&self.host, self.port).1
     }
 
     fn mode_override(&self) -> String {
@@ -987,16 +987,10 @@ pub struct PskReporter {
 }
 
 impl PskReporter {
-    /// Start the PSKReporter worker thread if `cfg.enabled` is true.
+    /// Start the PSKReporter worker thread if `cfg.enabled` is true, with an optional structured
+    /// telemetry sink (for writing `kind = "pskreporter"` events into `FieldTrialLogger`).
     /// Returns `None` immediately without opening any socket or spawning any thread
     /// when `cfg.enabled` is `false`.
-    #[allow(dead_code)]
-    pub fn start(cfg: PskReporterConfig) -> Option<Self> {
-        Self::start_with_event_sink(cfg, None)
-    }
-
-    /// Start the PSKReporter worker thread with an optional structured telemetry sink
-    /// (for writing `kind = "pskreporter"` events into `FieldTrialLogger`).
     pub fn start_with_event_sink(
         cfg: PskReporterConfig,
         event_sink: Option<PskEventSink>,
@@ -2265,6 +2259,23 @@ mod tests {
         assert!(
             keys.contains(&format!("K{}TST", PENDING_MAX_ENTRIES + 24)),
             "newest entry must be retained"
+        );
+    }
+
+    #[test]
+    fn effective_target_matches_what_the_reporter_sends_to() {
+        assert_eq!(effective_target("", 0), (DEFAULT_HOST.to_owned(), DEFAULT_PORT));
+        assert_eq!(effective_target("  \t", 14739), (DEFAULT_HOST.to_owned(), 14739));
+        assert_eq!(effective_target("127.0.0.1", 0), ("127.0.0.1".to_owned(), DEFAULT_PORT));
+        let cfg = PskReporterConfig {
+            host: String::new(),
+            port: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            (cfg.effective_host(), cfg.effective_port()),
+            effective_target(&cfg.host, cfg.port),
+            "startup JSONL and the reporter must agree on the collector"
         );
     }
 

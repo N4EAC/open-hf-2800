@@ -65,6 +65,11 @@ class LastTxRecord:
     summary: str
 
 
+# Rapid-QSO default gear: rugged N1 (QPSK R1/2), matching ohf-gui / ohf-tui narrow CQ and Auto-CQ
+# (`ohf_app::rapid_qso_gear`), so weak hunters hear every frontend's CQ the same way.
+DEFAULT_QSO_GEAR = "N1"
+
+
 class QsoSessionState:
     """Thread-safe state machine backing `ohf-qso` (also directly unit-testable without stdin)."""
 
@@ -76,7 +81,7 @@ class QsoSessionState:
         my_exch: str = "599",
         my_grid: str = "",
         pwr_dbm: int = 37,
-        gear: str = "N2",
+        gear: str = DEFAULT_QSO_GEAR,
         carrier_hz: float = 1500.0,
         structured: bool = False,
         adif_path: Path | str | None = None,
@@ -292,7 +297,11 @@ def build_qso_parser() -> argparse.ArgumentParser:
     p.add_argument("--my-exch", default="599 OR", help="Default canned report/exchange (e.g. '599 OR' or '599 001')")
     p.add_argument("--my-grid", default="", help="4- or 6-char Maidenhead grid (e.g. CN85kc)")
     p.add_argument("--pwr-dbm", type=int, default=37, help="TX power in dBm for beacons (37=5W, 40=10W, 50=100W)")
-    p.add_argument("--gear", default="N2", help="Default QSO gear (500 Hz N1/N2/N3 or Wide G2/G3/G4, default N2)")
+    p.add_argument(
+        "--gear",
+        default=DEFAULT_QSO_GEAR,
+        help=f"Default QSO gear (500 Hz N1/N2/N3 or Wide G2/G3/G4, default {DEFAULT_QSO_GEAR})",
+    )
     p.add_argument(
         "--carrier-hz",
         type=float,

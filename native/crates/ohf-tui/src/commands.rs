@@ -182,13 +182,11 @@ pub fn execute_input_line(
                 (
                     st.config.callsign.trim().to_ascii_uppercase(),
                     st.config.grid.trim().to_owned(),
-                    if st.effective_narrow_only()
-                        || (active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0
-                    {
-                        "N1".to_owned()
-                    } else {
-                        st.config.initial_gear.clone()
-                    },
+                    ohf_app::rapid_qso_gear(
+                        st.effective_narrow_only(),
+                        active_slot_hz,
+                        &st.config.initial_gear,
+                    ),
                 )
             };
             let text = if msg_body.is_empty() {
@@ -226,13 +224,11 @@ pub fn execute_input_line(
                             st.config.auto_cq_interval_sec.max(15),
                             st.config.auto_cq_timeout_min.max(1),
                             st.config.auto_cq_stop_on_reply,
-                            if st.effective_narrow_only()
-                                || (active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0
-                            {
-                                "N1".to_owned()
-                            } else {
-                                st.config.initial_gear.clone()
-                            },
+                            ohf_app::rapid_qso_gear(
+                                st.effective_narrow_only(),
+                                active_slot_hz,
+                                &st.config.initial_gear,
+                            ),
                         )
                     };
                     let start_idx = if matches!(sub.as_deref(), Some("start" | "on")) {

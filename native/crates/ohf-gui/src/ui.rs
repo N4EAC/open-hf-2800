@@ -1829,7 +1829,8 @@ impl OhfGuiApp {
         ui.separator();
 
         // QSO Exchange Macro & ADIF Logging Bar
-        let qso_gear = rapid_qso_gear(narrow_only_now, active_slot);
+        let qso_gear_owned = rapid_qso_gear(narrow_only_now, active_slot);
+        let qso_gear = qso_gear_owned.as_str();
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
@@ -5550,12 +5551,9 @@ fn sync_connect_gear_for_mode(
     *last_narrow_only = narrow_only;
 }
 
-fn rapid_qso_gear(narrow_only: bool, active_slot_hz: f32) -> &'static str {
-    if narrow_only || (active_slot_hz - USB_CARRIER_HZ).abs() >= 40.0 {
-        "N1"
-    } else {
-        "G2"
-    }
+/// Rapid QSO bar gear: the shared `ohf_app::rapid_qso_gear` rule with the GUI's Wide default `G2`.
+fn rapid_qso_gear(narrow_only: bool, active_slot_hz: f32) -> String {
+    ohf_app::rapid_qso_gear(narrow_only, active_slot_hz, "G2")
 }
 
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {

@@ -38,7 +38,8 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use crate::api_srv::L2ApiServer;
 use crate::kiss::KissTncServer;
 use crate::pskreporter::{
-    udp_backend_blocks_live_reporting, PskEventSink, PskReporter, PskReporterConfig,
+    effective_target as psk_effective_target, udp_backend_blocks_live_reporting, PskEventSink,
+    PskReporter, PskReporterConfig,
 };
 use crate::telemetry_srv::OhftTelemetryServer;
 use crate::winlink::WinlinkTncShim;
@@ -882,8 +883,11 @@ fn main() -> ExitCode {
                 let psk_enabled_flag = cli.pskreporter && !cli.no_pskreporter;
                 fields.insert("pskreporter_enabled".into(), json!(psk_enabled_flag));
                 if psk_enabled_flag {
-                    fields.insert("pskreporter_host".into(), json!(cli.pskreporter_host));
-                    fields.insert("pskreporter_port".into(), json!(cli.pskreporter_port));
+                    // Log the target the reporter really uses (blank host -> default collector).
+                    let (psk_host, psk_port) =
+                        psk_effective_target(&cli.pskreporter_host, cli.pskreporter_port);
+                    fields.insert("pskreporter_host".into(), json!(psk_host));
+                    fields.insert("pskreporter_port".into(), json!(psk_port));
                     fields.insert(
                         "pskreporter_include_hdr_only".into(),
                         json!(cli.pskreporter_include_hdr_only),
@@ -1253,9 +1257,11 @@ fn main() -> ExitCode {
             );
             if let Some(ref l) = logger {
                 let mut m = JsonMap::new();
+                let (psk_host, psk_port) =
+                    psk_effective_target(&cli.pskreporter_host, cli.pskreporter_port);
                 m.insert("status".into(), json!("skipped_udp"));
-                m.insert("host".into(), json!(cli.pskreporter_host));
-                m.insert("port".into(), json!(cli.pskreporter_port));
+                m.insert("host".into(), json!(psk_host));
+                m.insert("port".into(), json!(psk_port));
                 l.log_event("pskreporter", m);
             }
             None

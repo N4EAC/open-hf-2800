@@ -602,11 +602,24 @@ Gemini's change (KG9NI v0.5.3-beta.1 report): Connected ARQ traffic stops waitin
 
 Tests: Rust `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`, `dead_peer_busy_timeout_traces_skipped_eot_id_issue_62` (Gemini's `connected_session_bypasses_passive_busy_…_issue_62` now runs as a narrow session on 1700 Hz); Python equivalents in `test_issue62_shared_radio.py`.
 
-Verified on `random`: workspace tests **393 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean; `cargo fmt --check` clean. Python: the three #62 files plus `test_phase3`, `test_wave2_l2_reliability`, `test_wave4_l2_v2`, `test_header_consistency`, `test_m2_review_hardening`, `test_m3_review_hardening` pass. Undo-check (Rust and Python): reverting fix 1, 2 or 3 each makes its new test fail on the expected assertion.
+Verified on `random`: workspace tests **393 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean (`cargo fmt --check` did not run: random has no rustfmt component, and CI does not check formatting). Python: the three #62 files plus `test_phase3`, `test_wave2_l2_reliability`, `test_wave4_l2_v2`, `test_header_consistency`, `test_m2_review_hardening`, `test_m3_review_hardening` pass. Undo-check (Rust and Python): reverting fix 1, 2 or 3 each makes its new test fail on the expected assertion.
 
 ### Follow-up fix (Gemini, 2026-12-16)
 
 - **EOT slot anchoring:** `end_session_after_eot_locked` no longer resets `session_carrier_hz` to `1500 Hz` while `Disconnecting` still has a pending EOT `ID_FRAME` / CW ID (`finish_disconnect_to_idle_locked` resets it when done), and session-bound `PendingControl` frames check `is_burst_active_near(item.carrier_hz, item.gear_id.is_narrow())` directly in Rust and Python. Regression check added in `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62` and `test_connected_session_defers_only_to_bursts_on_its_own_slot`.
+
+## PR #79 — PSKReporter JSONL, narrow CQ `N1`, narrow Empirical-Bayes CIR (`fix/v0.5.3-pskreporter-cq-and-narrow-cir`)
+
+### Claude's review fixes (2026-12-16)
+
+1. **`ohf-qso` default gear `N2` → `N1`** (`qso_cli.py` `DEFAULT_QSO_GEAR`, `--gear` default and help, `docs/08` example and prompt) to match the GUI/TUI narrow CQ. Test: `test_ohf_qso_defaults_to_rugged_n1` in `test_qso_beacon_aprs.py`.
+2. **Gear rule lives in `ohf-app`:** `ohf_app::rapid_qso_gear(narrow_only, active_slot_hz, wide_gear)` (+ `NARROW_QSO_GEAR`) replaces the copies in `ohf-gui` (`rapid_qso_gear` is now a thin wrapper with Wide default `G2`) and in both `ohf-tui` `/cq` and `/autocq` (Wide default `initial_gear`). Test: `rapid_qso_gear_tests` in `ohf-app/src/state.rs`.
+3. **Narrow SNR shift vs ACM — checked, no threshold change.** Measured with the Python estimator (40 seeds per point, AWGN), old → new estimate at the narrow upshift points: true 6.5 dB (N1) 7.48 → 6.90; 11.5 dB (N2) 12.12 → 11.93; 15.5 dB (N3) 16.01 → 15.93. The old estimate read high; the new one is closer to the true SNR the ladder thresholds were set from, so upshifts now happen nearer their design points (N1 about 0.6 dB later, N2/N3 effectively unchanged). Revisit only if field logs show narrow links sitting a gear low.
+4. **Python narrow EB estimator test:** `test_narrow_eb_lmmse_cir_parity_with_rust` in `bench/tests/test_wave3_l1_v2.py` mirrors the Rust `narrow_eb_lmmse_shrinks_empty_taps_and_preserves_multipath_taps` (unbiased +2 dB SNR, empty taps shrunk, lag-+2 tap kept).
+5. **Startup JSONL logs the effective PSKReporter target:** new `pskreporter::effective_target(host, port)` (blank host → `DEFAULT_HOST`, port 0 → `DEFAULT_PORT`) is used by `PskReporterConfig` and by the `startup` / `skipped_udp` events in `main.rs`. Test: `effective_target_matches_what_the_reporter_sends_to`.
+6. **Removed the unused `PskReporter::start`** (kept alive by `#[allow(dead_code)]`); `start_with_event_sink` is the one entry point.
+
+Verified on `random`: workspace tests **398 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean (no rustfmt on random, so formatting is unchecked). Python: `test_wave3_l1_v2`, `test_qso_beacon_aprs`, `test_header_consistency`, `test_m3_review_hardening`, `test_phase3` pass. Undo-check: dropping the off-center-slot rule, the blank-host fallback, the `ohf-qso` N1 default, or the Python narrow EB branch each makes its new test fail.
 
 ## Ground rules that apply to all of the above
 

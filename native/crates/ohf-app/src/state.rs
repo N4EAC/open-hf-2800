@@ -367,6 +367,23 @@ pub struct AppState {
     stream1_queued_bytes: u64,
 }
 
+/// Rugged gear for rapid-QSO macros, CQ and Auto-CQ on a 500 Hz narrow session or slot (PR #79).
+pub const NARROW_QSO_GEAR: &str = "N1";
+
+/// A TX slot this far (Hz) from the 1500 Hz center is a 500 Hz narrow slot (`S1`–`S4`).
+const NARROW_SLOT_OFFSET_HZ: f32 = 40.0;
+
+/// Gear for rapid-QSO macros, CQ and Auto-CQ, shared by `ohf-gui` and `ohf-tui` (PR #79): rugged
+/// `N1` while the session is 500 Hz narrow or the TX slot is off-center, otherwise `wide_gear`
+/// (each frontend's own Wide default). Python `ohf-qso` defaults to the same `N1`.
+pub fn rapid_qso_gear(narrow_only: bool, active_slot_hz: f32, wide_gear: &str) -> String {
+    if narrow_only || (active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= NARROW_SLOT_OFFSET_HZ {
+        NARROW_QSO_GEAR.to_owned()
+    } else {
+        wide_gear.to_owned()
+    }
+}
+
 impl AppState {
     /// Live session `narrow_only` while a modem is reporting status, else Setup's saved option.
     /// Shared by the GUI and TUI (Issue #70) so CQ / Auto-CQ / ADIF submode all agree.
@@ -4643,5 +4660,22 @@ mod wake_pacer_tests {
             data_b64: B64.encode(b"CQ POTA DE W7AW-1 CN87"),
         });
         assert_eq!(st.heard.get("W7AW-1").unwrap().grid, "CN87");
+    }
+}
+
+#[cfg(test)]
+mod rapid_qso_gear_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_session_or_off_center_slot_uses_rugged_n1_for_gui_and_tui() {
+        let c = ohf_proto::USB_CARRIER_HZ;
+        assert_eq!(rapid_qso_gear(false, c, "G2"), "G2");
+        assert_eq!(rapid_qso_gear(false, c + 39.0, "G3"), "G3");
+        assert_eq!(rapid_qso_gear(true, c, "G2"), NARROW_QSO_GEAR);
+        for slot in ohf_proto::DEFAULT_NARROW_SLOTS_HZ {
+            assert_eq!(rapid_qso_gear(false, slot, "G2"), "N1", "slot {slot} Hz must use N1");
+            assert_eq!(rapid_qso_gear(true, slot, "G4"), "N1");
+        }
     }
 }
