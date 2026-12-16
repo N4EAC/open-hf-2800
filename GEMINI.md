@@ -589,6 +589,25 @@ Two independent review subagents audited the full `main..HEAD` diff (core IPFIX/
 Verified on `random`: `cargo test --workspace --release --locked` **390 passed, 0 failed, 1 ignored**; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; Python `test_gui_telemetry_and_cat.py` passed.
 
 
+## Issue #62 follow-up — Connected-session BUSY semantics & teardown (`fix/v0.5.3-connected-busy-and-eot`)
+
+Gemini's change (KG9NI v0.5.3-beta.1 report): Connected ARQ traffic stops waiting on full-passband BUSY, `dead_peer_busy_timeout` drops straight to IDLE with no delayed EOT ID, clean teardown DISCONNECT / EOT ID is `session_bound` with a 5 s hold cap (`DISCONNECT_MAX_HOLD_SEC`), and an IDLE stale-DISCONNECT reply keeps 30 s (`STALE_DISCONNECT_MAX_HOLD_SEC`).
+
+### Claude's review fixes (2026-12-16)
+
+1. **Session traffic deferred to bursts on *any* slot (important).** `is_burst_active()` is true for any detector (every 500 Hz slot plus Wide), and session-bound control frames (SACK, CONN_ACK, QSY_REQ, teardown) were newly gated on it. A QSO on another slot of the same passband delayed our SACKs, and 36 s of its traffic tripped `dead_peer_busy_timeout` on a healthy link — the #62 failure again. New backend call `is_burst_active_near(carrier_hz, narrow)` (Rust trait default and Python base fall back to `is_burst_active()`); the soundcard backends answer from the detectors' `active_burst_spans()` (`(carrier + CFO, narrow)`), using `burst_overlaps_session` (half widths 250 Hz narrow / 1250 Hz Wide, so adjacent default slots 550 Hz apart never overlap). The engine's session gates (control drain + transmit gate, `service_tx_queue`, peer-disconnect CW ID, watchdog, section 5) use `session_burst_active` on `session_carrier_hz`. Sim backends: `SimRigBackend::set_burst_span` (Rust), `forced_burst_span` (Python).
+2. **Wide sessions keep passband LBT.** A Wide session occupies the whole passband, so BUSY there is in-band. `connected_data_held()` / `_connected_data_held()`: narrow session → own-slot burst only; Wide session → `is_tx_held()`. Session width = `narrow_only || control_gear.is_narrow()`. KG9NI's contacts were narrow (N1/N3), so the field case is covered. The "waiting on BUSY" status list shows Connected Wide DATA again.
+3. **Skipped EOT ID is now auditable.** When `dead_peer_busy_timeout` ends a session that owed a § 97.119 EOT ID, the engine traces `[ID] EOT station ID skipped: channel occupied N s (dead_peer_busy_timeout)` and the `dead_peer_busy_timeout` log event carries `eot_id_skipped`.
+4. **Bench B5 (`lbt_qrm_busy_hold`)** is a Wide scenario, so after fix 2 it measures a real hold again; `docs/benchmark-scenarios.md` row now says so.
+
+Tests: Rust `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`, `dead_peer_busy_timeout_traces_skipped_eot_id_issue_62` (Gemini's `connected_session_bypasses_passive_busy_…_issue_62` now runs as a narrow session on 1700 Hz); Python equivalents in `test_issue62_shared_radio.py`.
+
+Verified on `random`: workspace tests **393 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean; `cargo fmt --check` clean. Python: the three #62 files plus `test_phase3`, `test_wave2_l2_reliability`, `test_wave4_l2_v2`, `test_header_consistency`, `test_m2_review_hardening`, `test_m3_review_hardening` pass. Undo-check (Rust and Python): reverting fix 1, 2 or 3 each makes its new test fail on the expected assertion.
+
+### Follow-up fix (Gemini, 2026-12-16)
+
+- **EOT slot anchoring:** `end_session_after_eot_locked` no longer resets `session_carrier_hz` to `1500 Hz` while `Disconnecting` still has a pending EOT `ID_FRAME` / CW ID (`finish_disconnect_to_idle_locked` resets it when done), and session-bound `PendingControl` frames check `is_burst_active_near(item.carrier_hz, item.gear_id.is_narrow())` directly in Rust and Python. Regression check added in `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62` and `test_connected_session_defers_only_to_bursts_on_its_own_slot`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

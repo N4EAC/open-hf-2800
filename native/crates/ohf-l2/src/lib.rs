@@ -22,7 +22,7 @@ pub use acm::{
     GearProfile, GEAR_LADDER, NARROW_GEAR_LADDER,
 };
 pub use backend::{
-    BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend, RxBurstPacket,
+    burst_overlaps_session, BusyLevelsSnapshot, CatStatusSnapshot, ContinuousTxResult, L2RigBackend, RxBurstPacket,
     RxHealthSnapshot, SimChannelHub, SimImpairmentFn, SimRigBackend,
 };
 pub use bulletin::{

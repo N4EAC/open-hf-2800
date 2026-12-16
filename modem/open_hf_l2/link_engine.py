@@ -233,9 +233,11 @@ SILENT_CYCLE_HARQ_ATTEMPTS = 2
 CONN_BUSY_COOLDOWN_SEC = 4.0
 # A queued § 97.119 ID_FRAME that is dropped (canceled, stale after QSY, expired) is re-queued after this.
 ID_DROP_RETRY_SEC = 15.0
-# Longest a DISCONNECT may wait for a clear channel before the session is closed locally (applies even
-# when auto-expire is off, so a busy channel can't wedge the engine in DISCONNECTING).
-DISCONNECT_MAX_HOLD_SEC = 30.0
+# Longest an active session teardown (DISCONNECT or EOT ID_FRAME / CW ID) may stay held before
+# closing locally (applies even when auto-expire is off, so a hold can't wedge DISCONNECTING).
+DISCONNECT_MAX_HOLD_SEC = 5.0
+# Longest a connectionless stale-DISCONNECT interrogation reply (sent while IDLE) may wait on BUSY.
+STALE_DISCONNECT_MAX_HOLD_SEC = 30.0
 # Dial moves of at least this much make the busy detector relearn its adaptive noise baselines.
 BUSY_RELEARN_QSY_HZ = 100.0
 # Passive Heard List and per-stream out-of-order RX bounds (shared with Rust `engine.rs`).
@@ -688,13 +690,14 @@ class OpenHFLinkEngine:
             return False
         if self.cw_id_enabled:
             if self._session_had_tx or self.id_tracker.id_due_eot():
-                self._queue_cw_id_locked("peer_disconnect", delay_sec=cw_delay_sec, ttl_sec=15.0)
+                self._queue_cw_id_locked("peer_disconnect", delay_sec=cw_delay_sec, ttl_sec=DISCONNECT_MAX_HOLD_SEC)
                 return True
             return False
         if not self.id_tracker.id_due_eot():
             return False
         self.send_station_id(
             f"DE {self.local_addr.format()} 73",
+            session_bound=True,
             ends_disconnect=True,
             is_interrogation_reply=(self.connect_originator == "remote"),
         )
@@ -710,7 +713,8 @@ class OpenHFLinkEngine:
             self.peer_addr = None
             self.active_called_addr = None
             self.connect_originator = ""
-            self.session_carrier_hz = USB_CARRIER_HZ
+            # Keep `session_carrier_hz` until `_finish_disconnect_to_idle_locked` so EOT CW ID
+            # and own-slot burst checks stay anchored to the session's actual narrow slot.
         else:
             self._finish_disconnect_to_idle_locked()
 
@@ -910,6 +914,7 @@ class OpenHFLinkEngine:
                     self._finish_disconnect_to_idle_locked()
                     emit_idle = True
             else:
+                was_connected = self.state == "CONNECTED"
                 self._purge_session_control_tx_locked()
                 self.state = "DISCONNECTING"
                 if self.session_id != 0:
@@ -928,7 +933,7 @@ class OpenHFLinkEngine:
                     frame,
                     self.control_gear,
                     self.session_carrier_hz,
-                    session_bound=False,
+                    session_bound=was_connected,
                     ends_disconnect=True,
                 )
                 self._in_flight = None
@@ -1293,8 +1298,9 @@ class OpenHFLinkEngine:
             for _b in self._pending_beacons_tx:
                 items.append("BEACON")
             for c in self._pending_control_tx:
-                items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
-            if self.state in ("CONNECTING", "CONNECTED") and (
+                if not c.session_bound:
+                    items.append(f"{self._control_kind(c.frame)} seq={c.frame.seq} gear={c.gear_id}")
+            if (self.state == "CONNECTING" or (self.state == "CONNECTED" and not self._session_is_narrow())) and (
                 (self._in_flight is not None and not self._in_flight.is_probe)
                 or bool(self._retry_subframes)
                 or any(len(st.tx_buf) > 0 for st in self._streams.values())
@@ -1585,7 +1591,14 @@ class OpenHFLinkEngine:
                 keep = []
                 for item in queue_:
                     is_ctrl = isinstance(item, PendingControl)
-                    item_blocked = (self.tx_hold or (busy_held and not item.session_bound)) if is_ctrl else blocked
+                    if is_ctrl:
+                        item_blocked = self.tx_hold or (
+                            self._burst_active_near(item.carrier_hz, is_narrow_gear(item.gear_id))
+                            if item.session_bound
+                            else busy_held
+                        )
+                    else:
+                        item_blocked = blocked
                     if item.ctx_dial_hz is None and dial is not None and item.held_since is None:
                         item.ctx_dial_hz = dial
                     if cur_ignore and not item.ctx_ignore_busy:
@@ -1625,15 +1638,13 @@ class OpenHFLinkEngine:
                         if timeout > 0.0 and held >= timeout:
                             state = "expired"
                             reason = f"channel stayed busy {timeout:.0f} s" if not self.tx_hold else f"TX Hold / busy for {timeout:.0f} s"
-                        elif (
-                            is_ctrl
-                            and (item.frame.ftype == FrameType.DISCONNECT or item.ends_disconnect)
-                            and held >= DISCONNECT_MAX_HOLD_SEC
-                        ):
-                            # Bounded even with auto-expire off: otherwise a DISCONNECT held by BUSY leaves the
-                            # engine in DISCONNECTING forever. Dropping it ends the session locally (IDLE).
-                            state = "expired"
-                            reason = f"DISCONNECT held {DISCONNECT_MAX_HOLD_SEC:.0f} s; session closed locally"
+                        elif is_ctrl and (item.ends_disconnect or item.frame.ftype == FrameType.DISCONNECT):
+                            cap = DISCONNECT_MAX_HOLD_SEC if item.ends_disconnect else STALE_DISCONNECT_MAX_HOLD_SEC
+                            if held >= cap:
+                                # Bounded even with auto-expire off: otherwise a DISCONNECT held by BUSY/TX Hold
+                                # leaves the engine in DISCONNECTING forever. Dropping it ends the session locally.
+                                state = "expired"
+                                reason = f"DISCONNECT held {cap:.0f} s; session closed locally"
                     if not state:
                         if (
                             item.ctx_dial_hz is not None
@@ -1996,6 +2007,36 @@ class OpenHFLinkEngine:
         """True while an active Open-HF preamble/burst capture is in progress."""
         return bool(self.backend.is_burst_active())
 
+    def _session_is_narrow(self) -> bool:
+        """True while this session runs on a 500 Hz narrow slot rather than the Wide passband."""
+        return bool(self.narrow_only or is_narrow_gear(self.control_gear))
+
+    def _burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        near = getattr(self.backend, "is_burst_active_near", None)
+        if near is None:
+            return bool(self.backend.is_burst_active())
+        return bool(near(float(carrier_hz), bool(narrow)))
+
+    def _session_burst_active(self) -> bool:
+        """An incoming burst overlapping *our* session band (#62): a QSO on another narrow slot of the
+        same passband must not hold our SACKs, teardown, or DATA."""
+        with self._lock:
+            carrier, narrow = float(self.session_carrier_hz), self._session_is_narrow()
+        return self._burst_active_near(carrier, narrow)
+
+    def _connected_data_held(self) -> bool:
+        """Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY and defers only
+        to a burst on its own slot; a Wide session fills the passband, so it keeps full LBT."""
+        with self._lock:
+            narrow = self._session_is_narrow()
+        return self._session_burst_active() if narrow else self.is_tx_held()
+
+    def _eot_id_owed(self) -> bool:
+        """True if ending the session now owes a § 97.119 EOT ID (mirrors `_queue_eot_id_locked`)."""
+        if self.cw_id_enabled:
+            return bool(self._session_had_tx or self.id_tracker.id_due_eot())
+        return bool(self.id_tracker.id_due_eot())
+
     def is_tx_active(self) -> bool:
         """True while PTT/TX audio playback is actively keyed."""
         return bool(self.backend.is_tx_active())
@@ -2070,6 +2111,7 @@ class OpenHFLinkEngine:
         self,
         text: str = "",
         *,
+        session_bound: bool = False,
         ends_disconnect: bool = False,
         is_interrogation_reply: bool = False,
         is_periodic_id: bool = False,
@@ -2090,7 +2132,7 @@ class OpenHFLinkEngine:
                 frame,
                 self.control_gear,
                 self.session_carrier_hz,
-                session_bound=False,
+                session_bound=session_bound,
                 is_interrogation_reply=is_interrogation_reply,
                 ends_disconnect=ends_disconnect,
                 is_periodic_id=is_periodic_id,
@@ -2912,13 +2954,18 @@ class OpenHFLinkEngine:
                         if self._pending_cw_id is None:
                             self._queue_cw_id_locked("periodic", delay_sec=0.0, ttl_sec=30.0)
                     elif not any(c.frame.ftype == FrameType.ID_FRAME for c in self._pending_control_tx):
-                        self.send_station_id(is_periodic_id=True)
+                        self.send_station_id(session_bound=(self.state == "CONNECTED"), is_periodic_id=True)
 
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: PendingControl | None = None
+            held_now = self.is_tx_held()
             with self._lock:
                 for cand in self._pending_control_tx:
-                    if cand.session_bound or not self.is_tx_held():
+                    if (
+                        (not self._burst_active_near(cand.carrier_hz, is_narrow_gear(cand.gear_id)))
+                        if cand.session_bound
+                        else (not held_now)
+                    ):
                         ctrl_item = cand
                         break
             if ctrl_item is not None:
@@ -2942,7 +2989,15 @@ class OpenHFLinkEngine:
                         if ctrl_item not in self._pending_control_tx:
                             ctrl_held_or_gone = True
                             return False
-                        if self._stopping or self.tx_hold or (not ctrl_item.session_bound and self.is_tx_held()):
+                        if (
+                            self._stopping
+                            or self.tx_hold
+                            or (
+                                self._burst_active_near(c_hz, is_narrow_gear(g))
+                                if ctrl_item.session_bound
+                                else self.is_tx_held()
+                            )
+                        ):
                             ctrl_held_or_gone = True
                             return False
                         self._pending_control_tx.remove(ctrl_item)
@@ -3001,7 +3056,7 @@ class OpenHFLinkEngine:
                                 self.active_called_addr = None
                                 self.connect_originator = ""
                                 self.session_carrier_hz = USB_CARRIER_HZ
-                                self._queue_cw_id_locked("disconnect", delay_sec=0.0, ttl_sec=15.0)
+                                self._queue_cw_id_locked("disconnect", delay_sec=0.0, ttl_sec=DISCONNECT_MAX_HOLD_SEC)
                             else:
                                 self._finish_disconnect_to_idle_locked()
                                 self._emit_state()
@@ -3020,7 +3075,7 @@ class OpenHFLinkEngine:
                             self._finish_disconnect_to_idle_locked()
                             cw_expired_emit = True
                     elif now_cw >= cw_not_before:
-                        if cw_reason != "peer_disconnect" or not self.is_tx_held():
+                        if cw_reason != "peer_disconnect" or not self._session_burst_active():
                             cw_job = self._pending_cw_id
                             self._pending_cw_id = None
             if cw_expired_emit:
@@ -3042,19 +3097,25 @@ class OpenHFLinkEngine:
 
             # 3b. Dead-peer watchdog MUST advance even while channel is continuously busy (#5),
             # starting ONLY when we actually have data waiting to transmit (never dropping healthy idle sessions!).
+            # VARA HF / PACTOR LBT semantics: CONNECTING defers to full passband BUSY, while an already-CONNECTED
+            # narrow link only defers to a burst on its own slot (Wide sessions keep full LBT, #62).
             now = time.monotonic()
+            held_now = self.is_tx_held()
+            conn_held_now = self._connected_data_held()
             with self._lock:
                 wants_tx = self.state in ("CONNECTING", "CONNECTED") and (
                     (self._in_flight is not None and not self._in_flight.is_probe)
                     or bool(self._retry_subframes)
                     or any(len(s.tx_buf) > 0 for s in self._streams.values())
                 )
-                if wants_tx and self.is_tx_held():
+                data_held_now = conn_held_now if self.state == "CONNECTED" else held_now
+                if wants_tx and data_held_now:
                     if self._busy_tx_wait_since <= 0.0:
                         self._busy_tx_wait_since = now
                     busy_dead_sec = max(self.max_link_timeouts * self.ack_timeout_sec * 2.0, self.ack_timeout_sec * 3.0)
                     if (now - self._busy_tx_wait_since) >= busy_dead_sec:
                         peer_s = self.peer_addr.format() if self.peer_addr else "peer"
+                        eot_skipped = self._eot_id_owed()
                         self._trace(
                             f"[WATCHDOG] Peer {peer_s} unreachable while channel busy for {now - self._busy_tx_wait_since:.1f}s — auto-disconnecting to IDLE"
                         )
@@ -3063,24 +3124,34 @@ class OpenHFLinkEngine:
                                 "dead_peer_busy_timeout",
                                 peer=peer_s,
                                 silent_sec=round(now - self._busy_tx_wait_since, 2),
+                                eot_id_skipped=eot_skipped,
                             )
-                        self._end_session_after_eot_locked()
+                        # Channel has been occupied for busy_dead_sec — drop directly to IDLE without
+                        # queuing a delayed EOT ID_FRAME onto an already-busy frequency.
+                        if eot_skipped:
+                            # § 97.119 audit trail: the owed EOT ID is deliberately not sent (#62).
+                            self._trace(
+                                "[ID] EOT station ID skipped: channel occupied "
+                                f"{now - self._busy_tx_wait_since:.0f} s (dead_peer_busy_timeout)"
+                            )
+                        self._finish_disconnect_to_idle_locked()
                         self.last_disconnect_reason = "timeout"
                         self._emit_state()
                         return
                 else:
                     self._busy_tx_wait_since = 0.0
 
-            # Listen-Before-Talk (LBT): hold off datagrams, beacons, and DATA while channel is busy!
-            if self.is_tx_held():
-                return
+            # Listen-Before-Talk (LBT): hold off connectionless datagrams and beacons while channel is busy.
+            # Connected narrow-session DATA below bypasses passive passband BUSY (VARA HF / PACTOR semantics, #62).
+            lbt_held = self.is_tx_held()
 
             # 4. Drain connectionless FEC-only datagrams (with LBT + optional contention backoff + Chase RV)
             dgram_item: PendingDatagram | None = None
-            with self._lock:
-                if self._in_flight is None and self._pending_dgrams_tx:
-                    if now >= self._pending_dgrams_tx[0].ready_at:
-                        dgram_item = self._pending_dgrams_tx[0]
+            if not lbt_held:
+                with self._lock:
+                    if self._in_flight is None and self._pending_dgrams_tx:
+                        if now >= self._pending_dgrams_tx[0].ready_at:
+                            dgram_item = self._pending_dgrams_tx[0]
             if dgram_item is not None:
                 kind = f"DGRAM/{self._port_name(dgram_item.frame.stream_id)}"
                 size = len(dgram_item.frame.payload)
@@ -3183,29 +3254,30 @@ class OpenHFLinkEngine:
             # 4b. Drain queued or scheduled periodic L1 Header-Only Micro-Beacons (LBT-safe, IDLE-only for periodic)
             beacon_item: PendingBeacon | None = None
             queued_beacon = False
-            with self._lock:
-                if self._in_flight is None and self._pending_beacons_tx:
-                    beacon_item = self._pending_beacons_tx[0]
-                    queued_beacon = True
-                elif (
-                    self.state == "IDLE"
-                    and self.accept_inbound_connects
-                    and self._in_flight is None
-                    and self._beacon_cfg.get("enabled", False)
-                    and now >= float(self._beacon_cfg.get("next_tx_mono", 0.0))
-                    and not self.backend.is_rx_active()  # scheduled beacons never use the operator's busy override
-                ):
-                    iv = float(self._beacon_cfg["interval_sec"])
-                    self._beacon_cfg["next_tx_mono"] = now + iv * random.uniform(0.9, 1.1)
-                    self._beacon_seq = (self._beacon_seq + 1) & 0xFF
-                    beacon_item = PendingBeacon(
-                        grid=str(self._beacon_cfg.get("grid", "")),
-                        pwr_dbm=int(self._beacon_cfg.get("pwr_dbm", 37)),
-                        caps=int(self._beacon_cfg.get("caps", 0)),
-                        seq_num=self._beacon_seq,
-                        narrow_mode=bool(self._beacon_cfg.get("narrow_mode", True)),
-                        carrier_hz=float(self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
-                    )
+            if not lbt_held:
+                with self._lock:
+                    if self._in_flight is None and self._pending_beacons_tx:
+                        beacon_item = self._pending_beacons_tx[0]
+                        queued_beacon = True
+                    elif (
+                        self.state == "IDLE"
+                        and self.accept_inbound_connects
+                        and self._in_flight is None
+                        and self._beacon_cfg.get("enabled", False)
+                        and now >= float(self._beacon_cfg.get("next_tx_mono", 0.0))
+                        and not self.backend.is_rx_active()  # scheduled beacons never use the operator's busy override
+                    ):
+                        iv = float(self._beacon_cfg["interval_sec"])
+                        self._beacon_cfg["next_tx_mono"] = now + iv * random.uniform(0.9, 1.1)
+                        self._beacon_seq = (self._beacon_seq + 1) & 0xFF
+                        beacon_item = PendingBeacon(
+                            grid=str(self._beacon_cfg.get("grid", "")),
+                            pwr_dbm=int(self._beacon_cfg.get("pwr_dbm", 37)),
+                            caps=int(self._beacon_cfg.get("caps", 0)),
+                            seq_num=self._beacon_seq,
+                            narrow_mode=bool(self._beacon_cfg.get("narrow_mode", True)),
+                            carrier_hz=float(self._beacon_cfg.get("carrier_hz", USB_CARRIER_HZ)),
+                        )
             if beacon_item is not None:
                 bcn_gear = "G0" if beacon_item.narrow_mode else "G1"
                 bcn_held = 0.0
@@ -3302,7 +3374,14 @@ class OpenHFLinkEngine:
                     raise bcn_exc
                 return
 
-            # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame
+            # 5. Schedule next reliable DATA / DATA_BURST frame or retransmit/timeout active in-flight frame.
+            # VARA HF / PACTOR LBT semantics: outbound CONNECT obeys full passband BUSY (`lbt_held`),
+            # whereas an already-CONNECTED narrow ARQ link only defers to a burst on its own slot; a Wide
+            # session fills the passband, so it keeps full LBT (`_connected_data_held`, #62).
+            with self._lock:
+                is_connected = self.state == "CONNECTED"
+            if self._connected_data_held() if is_connected else lbt_held:
+                return
             to_tx: tuple[bytes, str, int, int, bool, str, float] | None = None
             with self._lock:
                 yielding_after_sack = self._sack_yield_until > 0.0 and now < self._sack_yield_until

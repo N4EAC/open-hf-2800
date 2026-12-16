@@ -355,7 +355,10 @@ def test_real_detector_arq_turnaround_and_busy_dead_peer() -> None:
         eia.stop()
         eib.stop()
 
-    # 3. Busy channel MUST NOT hide a dead peer!
+    # 3. Continuous RX burst hold MUST NOT hide a dead peer, and dead_peer_busy_timeout
+    #    drops straight to IDLE without queuing a delayed EOT ID onto an occupied channel (#62).
+    #    Meanwhile, passive passband BUSY while CONNECTED follows VARA HF / PACTOR semantics
+    #    (in-session DATA transmits instead of stalling on adjacent-channel BUSY).
     hub = SimHFChannelHub(HFChannelConditions(snr_db=22.0))
     sa = hub.register("W1AAA")
     sb = hub.register("W2BBB")
@@ -369,21 +372,14 @@ def test_real_detector_arq_turnaround_and_busy_dead_peer() -> None:
         while time.monotonic() < deadline and ea2.state != "CONNECTED":
             time.sleep(0.05)
         assert ea2.state == "CONNECTED"
-        # Peer disappears AND channel stays continuously busy!
+        # Peer disappears AND an incoming OHF burst stays continuously active -> dead_peer_busy_timeout
         eb2.stop()
-        sa.forced_rx_active = True
+        sa.forced_burst_active = True
         ea2.send_stream_data(1, b"hello dead peer on busy channel")
-        deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline and ea2.state == "CONNECTED":
-            time.sleep(0.1)
-        assert ea2.state in ("DISCONNECTING", "IDLE"), f"Dead peer was hidden by busy channel (still {ea2.state})!"
-        # Issue #62: the session's end-of-communication ID (§ 97.119) waits for a clear channel while
-        # DISCONNECTING; once the channel clears it goes out and the engine reaches IDLE.
-        sa.forced_rx_active = False
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline and ea2.state != "IDLE":
             time.sleep(0.1)
-        assert ea2.state == "IDLE", f"EOT ID never completed after the channel cleared (still {ea2.state})"
+        assert ea2.state == "IDLE", f"Dead peer was hidden by continuous burst hold (still {ea2.state})!"
     finally:
         ea2.stop()
         eb2.stop()

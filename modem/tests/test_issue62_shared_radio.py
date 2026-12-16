@@ -539,6 +539,212 @@ def test_simultaneous_duplicate_disconnect_manual_cw_and_unattended_connect_wedg
     assert len(eng_u._pending_control_tx) == 1, "rejected unattended CONNECT must not wipe queued EOT ID_FRAME"
 
 
+def test_connected_session_bypasses_passive_busy_and_dead_peer_busy_skips_delayed_eot() -> None:
+    """VARA HF / PACTOR LBT semantics + no delayed EOT ID_FRAME after dead_peer_busy_timeout (#62)."""
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.01))
+    be = hub.register("KG9NI-1")
+    # KG9NI's #62 contacts were 500 Hz narrow sessions (N1 control gear).
+    eng = OpenHFLinkEngine(
+        "KG9NI-1",
+        be,
+        cw_id_enabled=False,
+        ack_timeout_sec=6.0,
+        max_link_timeouts=3,
+        narrow_only=True,
+    )
+
+    # 1. Connected DATA transmits despite passive passband BUSY (not an active OHF burst).
+    with eng._lock:
+        eng.session_carrier_hz = 1700.0
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5DAT-7")
+        eng.session_id = 0x1111
+        eng._last_peer_rx_mono = time.monotonic()
+    eng.open_stream(1, "winlink-b2f", compressible=False)
+    eng.send_stream_data(1, b"73 de KG9NI\r")
+
+    be.forced_rx_active = True
+    be.forced_burst_active = False
+    eng._run_tick()
+    assert eng.frames_tx == 1, "Connected DATA must transmit despite passive passband BUSY"
+    assert eng._busy_tx_wait_since == 0.0, "passive BUSY must not arm dead_peer_busy_timeout while CONNECTED"
+
+    # 2. Connected DATA defers when an active incoming OHF burst is in progress.
+    with eng._lock:
+        eng._in_flight = None
+    eng.send_stream_data(1, b"more")
+    be.forced_burst_active = True
+    eng._run_tick()
+    assert eng.frames_tx == 1, "Connected DATA must defer while an active OHF burst is in progress"
+
+    # 3. dead_peer_busy_timeout drops directly to IDLE with zero delayed EOT ID_FRAME / CW ID.
+    with eng._lock:
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+        eng._busy_tx_wait_since = time.monotonic() - 37.0
+    eng._run_tick()
+    assert eng.state == "IDLE", f"expected IDLE on dead_peer_busy_timeout, got {eng.state}"
+    assert eng._pending_control_tx == [], "dead_peer_busy_timeout must not queue delayed EOT ID_FRAME"
+    assert eng._pending_cw_id is None
+    assert eng.frames_tx == 1
+
+    # 4. Outbound CONNECT (not yet connected) STILL obeys full passive BUSY.
+    be.forced_burst_active = False
+    be.forced_rx_active = True
+    eng.connect("K5DAT-7")
+    eng._run_tick()
+    assert eng.frames_tx == 1, "Outbound CONNECT must still obey passive passband BUSY"
+    assert eng._busy_tx_wait_since > 0.0
+    with eng._lock:
+        eng._busy_tx_wait_since = time.monotonic() - 37.0
+    eng._run_tick()
+    assert eng.state == "IDLE" and eng._pending_control_tx == []
+
+    # 5. Connected disconnect() and remote handle_disconnect() send DISCONNECT / EOT ID immediately
+    #    despite passive passband BUSY.
+    tx_before = eng.frames_tx
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5DAT-7")
+        eng.session_id = 0x2222
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+    eng.disconnect()
+    assert eng.state == "DISCONNECTING"
+    eng._run_tick()
+    assert eng.frames_tx == tx_before + 1, "Connected disconnect() must send DISCONNECT despite passive BUSY"
+    assert eng.state == "IDLE"
+
+    tx_before_eot = eng.frames_tx
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5DAT-7")
+        eng.session_id = 0x3333
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+    disc_rx = L2Frame(
+        ftype=FrameType.DISCONNECT,
+        src=CallsignAddress.parse("K5DAT-7"),
+        dst=CallsignAddress.parse("KG9NI-1"),
+        seq=9,
+        session_id=0x3333,
+    )
+    tx_disc = eng.phy.encode_harq_burst(pack_l2_frame(disc_rx), gear_id="G1", callsign="K5DAT-7", seq_num=9, rv=0)
+    eng._handle_rx_packet(_make_pkt(tx_disc.baseband_iq, 1500.0))
+    assert eng.state == "DISCONNECTING"
+    eng._run_tick()
+    assert eng.frames_tx == tx_before_eot + 1, "Remote DISCONNECT EOT ID must send immediately despite passive BUSY"
+    assert eng.state == "IDLE"
+
+
+def _connected_engine(narrow: bool) -> tuple[OpenHFLinkEngine, object]:
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0, tr_turnaround_sec=0.01))
+    be = hub.register("KG9NI-1")
+    eng = OpenHFLinkEngine(
+        "KG9NI-1", be, cw_id_enabled=False, ack_timeout_sec=6.0, max_link_timeouts=3, narrow_only=narrow
+    )
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5DAT-7")
+        eng.session_id = 0x4444
+        eng.session_carrier_hz = 1700.0 if narrow else 1500.0
+        eng._last_peer_rx_mono = time.monotonic()
+    eng.open_stream(1, "winlink-b2f", compressible=False)
+    return eng, be
+
+
+def test_connected_session_defers_only_to_bursts_on_its_own_slot() -> None:
+    """#62: a QSO on another narrow slot of the shared passband must not hold our session."""
+    # Narrow session on S3 (1700 Hz) while another QSO runs on S1 (600 Hz).
+    eng, be = _connected_engine(True)
+    be.forced_burst_active = True
+    be.forced_burst_span = (600.0, True)
+    eng.send_stream_data(1, b"73 de KG9NI\r")
+    eng._run_tick()
+    assert eng.frames_tx == 1, "a burst on another narrow slot must not hold our DATA"
+    assert eng._busy_tx_wait_since == 0.0, "a burst on another slot must not arm dead_peer_busy_timeout"
+    with eng._lock:
+        eng._in_flight = None
+    eng.disconnect()
+    eng._run_tick()
+    assert eng.frames_tx == 2, "teardown DISCONNECT must not wait for another slot's burst"
+
+    # A burst on our own slot (with a little CFO) still holds DATA.
+    eng, be = _connected_engine(True)
+    be.forced_burst_active = True
+    be.forced_burst_span = (1710.0, True)
+    eng.send_stream_data(1, b"more")
+    eng._run_tick()
+    assert eng.frames_tx == 0, "a burst on our own slot must hold DATA"
+    be.forced_burst_active = False
+    be.forced_burst_span = None
+    eng._run_tick()
+    assert eng.frames_tx == 1
+
+    # A Wide session fills the passband: passband BUSY is in-band, so DATA keeps full LBT, and a
+    # narrow burst anywhere in the passband overlaps it.
+    eng, be = _connected_engine(False)
+    be.forced_rx_active = True
+    eng.send_stream_data(1, b"wide")
+    eng._run_tick()
+    assert eng.frames_tx == 0, "Wide CONNECTED DATA must still obey passband BUSY"
+    be.forced_rx_active = False
+    be.forced_burst_active = True
+    be.forced_burst_span = (600.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 0, "a narrow burst inside a Wide session's band must hold it"
+    be.forced_burst_active = False
+    be.forced_burst_span = None
+    eng._run_tick()
+    assert eng.frames_tx == 1
+
+    # Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check burst
+    # overlap against its own 600 Hz slot, not the default 1500 Hz carrier.
+    eng, be = _connected_engine(True)
+    with eng._lock:
+        eng.session_carrier_hz = 600.0
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+    disc_rx = L2Frame(
+        ftype=FrameType.DISCONNECT,
+        src=CallsignAddress.parse("K5DAT-7"),
+        dst=CallsignAddress.parse("KG9NI-1"),
+        seq=12,
+        session_id=0x4444,
+    )
+    tx_disc = eng.phy.encode_harq_burst(pack_l2_frame(disc_rx), gear_id="N1", callsign="K5DAT-7", seq_num=12, rv=0)
+    eng._handle_rx_packet(_make_pkt(tx_disc.baseband_iq, 600.0))
+    assert eng.state == "DISCONNECTING"
+    be.forced_burst_active = True
+    be.forced_burst_span = (600.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 0, "a burst on our 600 Hz slot must hold the 600 Hz EOT ID"
+    assert eng.state == "DISCONNECTING"
+    be.forced_burst_span = (1500.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 1, "a burst on 1500 Hz must not hold a 600 Hz EOT ID"
+    assert eng.state == "IDLE"
+
+
+def test_dead_peer_busy_timeout_traces_skipped_eot_id() -> None:
+    """#62: skipping an owed § 97.119 EOT ID after dead_peer_busy_timeout leaves an audit trace."""
+    eng, be = _connected_engine(True)
+    traces: list[str] = []
+    eng.on_trace = traces.append
+    with eng._lock:
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+    eng.send_stream_data(1, b"x")
+    be.forced_burst_active = True
+    be.forced_burst_span = (1700.0, True)
+    eng._run_tick()
+    with eng._lock:
+        eng._busy_tx_wait_since = time.monotonic() - 37.0
+    eng._run_tick()
+    assert eng.state == "IDLE"
+    assert any("EOT station ID skipped" in m for m in traces), traces
+
+
 if __name__ == "__main__":
     test_periodic_id_does_not_fire_while_idle_or_after_abort()
     test_disconnect_holds_idle_until_eot_id_finishes()
@@ -546,4 +752,7 @@ if __name__ == "__main__":
     test_dead_peer_with_one_link_timeout_still_tries_the_survival_floor()
     test_listen_off_and_winlink_ctrl_hangup_and_cwid()
     test_simultaneous_duplicate_disconnect_manual_cw_and_unattended_connect_wedge()
+    test_connected_session_bypasses_passive_busy_and_dead_peer_busy_skips_delayed_eot()
+    test_connected_session_defers_only_to_bursts_on_its_own_slot()
+    test_dead_peer_busy_timeout_traces_skipped_eot_id()
     print("[PASS] test_issue62_shared_radio")

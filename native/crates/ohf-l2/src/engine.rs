@@ -85,7 +85,11 @@ pub const PEER_PROBE_ATTEMPTS: u32 = 3;
 pub const SILENT_CYCLE_HARQ_ATTEMPTS: u32 = 2;
 pub const CONN_BUSY_COOLDOWN_SEC: f64 = 4.0;
 pub const ID_DROP_RETRY_SEC: f64 = 15.0;
-pub const DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
+/// Maximum time an active session teardown (`DISCONNECT` or EOT `ID_FRAME` / CW ID) may stay held
+/// (e.g. under `tx_hold`, continuous incoming burst, or `Connecting` busy channel) before closing locally.
+pub const DISCONNECT_MAX_HOLD_SEC: f64 = 5.0;
+/// Maximum busy-hold window for a connectionless stale-`DISCONNECT` interrogation reply sent while `IDLE`.
+pub const STALE_DISCONNECT_MAX_HOLD_SEC: f64 = 30.0;
 pub const BUSY_RELEARN_QSY_HZ: f64 = 100.0;
 /// Maximum passive Heard List entries retained (oldest evicted beyond this cap or after `HEARD_TTL_SEC`).
 pub const MAX_HEARD_STATIONS: usize = 256;
@@ -1052,6 +1056,21 @@ impl EngineState {
         }
     }
 
+    /// True while this session runs on a 500 Hz narrow slot rather than the Wide passband.
+    fn session_is_narrow_locked(&self) -> bool {
+        self.narrow_only || self.control_gear.is_narrow()
+    }
+
+    /// True if ending the session now owes a § 97.119 end-of-communication ID (mirrors
+    /// `queue_eot_id_locked`'s decision).
+    fn eot_id_owed_locked(&self) -> bool {
+        if self.cw_id_enabled {
+            self.session_had_tx || self.id_tracker.id_due_eot()
+        } else {
+            self.id_tracker.id_due_eot()
+        }
+    }
+
     fn finish_disconnect_to_idle_locked(&mut self) -> Option<String> {
         let old_p = self.reset_session_state_locked(false);
         self.purge_session_control_tx_locked();
@@ -1076,7 +1095,7 @@ impl EngineState {
         }
         if self.cw_id_enabled {
             if self.session_had_tx || self.id_tracker.id_due_eot() {
-                self.queue_cw_id_locked(now, "peer_disconnect", "", cw_delay_sec, 15.0);
+                self.queue_cw_id_locked(now, "peer_disconnect", "", cw_delay_sec, DISCONNECT_MAX_HOLD_SEC);
                 return true;
             }
             return false;
@@ -1104,7 +1123,9 @@ impl EngineState {
         )];
         let ctrl_g = self.control_gear;
         let c_hz = self.session_carrier_hz;
-        let id = self.queue_control_tx_with_reply_locked(id_f, ctrl_g, c_hz, false, is_reply, dial_hz);
+        // Session-bound so the end-of-contact ID transmits immediately after the RX turnaround
+        // guard (waiting only for any active OHF burst), never 16-30 s later on top of a new station.
+        let id = self.queue_control_tx_with_reply_locked(id_f, ctrl_g, c_hz, true, is_reply, dial_hz);
         if let Some(item) = self.pending_control_tx.iter_mut().find(|c| c.id == id) {
             item.ends_disconnect = true;
         }
@@ -1127,7 +1148,8 @@ impl EngineState {
             self.peer_addr = None;
             self.active_called_addr = None;
             self.connect_originator.clear();
-            self.session_carrier_hz = USB_CARRIER_HZ as f64;
+            // Keep `session_carrier_hz` until `finish_disconnect_to_idle_locked` so EOT CW ID
+            // and own-slot burst checks stay anchored to the session's actual narrow slot.
             old_p
         } else {
             self.finish_disconnect_to_idle_locked()
@@ -1843,14 +1865,19 @@ impl EngineState {
             items.push("BEACON".to_owned());
         }
         for c in &self.pending_control_tx {
-            items.push(format!(
-                "{} seq={} gear={}",
-                control_kind(&c.frame),
-                c.frame.seq,
-                c.gear_id.as_str()
-            ));
+            if !c.session_bound {
+                items.push(format!(
+                    "{} seq={} gear={}",
+                    control_kind(&c.frame),
+                    c.frame.seq,
+                    c.gear_id.as_str()
+                ));
+            }
         }
-        if matches!(self.link_state, LinkState::Connecting | LinkState::Connected)
+        // Outbound CONNECT and Wide sessions are gated by passive passband BUSY; an already-Connected
+        // narrow ARQ link bypasses it (VARA HF / PACTOR semantics, #62).
+        if (self.link_state == LinkState::Connecting
+            || (self.link_state == LinkState::Connected && !self.session_is_narrow_locked()))
             && (self.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                 || !self.retry_subframes.is_empty()
                 || self.streams.values().any(|s| !s.tx_buf.is_empty()))
@@ -2617,6 +2644,7 @@ impl OpenHFLinkEngine {
                 return;
             }
             if let Some(peer) = st.peer_addr.clone() {
+                let was_connected = st.link_state == LinkState::Connected;
                 st.purge_session_control_tx_locked();
                 st.link_state = LinkState::Disconnecting;
                 if st.session_id != 0 {
@@ -2637,7 +2665,17 @@ impl OpenHFLinkEngine {
                 )];
                 let ctrl_g = st.control_gear;
                 let c_hz = st.session_carrier_hz;
-                let id = st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, false, false, dial_hz);
+                // When tearing down a live Connected session, transmit DISCONNECT immediately
+                // (bypassing passive passband BUSY, waiting only for any active OHF burst);
+                // when canceling an unestablished Connecting attempt, keep LBT BUSY active.
+                let id = st.queue_control_tx_with_reply_locked(
+                    frame,
+                    ctrl_g,
+                    c_hz,
+                    was_connected,
+                    false,
+                    dial_hz,
+                );
                 if let Some(item) = st.pending_control_tx.iter_mut().find(|c| c.id == id) {
                     item.ends_disconnect = true;
                 }
@@ -4573,6 +4611,33 @@ impl EngineCore {
         }
     }
 
+    /// An incoming Open-HF burst overlapping *our* session band (#62). A burst from another QSO on a
+    /// different narrow slot of the same passband must not hold our SACKs, teardown, or DATA.
+    fn session_burst_active_locked(&self, st: &EngineState) -> bool {
+        self.backend
+            .is_burst_active_near(st.session_carrier_hz, st.session_is_narrow_locked())
+    }
+
+    fn session_burst_active(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        self.session_burst_active_locked(&st)
+    }
+
+    /// Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY (mostly other
+    /// slots) and defers only to a burst on its own slot; a Wide session occupies the whole passband,
+    /// so any BUSY is in-band and it keeps full listen-before-talk.
+    fn connected_data_held(&self) -> bool {
+        let (narrow, burst) = {
+            let st = self.state.lock().unwrap();
+            (st.session_is_narrow_locked(), self.session_burst_active_locked(&st))
+        };
+        if narrow {
+            burst
+        } else {
+            self.is_tx_held()
+        }
+    }
+
     fn trace(&self, msg: &str) {
         let cb = self.callbacks.lock().unwrap().on_trace.clone();
         if let Some(f) = cb {
@@ -5184,7 +5249,7 @@ impl EngineCore {
                     cur_ignore,
                     timeout,
                     tx_hold,
-                    false,
+                    None,
                 ) {
                     drops.push((DroppedItem::Datagram(item), drop_st, reason));
                 } else {
@@ -5235,7 +5300,7 @@ impl EngineCore {
                     cur_ignore,
                     timeout,
                     tx_hold,
-                    false,
+                    None,
                 ) {
                     drops.push((DroppedItem::Beacon(item), drop_st, reason));
                 } else {
@@ -5248,7 +5313,13 @@ impl EngineCore {
             let mut keep_c = Vec::new();
             let ctrls = std::mem::take(&mut st.pending_control_tx);
             for mut item in ctrls {
-                let item_blocked = tx_hold || (busy_held && !item.session_bound);
+                let item_blocked = tx_hold
+                    || if item.session_bound {
+                        self.backend
+                            .is_burst_active_near(item.carrier_hz, item.gear_id.is_narrow())
+                    } else {
+                        busy_held
+                    };
                 if item.ctx_dial_hz.is_none() && dial.is_some() && item.held_since.is_none() {
                     item.ctx_dial_hz = dial;
                 }
@@ -5264,7 +5335,13 @@ impl EngineCore {
                     item.ctx_narrow = cur_narrow;
                     st.tx_event_seq += 1;
                 }
-                let is_disc = item.frame.ftype == FrameType::Disconnect || item.ends_disconnect;
+                let max_hold = if item.ends_disconnect {
+                    Some(DISCONNECT_MAX_HOLD_SEC)
+                } else if item.frame.ftype == FrameType::Disconnect {
+                    Some(STALE_DISCONNECT_MAX_HOLD_SEC)
+                } else {
+                    None
+                };
                 if let Some((drop_st, reason)) = check_drop_condition(
                     now,
                     item.held_since,
@@ -5276,7 +5353,7 @@ impl EngineCore {
                     cur_ignore,
                     timeout,
                     tx_hold,
-                    is_disc,
+                    max_hold,
                 ) {
                     drops.push((DroppedItem::Control(item), drop_st, reason));
                 } else {
@@ -6136,7 +6213,8 @@ impl EngineCore {
                     )];
                     let ctrl_g = st.control_gear;
                     let c_hz = st.session_carrier_hz;
-                    let id = st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, false, false, dial_hz);
+                    let s_bound = st.link_state == LinkState::Connected;
+                    let id = st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, s_bound, false, dial_hz);
                     if let Some(item) = st.pending_control_tx.iter_mut().find(|c| c.id == id) {
                         item.is_periodic_id = true;
                     }
@@ -6150,7 +6228,15 @@ impl EngineCore {
             let st = self.state.lock().unwrap();
             st.pending_control_tx
                 .iter()
-                .find(|c| c.session_bound || !held_now)
+                .find(|c| {
+                    if c.session_bound {
+                        !self
+                            .backend
+                            .is_burst_active_near(c.carrier_hz, c.gear_id.is_narrow())
+                    } else {
+                        !held_now
+                    }
+                })
                 .cloned()
         };
         if let Some(ctrl_item) = ctrl_cand {
@@ -6196,7 +6282,12 @@ impl EngineCore {
                     };
                     if self.stopping.load(Ordering::SeqCst)
                         || st.tx_hold
-                        || (!session_bound && h)
+                        || if session_bound {
+                            self.backend
+                                .is_burst_active_near(c_hz, g.is_narrow())
+                        } else {
+                            h
+                        }
                     {
                         hog.store(true, Ordering::SeqCst);
                         return false;
@@ -6264,7 +6355,7 @@ impl EngineCore {
                             st.active_called_addr = None;
                             st.connect_originator.clear();
                             st.session_carrier_hz = USB_CARRIER_HZ as f64;
-                            st.queue_cw_id_locked(now_disc, "disconnect", "", 0.0, 15.0);
+                            st.queue_cw_id_locked(now_disc, "disconnect", "", 0.0, DISCONNECT_MAX_HOLD_SEC);
                             // Hold Disconnecting until the EOT CW ID completes so shared-radio hosts
                             // (e.g. linbpq) do not see DISCONNECTED while PTT is still about to key.
                             (false, op)
@@ -6289,7 +6380,7 @@ impl EngineCore {
         // 3a. Drain queued audio CW ID
         let (cw_job, cw_expired_emit, cw_expired_old_p): (Option<PendingCwId>, bool, Option<String>) = {
             let now_cw = self.clock.now();
-            let held_cw = self.is_tx_held();
+            let burst_cw = self.session_burst_active();
             let mut st = self.state.lock().unwrap();
             if let Some(cw) = st.pending_cw_id.clone() {
                 if now_cw > cw.expires {
@@ -6300,7 +6391,7 @@ impl EngineCore {
                     } else {
                         (None, false, None)
                     }
-                } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !held_cw) {
+                } else if now_cw >= cw.not_before && (cw.reason != "peer_disconnect" || !burst_cw) {
                     st.pending_cw_id = None;
                     (Some(cw), false, None)
                 } else {
@@ -6345,15 +6436,22 @@ impl EngineCore {
         {
             let now = self.clock.now();
             let held_now = self.is_tx_held();
-            let dial_eot = self.backend.cached_dial_freq_hz();
-            let mut watchdog_fired: Option<(String, f64, Option<String>)> = None;
+            let conn_held_now = self.connected_data_held();
+            let mut watchdog_fired: Option<(String, f64, Option<String>, bool)> = None;
             {
                 let mut st = self.state.lock().unwrap();
                 let wants_tx = matches!(st.link_state, LinkState::Connecting | LinkState::Connected)
                     && (st.in_flight.as_ref().is_some_and(|inf| !inf.is_probe)
                         || !st.retry_subframes.is_empty()
                         || st.streams.values().any(|s| !s.tx_buf.is_empty()));
-                if wants_tx && held_now {
+                // VARA HF / PACTOR LBT semantics: Connecting defers to full passband BUSY, while an
+                // already-Connected narrow link only defers to a burst on its own slot (#62).
+                let data_held_now = if st.link_state == LinkState::Connected {
+                    conn_held_now
+                } else {
+                    held_now
+                };
+                if wants_tx && data_held_now {
                     let since = *st.busy_tx_wait_since.get_or_insert(now);
                     let busy_dead_sec = (st.max_link_timeouts as f64 * st.ack_timeout_sec * 2.0)
                         .max(st.ack_timeout_sec * 3.0);
@@ -6364,15 +6462,18 @@ impl EngineCore {
                             .as_ref()
                             .map(CallsignAddress::format_call)
                             .unwrap_or_else(|| "peer".to_owned());
-                        let old_p = st.end_session_after_eot_locked(now, 0.0, dial_eot);
+                        // Channel has been continuously occupied for busy_dead_sec — drop cleanly
+                        // to IDLE without queuing a delayed EOT ID_FRAME onto a busy frequency.
+                        let eot_skipped = st.eot_id_owed_locked();
+                        let old_p = st.finish_disconnect_to_idle_locked();
                         st.last_disconnect_reason = "timeout".to_owned();
-                        watchdog_fired = Some((peer_s, elapsed, old_p));
+                        watchdog_fired = Some((peer_s, elapsed, old_p, eot_skipped));
                     }
                 } else {
                     st.busy_tx_wait_since = None;
                 }
             }
-            if let Some((peer_s, elapsed, old_p)) = watchdog_fired {
+            if let Some((peer_s, elapsed, old_p, eot_skipped)) = watchdog_fired {
                 if let Some(old_cs) = old_p {
                     self.phy.lock().unwrap().clear_peer_entries(&old_cs);
                 }
@@ -6383,24 +6484,34 @@ impl EngineCore {
                     let mut m = JsonMap::new();
                     m.insert("peer".to_owned(), json!(peer_s));
                     m.insert("silent_sec".to_owned(), json!(round2(elapsed)));
+                    m.insert("eot_id_skipped".to_owned(), json!(eot_skipped));
                     logger.log_event("dead_peer_busy_timeout", m);
+                }
+                if eot_skipped {
+                    // § 97.119 audit trail: the owed end-of-communication ID is deliberately not sent
+                    // onto a channel that has been occupied for the whole hold (#62).
+                    self.trace(&format!(
+                        "[ID] EOT station ID skipped: channel occupied {elapsed:.0} s (dead_peer_busy_timeout)"
+                    ));
                 }
                 self.emit_state();
                 return;
             }
         }
 
-        // Listen-Before-Talk (LBT) + CSMA/CA deferral tracking
-        if self.is_tx_held() {
+        // Listen-Before-Talk (LBT) + CSMA/CA deferral tracking for connectionless traffic (auto-relays,
+        // datagrams, beacons) and outbound CONNECT setup. Connected narrow-session DATA below bypasses passive
+        // passband BUSY (VARA HF / PACTOR semantics) and defers only to a burst on its own slot (#62).
+        let lbt_held = self.is_tx_held();
+        if lbt_held {
             let mut st = self.state.lock().unwrap();
             if !st.pending_dgrams_tx.is_empty() {
                 st.mac.note_deferred();
             }
-            return;
         }
 
         // 3c. Promote any matured attended-only 1-hop auto-relays into pending_dgrams_tx
-        {
+        if !lbt_held {
             let now = self.clock.now();
             let matured: Vec<LastRelayableMsg> = {
                 let mut st = self.state.lock().unwrap();
@@ -6502,7 +6613,9 @@ impl EngineCore {
         }
 
         // 4. Drain connectionless FEC-only datagrams (gated by Virtual Carrier Sense NAV + CSMA/CA)
-        let dgram_cand = {
+        let dgram_cand = if lbt_held {
+            None
+        } else {
             let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
             if st.in_flight.is_none() {
@@ -6679,7 +6792,9 @@ impl EngineCore {
         }
 
         // 4b. Drain queued or scheduled periodic micro-beacons
-        let (beacon_cand, queued_beacon) = {
+        let (beacon_cand, queued_beacon) = if lbt_held {
+            (None, false)
+        } else {
             let now = self.clock.now();
             let mut st = self.state.lock().unwrap();
             if st.in_flight.is_none() && !st.pending_beacons_tx.is_empty() {
@@ -6867,7 +6982,21 @@ impl EngineCore {
             return;
         }
 
-        // 5. Schedule next reliable DATA / DATA_BURST or retransmit/timeout active in-flight frame
+        // 5. Schedule next reliable DATA / DATA_BURST or retransmit/timeout active in-flight frame.
+        // VARA HF / PACTOR LBT semantics: outbound CONNECT obeys full passband BUSY (`lbt_held`),
+        // whereas an already-Connected narrow ARQ link only defers to a burst on its own slot; a Wide
+        // session fills the passband, so it keeps full LBT (`connected_data_held`, #62).
+        {
+            let connected = self.state.lock().unwrap().link_state == LinkState::Connected;
+            let in_flight_held = if connected {
+                self.connected_data_held()
+            } else {
+                lbt_held
+            };
+            if in_flight_held {
+                return;
+            }
+        }
         struct ScheduledTx {
             wire_bytes: Vec<u8>,
             gear_id: GearId,
@@ -10159,7 +10288,7 @@ fn check_drop_condition(
     cur_ignore: bool,
     timeout: f64,
     tx_hold: bool,
-    is_disconnect: bool,
+    max_hold_sec: Option<f64>,
 ) -> Option<(&'static str, String)> {
     if let Some(since) = held_since {
         let held = now.saturating_duration_since(since).as_secs_f64();
@@ -10171,11 +10300,13 @@ fn check_drop_condition(
             };
             return Some(("expired", reason));
         }
-        if is_disconnect && held >= DISCONNECT_MAX_HOLD_SEC {
-            return Some((
-                "expired",
-                format!("DISCONNECT held {DISCONNECT_MAX_HOLD_SEC:.0} s; session closed locally"),
-            ));
+        if let Some(cap) = max_hold_sec {
+            if held >= cap {
+                return Some((
+                    "expired",
+                    format!("DISCONNECT held {cap:.0} s; session closed locally"),
+                ));
+            }
         }
     }
     if let (Some(c_dial), Some(cur_dial)) = (ctx_dial_hz, dial) {
@@ -10502,9 +10633,11 @@ mod tests {
     #[test]
     fn disconnect_held_by_busy_expires_at_max_hold_even_when_auto_expire_disabled() {
         let (eng, rig) = make_engine("NT7S", false);
+        // 1. Connecting disconnect stays LBT-gated and expires at DISCONNECT_MAX_HOLD_SEC (5 s)
+        //    even when tx_expire_sec = 0.
         {
             let mut st = eng.core.state.lock().unwrap();
-            st.link_state = LinkState::Connected;
+            st.link_state = LinkState::Connecting;
             st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
             st.session_id = 0x1234;
             st.tx_expire_sec = 0.0; // auto-expire OFF
@@ -10513,12 +10646,37 @@ mod tests {
         eng.disconnect();
         assert_eq!(eng.link_state(), LinkState::Disconnecting);
 
-        // First service stamps held_since; backdate it past DISCONNECT_MAX_HOLD_SEC (30 s)
+        // First service stamps held_since; backdate it past DISCONNECT_MAX_HOLD_SEC (5 s)
         let now_test = eng.core.clock.now();
         eng.core.service_tx_queue(now_test, true);
         {
             let mut st = eng.core.state.lock().unwrap();
             assert_eq!(st.pending_control_tx.len(), 1);
+            assert!(!st.pending_control_tx[0].session_bound);
+            st.pending_control_tx[0].held_since =
+                Some(now_test - Duration::from_secs_f64(DISCONNECT_MAX_HOLD_SEC + 1.0));
+        }
+        eng.core.service_tx_queue(now_test, true);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
+
+        // 2. Connected disconnect is session-bound (bypasses passive passband BUSY) but if held
+        //    by an active incoming OHF burst, it still expires at DISCONNECT_MAX_HOLD_SEC.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("W7AW").unwrap());
+            st.session_id = 0x5678;
+            st.tx_expire_sec = 0.0;
+        }
+        rig.set_burst_active(true);
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.core.service_tx_queue(now_test, true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(st.pending_control_tx.len(), 1);
+            assert!(st.pending_control_tx[0].session_bound);
             st.pending_control_tx[0].held_since =
                 Some(now_test - Duration::from_secs_f64(DISCONNECT_MAX_HOLD_SEC + 1.0));
         }
@@ -11837,6 +11995,290 @@ mod tests {
             eng.core.state.lock().unwrap().pending_control_tx.len(),
             1,
             "rejected unattended inbound CONNECT must not destroy queued EOT ID_FRAME"
+        );
+    }
+
+    #[test]
+    fn connected_session_bypasses_passive_busy_and_dead_peer_busy_skips_delayed_eot_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        cfg.ack_timeout_sec = 6.0;
+        cfg.max_link_timeouts = 3;
+        // KG9NI's #62 contacts were 500 Hz narrow sessions (N1 control gear).
+        cfg.narrow_only = true;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig.clone(), None, None, clock.clone()).unwrap();
+
+        // 1. VARA HF / PACTOR semantics: while Connected, passive passband BUSY (not an active
+        //    incoming OHF burst) must NOT block outbound DATA or trigger dead_peer_busy_timeout.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_carrier_hz = 1_700.0;
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x1111;
+            st.last_peer_rx_mono = Some(clock.now());
+        }
+        eng.open_stream(1, "winlink-b2f", false, false, 0);
+        eng.send_stream_data(1, b"73 de KG9NI\r", false, None, Some(false)).unwrap();
+
+        rig.set_busy(true);
+        rig.set_burst_active(false);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "Connected DATA must transmit despite passive passband BUSY"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().busy_tx_wait_since.is_none(),
+            "passive passband BUSY must not arm dead_peer_busy_timeout while Connected"
+        );
+
+        // 2. While Connected, an active incoming OHF burst MUST still defer outbound DATA.
+        eng.send_stream_data(1, b"more", false, None, Some(false)).unwrap();
+        rig.set_burst_active(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.in_flight = None;
+        }
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "Connected DATA must defer while an active incoming OHF burst is in progress"
+        );
+
+        // 3. When dead_peer_busy_timeout fires (e.g. burst_active stays jammed for busy_dead_sec),
+        //    drop straight to IDLE with ZERO delayed EOT ID_FRAME or CW ID.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        clock.advance(Duration::from_secs(37));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            eng.link_state(),
+            LinkState::Idle,
+            "dead_peer_busy_timeout must drop straight to IDLE without lingering in Disconnecting"
+        );
+        assert!(
+            eng.core.state.lock().unwrap().pending_control_tx.is_empty(),
+            "dead_peer_busy_timeout must not queue a delayed EOT ID_FRAME onto a busy channel"
+        );
+        assert!(eng.core.state.lock().unwrap().pending_cw_id.is_none());
+        assert_eq!(rig.tx_burst_count(), 1, "dead_peer_busy_timeout must not transmit");
+
+        // 4. Outbound CONNECT (not yet Connected) and connectionless DGRAM MUST still obey full LBT BUSY.
+        rig.set_burst_active(false);
+        rig.set_busy(true);
+        eng.connect("K5DAT-7", None, None).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "Connecting (outbound CONNECT) must still obey full passband BUSY"
+        );
+        assert!(eng.core.state.lock().unwrap().busy_tx_wait_since.is_some());
+        // If CONNECT stays blocked for busy_dead_sec, dead_peer_busy_timeout drops straight to IDLE.
+        clock.advance(Duration::from_secs(37));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
+
+        // 5. Clean end-of-contact teardown (local disconnect() and remote handle_disconnect())
+        //    must send DISCONNECT / EOT ID_FRAME immediately even when passive passband BUSY is ON.
+        let tx_before = rig.tx_burst_count();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x2222;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        eng.disconnect();
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            tx_before + 1,
+            "Connected disconnect() must transmit DISCONNECT immediately despite passive BUSY"
+        );
+        assert_eq!(eng.link_state(), LinkState::Idle);
+
+        let tx_before_eot = rig.tx_burst_count();
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x3333;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        let mut peer_disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        peer_disc.session_id = 0x3333;
+        eng.core.handle_disconnect(&peer_disc);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            tx_before_eot + 1,
+            "Remote DISCONNECT EOT ID_FRAME must transmit immediately despite passive BUSY"
+        );
+        assert_eq!(eng.link_state(), LinkState::Idle);
+    }
+
+    #[test]
+    fn connected_session_defers_only_to_bursts_on_its_own_slot_issue_62() {
+        fn connected_engine(
+            narrow: bool,
+        ) -> (Arc<crate::clock::SimClock>, Arc<crate::backend::SimRigBackend>, OpenHFLinkEngine) {
+            let clock = Arc::new(crate::clock::SimClock::new());
+            let hub = SimChannelHub::new();
+            let rig = hub.attach("KG9NI-1");
+            let mut cfg = EngineConfig::new("KG9NI-1");
+            cfg.cw_id_enabled = false;
+            cfg.ack_timeout_sec = 6.0;
+            cfg.max_link_timeouts = 3;
+            cfg.narrow_only = narrow;
+            let eng =
+                OpenHFLinkEngine::new_with_clock(cfg, rig.clone(), None, None, clock.clone()).unwrap();
+            {
+                let mut st = eng.core.state.lock().unwrap();
+                st.link_state = LinkState::Connected;
+                st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+                st.session_id = 0x4444;
+                st.session_carrier_hz = if narrow { 1_700.0 } else { USB_CARRIER_HZ as f64 };
+                st.last_peer_rx_mono = Some(clock.now());
+            }
+            eng.open_stream(1, "winlink-b2f", false, false, 0);
+            (clock, rig, eng)
+        }
+
+        // Narrow session on S3 (1700 Hz) while another QSO runs on S1 (600 Hz): our DATA, and the
+        // session-bound teardown DISCONNECT, must not wait for their bursts.
+        let (_clock, rig, eng) = connected_engine(true);
+        rig.set_burst_span(Some((600.0, true)));
+        eng.send_stream_data(1, b"73 de KG9NI\r", false, None, Some(false)).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 1, "a burst on another narrow slot must not hold our DATA");
+        assert!(
+            eng.core.state.lock().unwrap().busy_tx_wait_since.is_none(),
+            "a burst on another slot must not arm dead_peer_busy_timeout"
+        );
+        eng.core.state.lock().unwrap().in_flight = None;
+        eng.disconnect();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 2, "teardown DISCONNECT must not wait for another slot's burst");
+
+        // A burst on our own slot (with a little CFO) still holds DATA.
+        let (_clock, rig, eng) = connected_engine(true);
+        rig.set_burst_span(Some((1_710.0, true)));
+        eng.send_stream_data(1, b"more", false, None, Some(false)).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 0, "a burst on our own slot must hold DATA");
+        rig.set_burst_span(None);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 1);
+
+        // A Wide session fills the passband: passband BUSY is in-band, so DATA keeps full LBT,
+        // and a narrow burst anywhere in the passband overlaps it.
+        let (_clock, rig, eng) = connected_engine(false);
+        rig.set_busy(true);
+        eng.send_stream_data(1, b"wide", false, None, Some(false)).unwrap();
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 0, "Wide Connected DATA must still obey passband BUSY");
+        rig.set_busy(false);
+        rig.set_burst_span(Some((600.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 0, "a narrow burst inside a Wide session's band must hold it");
+        rig.set_burst_span(None);
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(rig.tx_burst_count(), 1);
+
+        // Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check
+        // burst overlap against its own 600 Hz slot, not the default 1500 Hz carrier.
+        let (clock, rig, eng) = connected_engine(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_carrier_hz = 600.0;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        let mut peer_disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        peer_disc.session_id = 0x4444;
+        eng.core.handle_disconnect(&peer_disc);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        // Burst on our actual 600 Hz slot holds the EOT ID_FRAME.
+        rig.set_burst_span(Some((600.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            0,
+            "a burst on our 600 Hz slot must hold the 600 Hz EOT ID"
+        );
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        // Burst on unrelated 1500 Hz slot must NOT hold the 600 Hz EOT ID_FRAME.
+        rig.set_burst_span(Some((1_500.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "a burst on 1500 Hz must not hold a 600 Hz EOT ID"
+        );
+        assert_eq!(eng.link_state(), LinkState::Idle);
+    }
+
+    #[test]
+    fn dead_peer_busy_timeout_traces_skipped_eot_id_issue_62() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("KG9NI-1");
+        let mut cfg = EngineConfig::new("KG9NI-1");
+        cfg.cw_id_enabled = false;
+        cfg.ack_timeout_sec = 6.0;
+        cfg.max_link_timeouts = 3;
+        cfg.narrow_only = true;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig.clone(), None, None, clock.clone()).unwrap();
+        let traces = Arc::new(Mutex::new(Vec::<String>::new()));
+        let t2 = Arc::clone(&traces);
+        eng.set_callbacks(EngineCallbacks {
+            on_trace: Some(Arc::new(move |m| t2.lock().unwrap().push(m))),
+            ..Default::default()
+        });
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5DAT-7").unwrap());
+            st.session_id = 0x5555;
+            st.session_carrier_hz = 1_700.0;
+            st.last_peer_rx_mono = Some(clock.now());
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        eng.open_stream(1, "winlink-b2f", false, false, 0);
+        eng.send_stream_data(1, b"x", false, None, Some(false)).unwrap();
+        rig.set_burst_span(Some((1_700.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        clock.advance(Duration::from_secs(37));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(eng.link_state(), LinkState::Idle);
+        assert!(
+            traces.lock().unwrap().iter().any(|m| m.contains("EOT station ID skipped")),
+            "skipping an owed EOT ID must leave a § 97.119 audit trace: {:?}",
+            traces.lock().unwrap()
         );
     }
 }

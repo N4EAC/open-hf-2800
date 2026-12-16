@@ -155,6 +155,21 @@ def parse_freq_input_hz(text: str) -> float:
     return float(hz)
 
 
+# Half occupied bandwidths used to tell a burst on our own session slot from one on another slot
+# (shared with Rust `backend.rs`, #62). Adjacent default narrow slots (550 Hz apart) never overlap.
+NARROW_BURST_HALF_BW_HZ = 250.0
+WIDE_BURST_HALF_BW_HZ = 1250.0
+
+
+def burst_overlaps_session(burst_hz: float, burst_narrow: bool, session_hz: float, session_narrow: bool) -> bool:
+    """True if a burst centered on `burst_hz` overlaps a session centered on `session_hz`."""
+
+    def half(narrow: bool) -> float:
+        return NARROW_BURST_HALF_BW_HZ if narrow else WIDE_BURST_HALF_BW_HZ
+
+    return abs(float(burst_hz) - float(session_hz)) < half(burst_narrow) + half(session_narrow)
+
+
 class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
@@ -325,6 +340,12 @@ class BaseRigBackend:
     def is_burst_active(self) -> bool:
         """True only while a burst of this protocol is arriving (still honored when the operator overrides BUSY)."""
         return False
+
+    def is_burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        """True if a burst overlapping a session on `carrier_hz` (narrow slot or Wide) is arriving (#62).
+
+        Backends that cannot tell where a burst sits fall back to `is_burst_active()` (conservative)."""
+        return self.is_burst_active()
 
     def is_channel_busy(self) -> bool:
         """True if mode-independent RF channel energy/tonal activity is detected in the SSB passband."""
@@ -1739,6 +1760,12 @@ class StreamingBurstDetector:
         if self.busy_detector is not None:
             self.busy_detector.clear_busy_hang()
 
+    def active_burst_spans(self) -> list[tuple[float, bool]]:
+        """`(center_hz, narrow)` of the burst being captured, if any (center includes acquired CFO)."""
+        if not self._active:
+            return []
+        return [(self.carrier_hz + float(self._active_cfo), bool(self._active_narrow))]
+
     def reset(self) -> None:
         """Clear rolling buffer (call when TX starts/stops so monitor audio never triggers RX)."""
         self._buf = np.zeros(0, dtype=np.float64)
@@ -2097,6 +2124,10 @@ class MultiSlotBurstDetector:
     def _active(self) -> bool:
         return any(d._active for d in self._detectors)
 
+    def active_burst_spans(self) -> list[tuple[float, bool]]:
+        """`(center_hz, narrow)` of every burst being captured (center includes acquired CFO), #62."""
+        return [span for d in list(self._detectors) for span in d.active_burst_spans()]
+
     @property
     def is_channel_busy(self) -> bool:
         return self.busy_detector.is_busy
@@ -2296,6 +2327,8 @@ class SimRigBackend(BaseRigBackend):
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue()
         self.forced_rx_active: bool = False
         self.forced_burst_active: bool = False
+        # Where the simulated burst sits as `(center_hz, narrow)`; None = unknown (overlaps every session).
+        self.forced_burst_span: tuple[float, bool] | None = None
         self.simulated_cat_freq_hz: float | None = None
         self.cw_id_count: int = 0
         self.last_cw_audio: np.ndarray | None = None
@@ -2313,6 +2346,14 @@ class SimRigBackend(BaseRigBackend):
 
     def is_burst_active(self) -> bool:
         return bool(self.forced_burst_active)
+
+    def is_burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        if not self.forced_burst_active:
+            return False
+        if self.forced_burst_span is None:
+            return True
+        hz, n = self.forced_burst_span
+        return burst_overlaps_session(hz, n, carrier_hz, narrow)
 
     def is_rx_active(self) -> bool:
         return bool(self.forced_rx_active or self.forced_burst_active)
@@ -3798,6 +3839,9 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
     def is_burst_active(self) -> bool:
         return bool(self._detector._active)
 
+    def is_burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        return any(burst_overlaps_session(hz, n, carrier_hz, narrow) for hz, n in self._detector.active_burst_spans())
+
     def is_rx_active(self) -> bool:
         return bool(self._detector._active or self._detector.is_channel_busy)
 
@@ -4661,6 +4705,9 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
 
     def is_burst_active(self) -> bool:
         return bool(self._detector._active)
+
+    def is_burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        return any(burst_overlaps_session(hz, n, carrier_hz, narrow) for hz, n in self._detector.active_burst_spans())
 
     def is_rx_active(self) -> bool:
         return bool(self._detector._active or self._detector.is_channel_busy)

@@ -169,6 +169,15 @@ pub trait L2RigBackend: Send + Sync {
         false
     }
 
+    /// True if an Open-HF burst is being captured whose occupied band overlaps a session on
+    /// `carrier_hz` (`narrow` = 500 Hz slot, else Wide). A Connected session defers only to these,
+    /// so a QSO on another narrow slot in the same passband never stalls it (#62). Backends that
+    /// cannot tell where a burst sits fall back to [`Self::is_burst_active`] (conservative).
+    fn is_burst_active_near(&self, carrier_hz: f64, narrow: bool) -> bool {
+        let _ = (carrier_hz, narrow);
+        self.is_burst_active()
+    }
+
     /// True while PTT/TX audio playback is actively keyed.
     fn is_tx_active(&self) -> bool {
         false
@@ -448,6 +457,7 @@ impl SimChannelHub {
             }),
             busy: AtomicBool::new(false),
             burst_active: AtomicBool::new(false),
+            burst_span: Mutex::new(None),
             tx_active: AtomicBool::new(false),
             tx_inhibit: AtomicBool::new(false),
             tx_stopped: AtomicBool::new(false),
@@ -529,6 +539,25 @@ struct SimRigState {
     tx_delay: Duration,
 }
 
+/// Half of the occupied bandwidth of a 500 Hz narrow burst/session.
+pub const NARROW_BURST_HALF_BW_HZ: f64 = 250.0;
+/// Half of the occupied bandwidth of a Wide burst/session (conservative: most of the passband).
+pub const WIDE_BURST_HALF_BW_HZ: f64 = 1_250.0;
+
+/// True if a burst centered on `burst_hz` overlaps a session centered on `session_hz`. Adjacent
+/// default narrow slots (550 Hz apart) do not overlap each other; a Wide burst or session overlaps
+/// every slot.
+pub fn burst_overlaps_session(burst_hz: f64, burst_narrow: bool, session_hz: f64, session_narrow: bool) -> bool {
+    let half = |narrow: bool| {
+        if narrow {
+            NARROW_BURST_HALF_BW_HZ
+        } else {
+            WIDE_BURST_HALF_BW_HZ
+        }
+    };
+    (burst_hz - session_hz).abs() < half(burst_narrow) + half(session_narrow)
+}
+
 /// Deterministic in-memory `L2RigBackend` attached to a `SimChannelHub`.
 pub struct SimRigBackend {
     pub name: String,
@@ -537,6 +566,8 @@ pub struct SimRigBackend {
     state: Mutex<SimRigState>,
     busy: AtomicBool,
     burst_active: AtomicBool,
+    /// Where the simulated burst sits (`(center_hz, narrow)`); `None` = unknown, overlaps every session.
+    burst_span: Mutex<Option<(f64, bool)>>,
     tx_active: AtomicBool,
     tx_inhibit: AtomicBool,
     tx_stopped: AtomicBool,
@@ -548,7 +579,14 @@ impl SimRigBackend {
         self.busy.store(busy, Ordering::SeqCst);
     }
 
+    /// Simulate an incoming burst at a known frequency (`None` clears it).
+    pub fn set_burst_span(&self, span: Option<(f64, bool)>) {
+        *self.burst_span.lock().unwrap() = span;
+        self.burst_active.store(span.is_some(), Ordering::SeqCst);
+    }
+
     pub fn set_burst_active(&self, active: bool) {
+        *self.burst_span.lock().unwrap() = None;
         self.burst_active.store(active, Ordering::SeqCst);
     }
 
@@ -717,6 +755,16 @@ impl L2RigBackend for SimRigBackend {
 
     fn is_burst_active(&self) -> bool {
         self.burst_active.load(Ordering::SeqCst)
+    }
+
+    fn is_burst_active_near(&self, carrier_hz: f64, narrow: bool) -> bool {
+        if !self.burst_active.load(Ordering::SeqCst) {
+            return false;
+        }
+        match *self.burst_span.lock().unwrap() {
+            Some((hz, n)) => burst_overlaps_session(hz, n, carrier_hz, narrow),
+            None => true,
+        }
     }
 
     fn is_tx_active(&self) -> bool {

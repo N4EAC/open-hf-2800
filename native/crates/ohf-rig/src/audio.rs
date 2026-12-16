@@ -22,8 +22,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Host, SampleFormat, SampleRate, Stream, StreamConfig};
 use num_complex::Complex64;
 use ohf_l2::{
-    BusyLevelsSnapshot, BusySensitivitySettings, CatStatusSnapshot, ContinuousTxResult,
-    L2RigBackend, RxBurstPacket, RxHealthSnapshot,
+    burst_overlaps_session, BusyLevelsSnapshot, BusySensitivitySettings, CatStatusSnapshot,
+    ContinuousTxResult, L2RigBackend, RxBurstPacket, RxHealthSnapshot,
 };
 use ohf_phy::filters::{bessel_i0, sinc_norm};
 use ohf_proto::{AudioDeviceInfo, AUDIO_FS_HZ, USB_CARRIER_HZ};
@@ -1319,6 +1319,8 @@ pub struct SoundcardRigBackend {
     detector: Arc<Mutex<MultiSlotBurstDetector>>,
     channel_busy_flag: Arc<AtomicBool>,
     burst_active_flag: Arc<AtomicBool>,
+    /// `(center_hz, narrow)` of each burst being captured, published with `burst_active_flag` (#62).
+    burst_spans: Arc<Mutex<Vec<(f64, bool)>>>,
 
     rx_q: Arc<RxBurstQueue>,
     raw_rx_depth: Arc<AtomicUsize>,
@@ -1382,6 +1384,7 @@ impl SoundcardRigBackend {
         )));
         let channel_busy_flag = Arc::new(AtomicBool::new(false));
         let burst_active_flag = Arc::new(AtomicBool::new(false));
+        let burst_spans = Arc::new(Mutex::new(Vec::<(f64, bool)>::new()));
 
         let rx_q = Arc::new(RxBurstQueue::new());
         let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<f64>>(RX_QUEUE_CAPACITY);
@@ -1706,6 +1709,7 @@ impl SoundcardRigBackend {
         let det_w = Arc::clone(&detector);
         let busy_w = Arc::clone(&channel_busy_flag);
         let burst_w = Arc::clone(&burst_active_flag);
+        let spans_w = Arc::clone(&burst_spans);
         let rx_q_w = Arc::clone(&rx_q);
         let depth_w = Arc::clone(&raw_rx_depth);
         let health_w = Arc::clone(&rx_health);
@@ -1733,6 +1737,7 @@ impl SoundcardRigBackend {
                         d.reset();
                         busy_w.store(false, Ordering::Relaxed);
                         burst_w.store(false, Ordering::Relaxed);
+                        spans_w.lock().unwrap().clear();
                         continue;
                     }
                     let depth = depth_w.load(Ordering::Relaxed);
@@ -1741,6 +1746,7 @@ impl SoundcardRigBackend {
                         let mut d = det_w.lock().unwrap();
                         let out = d.push(&blk, shed);
                         busy_w.store(d.is_channel_busy(), Ordering::Relaxed);
+                        *spans_w.lock().unwrap() = d.active_burst_spans();
                         burst_w.store(d.is_burst_active(), Ordering::Relaxed);
                         out
                     };
@@ -1780,6 +1786,7 @@ impl SoundcardRigBackend {
             detector,
             channel_busy_flag,
             burst_active_flag,
+            burst_spans,
             rx_q,
             raw_rx_depth,
             rx_health,
@@ -2132,6 +2139,18 @@ impl L2RigBackend for SoundcardRigBackend {
 
     fn is_burst_active(&self) -> bool {
         self.burst_active_flag.load(Ordering::Relaxed)
+    }
+
+    fn is_burst_active_near(&self, carrier_hz: f64, narrow: bool) -> bool {
+        if !self.burst_active_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        let spans = self.burst_spans.lock().unwrap();
+        // Flag set but no span published yet: unknown position, so treat it as overlapping.
+        spans.is_empty()
+            || spans
+                .iter()
+                .any(|&(hz, n)| burst_overlaps_session(hz, n, carrier_hz, narrow))
     }
 
     fn is_tx_active(&self) -> bool {

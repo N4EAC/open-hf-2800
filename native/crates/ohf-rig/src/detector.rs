@@ -646,6 +646,16 @@ impl MultiSlotBurstDetector {
         self.detectors.iter().any(|d| d.is_active())
     }
 
+    /// `(center_hz, narrow)` of every burst currently being captured (center includes acquired CFO),
+    /// so the engine can tell a burst on its own session slot from one on another slot (#62).
+    pub fn active_burst_spans(&self) -> Vec<(f64, bool)> {
+        self.detectors
+            .iter()
+            .filter(|d| d.is_active())
+            .map(|d| (d.carrier_hz + d.active_cfo, d.active_narrow))
+            .collect()
+    }
+
     pub fn is_channel_busy(&self) -> bool {
         self.busy_detector.is_busy()
     }
