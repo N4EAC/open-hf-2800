@@ -89,7 +89,7 @@ The `*` marks the 4 scenarios included in `--suite fast` (at half payload size f
 | B2 | `severe_storm_80m_qrn` | OHF2800 | Disturbed +18 dB + Severe Storm QRN ($A=0.01, \gamma=0.01$) | Heavy 80m/160m thunderstorm static crashes & blanker resilience |
 | B3 | `longpath_echo_5ms` | OHF2800 | 2-tap 5.0 ms echo (0.8 Hz Doppler), +20 dB PEP | Exceeds wide 2400-baud `l_post=11` (4.58 ms) equalizer span; tests `G0` hold |
 | B4 | `weak_500hz_pota_qrp` | OHF500 | 500 Hz Moderate +5 dB PEP (-1.3 dB RX SNR) | Weak-signal POTA/SOTA 30m `N1 ↔ G0` survival floor |
-| B5 | `lbt_qrm_busy_hold` | OHF2800 | Moderate +20 dB + 15 s external QRM window (`t=10..25 s`) | LBT channel-busy hold recovery & Gap 3D attribution |
+| B5 | `lbt_qrm_busy_hold` | OHF2800 | Moderate +20 dB Wide session + 15 s external QRM window (`t=10..25 s`) | LBT channel-busy hold recovery & Gap 3D attribution (Wide sessions keep passband LBT while Connected; narrow sessions defer only to bursts on their own slot, #62) |
 | B6 | `part97_cw_id_compliance` | OHF2800 | Moderate +20 dB, `cw_id_enabled=true` (35 s interval) | Quantifies § 97.119 periodic + EOT CW station ID air-time tax |
 | B7 | `bidirectional_chat_during_file` | OHF2800 | Moderate +20 dB, A→B 8 KB file + 3 B→A urgent chats | Stream multiplexing, urgent preemption, and bidirectional SACK telemetry |
 | B8 | `awgn_g7_34db` | OHF2800 | AWGN +34 dB PEP, Tier 1 Class AB (+26.7 dB RX SNR) | Exercises top-gear `G6`/`G7` ramp & steady-state raw incompressible ceiling |

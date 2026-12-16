@@ -877,14 +877,30 @@ def test_disconnect_held_by_busy_is_bounded_even_without_auto_expire() -> None:
     from open_hf_l2.callsign import CallsignAddress
 
     eng, _ = _engine()  # tx_expire_sec = 0 (never)
+    # 1. Connecting disconnect stays LBT-gated and expires at DISCONNECT_MAX_HOLD_SEC (5 s)
     eng.peer_addr = CallsignAddress.parse("K5PO")
-    eng.state = "CONNECTED"
+    eng.state = "CONNECTING"
     eng.disconnect()
     assert eng.state == "DISCONNECTING"
+    assert eng._pending_control_tx[0].session_bound is False
     eng._service_tx_queue(0.0, busy_held=True)
     eng._service_tx_queue(le.DISCONNECT_MAX_HOLD_SEC - 1.0, busy_held=True)
     assert eng.state == "DISCONNECTING" and len(eng._pending_control_tx) == 1
     eng._service_tx_queue(le.DISCONNECT_MAX_HOLD_SEC + 0.5, busy_held=True)
+    assert eng.state == "IDLE" and eng._pending_control_tx == []
+
+    # 2. Connected disconnect is session_bound (bypasses passive passband BUSY) but if held by
+    #    an active incoming OHF burst, it still expires at DISCONNECT_MAX_HOLD_SEC.
+    eng.peer_addr = CallsignAddress.parse("K5PO")
+    eng.state = "CONNECTED"
+    eng.backend.forced_burst_active = True
+    eng.disconnect()
+    assert eng.state == "DISCONNECTING"
+    assert eng._pending_control_tx[0].session_bound is True
+    eng._service_tx_queue(10.0, busy_held=True)
+    eng._service_tx_queue(10.0 + le.DISCONNECT_MAX_HOLD_SEC - 1.0, busy_held=True)
+    assert eng.state == "DISCONNECTING" and len(eng._pending_control_tx) == 1
+    eng._service_tx_queue(10.0 + le.DISCONNECT_MAX_HOLD_SEC + 0.5, busy_held=True)
     assert eng.state == "IDLE" and eng._pending_control_tx == []
 
 
