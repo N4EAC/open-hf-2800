@@ -18,7 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ohf_l2::engine::NARROW_SNR_OFFSET_DB;
 use ohf_proto::amateur_band_for_freq_hz;
-use serde_json::Value as JsonValue;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+
+/// Optional structured telemetry callback receiving `kind = "pskreporter"` JSONL field maps.
+pub type PskEventSink = Arc<dyn Fn(JsonMap<String, JsonValue>) + Send + Sync>;
+
+/// Cap on per-flush callsign list recorded in `pskreporter` JSONL telemetry events.
+const MAX_LOGGED_FLUSH_CALLS: usize = 32;
 
 pub use ohf_proto::pskreporter::{
     extract_base_call, is_valid_callsign, normalize_grid, normalized_station_callsign,
@@ -862,11 +868,18 @@ pub fn format_flush_log(host: &str, port: u16, spots_sent: usize) -> String {
     }
 }
 
+fn emit_psk_event(sink: Option<&PskEventSink>, fields: JsonMap<String, JsonValue>) {
+    if let Some(cb) = sink {
+        cb(fields);
+    }
+}
+
 struct FlushCtx<'a> {
     encoder: &'a mut SessionEncoder,
     deduper: &'a mut SpotDeduper,
     transport: &'a mut dyn DatagramTransport,
     last_err_log: &'a mut Option<Instant>,
+    event_sink: Option<&'a PskEventSink>,
 }
 
 /// Send the pending batch (plus receiver record) in up to `MAX_OVERFLOW_PACKETS_PER_FLUSH`
@@ -886,6 +899,7 @@ fn flush_pending(
     ctx.deduper.prune_stale_pending(started_at.elapsed());
     let mut sent_datagrams = 0usize;
     let mut sent_spots = 0usize;
+    let mut sent_calls: Vec<String> = Vec::new();
     for packet_idx in 0..MAX_OVERFLOW_PACKETS_PER_FLUSH {
         if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
             break;
@@ -912,7 +926,14 @@ fn flush_pending(
                     let sent_meta: Vec<(DedupeKey, u64, String)> = snapshot
                         [..prepared.reports_included]
                         .iter()
-                        .map(|(k, r)| (k.clone(), r.freq_hz, r.mode.clone()))
+                        .map(|(k, r)| {
+                            if sent_calls.len() < MAX_LOGGED_FLUSH_CALLS
+                                && !sent_calls.contains(&r.callsign)
+                            {
+                                sent_calls.push(r.callsign.clone());
+                            }
+                            (k.clone(), r.freq_hz, r.mode.clone())
+                        })
                         .collect();
                     ctx.deduper.mark_sent(&sent_meta, now_mono);
                 }
@@ -926,6 +947,12 @@ fn flush_pending(
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
                 if should_log {
                     eprintln!("[ohf-modemd] PSKReporter send to {host}:{port} failed: {e}");
+                    let mut m = JsonMap::new();
+                    m.insert("status".into(), json!("send_error"));
+                    m.insert("host".into(), json!(host));
+                    m.insert("port".into(), json!(port));
+                    m.insert("error".into(), json!(e.to_string()));
+                    emit_psk_event(ctx.event_sink, m);
                     *ctx.last_err_log = Some(Instant::now());
                 }
                 break;
@@ -934,6 +961,17 @@ fn flush_pending(
     }
     if sent_datagrams > 0 {
         eprintln!("{}", format_flush_log(host, port, sent_spots));
+        let mut m = JsonMap::new();
+        m.insert("status".into(), json!("flushed"));
+        m.insert("host".into(), json!(host));
+        m.insert("port".into(), json!(port));
+        m.insert("spots_sent".into(), json!(sent_spots));
+        m.insert("datagrams_sent".into(), json!(sent_datagrams));
+        m.insert("receiver_only".into(), json!(sent_spots == 0));
+        if !sent_calls.is_empty() {
+            m.insert("spot_calls".into(), json!(sent_calls));
+        }
+        emit_psk_event(ctx.event_sink, m);
     }
 }
 
@@ -952,19 +990,50 @@ impl PskReporter {
     /// Start the PSKReporter worker thread if `cfg.enabled` is true.
     /// Returns `None` immediately without opening any socket or spawning any thread
     /// when `cfg.enabled` is `false`.
+    #[allow(dead_code)]
     pub fn start(cfg: PskReporterConfig) -> Option<Self> {
-        Self::start_with_transport(
+        Self::start_with_event_sink(cfg, None)
+    }
+
+    /// Start the PSKReporter worker thread with an optional structured telemetry sink
+    /// (for writing `kind = "pskreporter"` events into `FieldTrialLogger`).
+    pub fn start_with_event_sink(
+        cfg: PskReporterConfig,
+        event_sink: Option<PskEventSink>,
+    ) -> Option<Self> {
+        Self::start_with_transport_and_sink(
             cfg,
             SEND_INTERVAL_BASE,
             SEND_JITTER_MAX_SECS,
+            event_sink,
             || UdpTransport::bind().map(|u| Box::new(u) as Box<dyn DatagramTransport>),
         )
     }
 
+    #[cfg(test)]
     fn start_with_transport<F>(
         cfg: PskReporterConfig,
         send_interval_base: Duration,
         jitter_max_secs: u64,
+        transport_factory: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce() -> io::Result<Box<dyn DatagramTransport>> + Send + 'static,
+    {
+        Self::start_with_transport_and_sink(
+            cfg,
+            send_interval_base,
+            jitter_max_secs,
+            None,
+            transport_factory,
+        )
+    }
+
+    fn start_with_transport_and_sink<F>(
+        cfg: PskReporterConfig,
+        send_interval_base: Duration,
+        jitter_max_secs: u64,
+        event_sink: Option<PskEventSink>,
         transport_factory: F,
     ) -> Option<Self>
     where
@@ -987,11 +1056,26 @@ impl PskReporter {
             eprintln!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: receiver callsign \"{local_callsign}\" is not a valid station callsign."
             );
+            let mut m = JsonMap::new();
+            m.insert("status".into(), json!("paused"));
+            m.insert("reason".into(), json!("invalid_callsign"));
+            m.insert("callsign".into(), json!(local_callsign));
+            m.insert("host".into(), json!(host));
+            m.insert("port".into(), json!(port));
+            emit_psk_event(event_sink.as_ref(), m);
             return None;
         } else if receiver.callsign.is_empty() || receiver.locator.is_empty() {
             eprintln!(
                 "[ohf-modemd] PSKReporter enabled ({target_summary}) but paused: set both callsign and valid Maidenhead grid to send reports."
             );
+            let mut m = JsonMap::new();
+            m.insert("status".into(), json!("paused"));
+            m.insert("reason".into(), json!("missing_callsign_or_grid"));
+            m.insert("callsign".into(), json!(receiver.callsign));
+            m.insert("grid".into(), json!(receiver.locator));
+            m.insert("host".into(), json!(host));
+            m.insert("port".into(), json!(port));
+            emit_psk_event(event_sink.as_ref(), m);
             return None;
         }
 
@@ -999,6 +1083,12 @@ impl PskReporter {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("[ohf-modemd] PSKReporter failed to bind UDP socket: {e}");
+                let mut m = JsonMap::new();
+                m.insert("status".into(), json!("bind_failed"));
+                m.insert("host".into(), json!(host));
+                m.insert("port".into(), json!(port));
+                m.insert("error".into(), json!(e.to_string()));
+                emit_psk_event(event_sink.as_ref(), m);
                 return None;
             }
         };
@@ -1007,6 +1097,19 @@ impl PskReporter {
             "{}",
             format_startup_log(&receiver.callsign, &receiver.locator, &host, port, &mode, &receiver.rig)
         );
+        {
+            let mut m = JsonMap::new();
+            m.insert("status".into(), json!("started"));
+            m.insert("callsign".into(), json!(receiver.callsign));
+            m.insert("grid".into(), json!(receiver.locator));
+            m.insert("host".into(), json!(host));
+            m.insert("port".into(), json!(port));
+            m.insert("mode".into(), json!(mode_label));
+            m.insert("antenna".into(), json!(receiver.antenna));
+            m.insert("rig".into(), json!(receiver.rig));
+            m.insert("include_hdr_only".into(), json!(include_hdr_only));
+            emit_psk_event(event_sink.as_ref(), m);
+        }
 
         let (tx, rx) = mpsc::sync_channel::<ReporterMsg>(CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1064,6 +1167,7 @@ impl PskReporter {
                                 deduper: &mut deduper,
                                 transport: transport.as_mut(),
                                 last_err_log: &mut last_err_log,
+                                event_sink: event_sink.as_ref(),
                             },
                             &receiver,
                             &host,
@@ -1093,6 +1197,7 @@ impl PskReporter {
                             deduper: &mut deduper,
                             transport: transport.as_mut(),
                             last_err_log: &mut last_err_log,
+                            event_sink: event_sink.as_ref(),
                         },
                         &receiver,
                         &host,
@@ -2160,6 +2265,114 @@ mod tests {
         assert!(
             keys.contains(&format!("K{}TST", PENDING_MAX_ENTRIES + 24)),
             "newest entry must be retained"
+        );
+    }
+
+    #[test]
+    fn event_sink_records_paused_started_flushed_and_send_error_events() {
+        let events: Arc<Mutex<Vec<JsonMap<String, JsonValue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_sink = || -> PskEventSink {
+            let ev = Arc::clone(&events);
+            Arc::new(move |m| ev.lock().unwrap().push(m))
+        };
+
+        // 1. Paused on missing grid
+        let paused_cfg = PskReporterConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 14739,
+            receiver_callsign: "K5PO".into(),
+            receiver_locator: String::new(),
+            ..Default::default()
+        };
+        assert!(PskReporter::start_with_transport_and_sink(
+            paused_cfg,
+            Duration::from_millis(50),
+            0,
+            Some(make_sink()),
+            || Ok(Box::new(CaptureTransport {
+                sent: Arc::new(Mutex::new(Vec::new())),
+            })),
+        )
+        .is_none());
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].get("status").and_then(JsonValue::as_str), Some("paused"));
+            assert_eq!(
+                ev[0].get("reason").and_then(JsonValue::as_str),
+                Some("missing_callsign_or_grid")
+            );
+        }
+        events.lock().unwrap().clear();
+
+        // 2. Started + receiver-only flush + spot flush on stop
+        let sent: CapturedPackets = Arc::new(Mutex::new(Vec::new()));
+        let sent_c = Arc::clone(&sent);
+        let ok_cfg = PskReporterConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 14739,
+            receiver_callsign: "K5PO".into(),
+            receiver_locator: "EM26vl".into(),
+            rig: "Flex 8600".into(),
+            ..Default::default()
+        };
+        let reporter = PskReporter::start_with_transport_and_sink(
+            ok_cfg,
+            Duration::from_millis(40),
+            0,
+            Some(make_sink()),
+            move || Ok(Box::new(CaptureTransport { sent: sent_c })),
+        )
+        .expect("starts");
+
+        // Wait for at least one periodic receiver-only flush
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.get("status").and_then(JsonValue::as_str) == Some("flushed"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        reporter.submit_spot_json(
+            &json!({
+                "src": "N9BAV",
+                "rf_freq_hz": 14_146_150.0,
+                "snr_db": 12.0,
+                "mode": "OHF500",
+                "tx_grid": "EM12gt",
+            }),
+            false,
+        );
+        thread::sleep(Duration::from_millis(80));
+        reporter.stop();
+
+        let ev = events.lock().unwrap();
+        assert_eq!(ev[0].get("status").and_then(JsonValue::as_str), Some("started"));
+        assert_eq!(ev[0].get("callsign").and_then(JsonValue::as_str), Some("K5PO"));
+        assert_eq!(ev[0].get("grid").and_then(JsonValue::as_str), Some("EM26vl"));
+        assert!(
+            ev.iter().any(|e| {
+                e.get("status").and_then(JsonValue::as_str) == Some("flushed")
+                    && e.get("receiver_only").and_then(JsonValue::as_bool) == Some(true)
+            }),
+            "must log receiver-only flush: {ev:?}"
+        );
+        assert!(
+            ev.iter().any(|e| {
+                e.get("status").and_then(JsonValue::as_str) == Some("flushed")
+                    && e.get("spots_sent").and_then(JsonValue::as_u64) == Some(1)
+                    && e.get("spot_calls")
+                        .and_then(JsonValue::as_array)
+                        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("N9BAV")))
+            }),
+            "must log spot flush with N9BAV: {ev:?}"
         );
     }
 }

@@ -182,7 +182,9 @@ pub fn execute_input_line(
                 (
                     st.config.callsign.trim().to_ascii_uppercase(),
                     st.config.grid.trim().to_owned(),
-                    if st.effective_narrow_only() {
+                    if st.effective_narrow_only()
+                        || (active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0
+                    {
                         "N1".to_owned()
                     } else {
                         st.config.initial_gear.clone()
@@ -224,7 +226,9 @@ pub fn execute_input_line(
                             st.config.auto_cq_interval_sec.max(15),
                             st.config.auto_cq_timeout_min.max(1),
                             st.config.auto_cq_stop_on_reply,
-                            if st.effective_narrow_only() {
+                            if st.effective_narrow_only()
+                                || (active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0
+                            {
                                 "N1".to_owned()
                             } else {
                                 st.config.initial_gear.clone()
@@ -1441,6 +1445,18 @@ mod tests {
         match execute_input_line("/cq", &ctrl, 1500.0) {
             CommandOutcome::Notice(n) => {
                 assert!(n.contains("(N1)"), "expected /cq to use narrow gear N1, got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // Off-center 500 Hz slot (e.g. S2 @ 1150 Hz) must also use rugged N1 even in Wide mode.
+        ctrl.state.lock().unwrap().link_status = None;
+        match execute_input_line("/cq", &ctrl, 1150.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(
+                    n.contains("(N1)") && n.contains("1150 Hz"),
+                    "expected /cq on narrow slot 1150 Hz to use N1, got: {n}"
+                );
             }
             other => panic!("expected Notice, got {other:?}"),
         }

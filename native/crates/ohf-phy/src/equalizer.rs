@@ -234,6 +234,7 @@ pub fn estimate_uw_cirs(
 
     let mut resid_pwrs = Vec::with_capacity(n_blocks + 1);
     let mut sig_pwrs = Vec::with_capacity(n_blocks + 1);
+    let mut pdp = vec![0.0f64; n_taps];
     let dof = n_obs.saturating_sub(n_taps).max(1) as f64;
     for k in 0..=n_blocks {
         let off = k * n_block + n_start;
@@ -244,21 +245,61 @@ pub fn estimate_uw_cirs(
         for i in 0..n_obs {
             res2 += (y_obs[i] - pred[i]).norm_sqr();
         }
-        let sp: f64 = hk.iter().map(|v| v.norm_sqr()).sum();
+        let mut sp = 0.0f64;
+        for t in 0..n_taps {
+            let p = hk[t].norm_sqr();
+            sp += p;
+            pdp[t] += p;
+        }
         resid_pwrs.push(res2 / dof);
         sig_pwrs.push(sp);
     }
-
-    let est_sig_pwr = median_f64(&sig_pwrs).max(1e-18);
-    let est_noise_var = median_f64(&resid_pwrs).max(est_sig_pwr * 1e-6).max(1e-18);
-    let est_snr_db = 10.0 * (est_sig_pwr / est_noise_var).log10();
-
-    let tap_prior = (est_sig_pwr / (n_taps as f64)).max(1e-18);
-    let reg = (est_noise_var / tap_prior).clamp(1e-6, 4.0);
-    let mut gram_lmmse = gram0;
-    for i in 0..n_taps {
-        gram_lmmse[i * n_taps + i].re += reg;
+    let inv_k = 1.0 / ((n_blocks + 1) as f64);
+    for v in &mut pdp {
+        *v *= inv_k;
     }
+
+    let est_sig_raw = median_f64(&sig_pwrs).max(1e-18);
+    let est_noise_var = median_f64(&resid_pwrs).max(est_sig_raw * 1e-6).max(1e-18);
+    let mut gram_lmmse = gram0;
+    let est_snr_db = if n_data <= 32 {
+        // Narrow mode (16-symbol UW, n_taps=6, n_obs=11, dof=5): remove LS noise-projection
+        // bias from both the reported SNR and an Empirical-Bayes per-tap PDP prior so empty
+        // taps do not inject noise into TV-MMSE while real multipath taps stay untouched.
+        let mut tap_noise_gain = vec![0.0f64; n_taps];
+        let mut total_noise_gain = 0.0f64;
+        for t in 0..n_taps {
+            let g: f64 = pinv_ls[t * n_obs..(t + 1) * n_obs]
+                .iter()
+                .map(|v| v.norm_sqr())
+                .sum();
+            tap_noise_gain[t] = g;
+            total_noise_gain += g;
+        }
+        let est_sig_pwr = (est_sig_raw - est_noise_var * total_noise_gain)
+            .max(0.05 * est_sig_raw)
+            .max(1e-18);
+        let tap_floor = (est_sig_pwr * 1e-3).max(1e-18);
+        let main_floor = (est_sig_pwr / (n_taps as f64)).max(1e-18);
+        for t in 0..n_taps {
+            let mut prior = (pdp[t] - est_noise_var * tap_noise_gain[t]).max(tap_floor);
+            if t == l_pre {
+                prior = prior.max(main_floor);
+            }
+            let reg = (est_noise_var / prior).clamp(1e-6, 1e3);
+            gram_lmmse[t * n_taps + t].re += reg;
+        }
+        10.0 * (est_sig_pwr / est_noise_var).log10()
+    } else {
+        // Wide mode (32-symbol UW): keep uniform isotropic prior so weak IF-filter edge-ringing
+        // taps remain visible in `ch_h_profile_db` for the narrow-IF-filter coaching detector.
+        let tap_prior = (est_sig_raw / (n_taps as f64)).max(1e-18);
+        let reg = (est_noise_var / tap_prior).clamp(1e-6, 4.0);
+        for i in 0..n_taps {
+            gram_lmmse[i * n_taps + i].re += reg;
+        }
+        10.0 * (est_sig_raw / est_noise_var).log10()
+    };
     let pinv_lmmse = solve_hpd_multi(&gram_lmmse, n_taps, &uh, n_obs);
 
     let mut h_uws = vec![Complex64::new(0.0, 0.0); (n_blocks + 1) * n_taps];
@@ -742,5 +783,132 @@ pub fn equalize_and_decode_blocks(
         est_snr_db: cir.est_snr_db,
         evm_db,
         ch_h_profile_db,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn uniform(&mut self) -> f64 {
+            ((self.next_u64() >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+        }
+        fn gauss(&mut self) -> f64 {
+            let (u1, u2) = (self.uniform(), self.uniform());
+            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+        }
+    }
+
+    /// Build a narrow-mode UW+data symbol stream passed through a fixed multi-tap CIR + AWGN.
+    fn synth_narrow_stream(
+        n_blocks: usize,
+        taps: &[(isize, Complex64)],
+        snr_db: f64,
+        seed: u64,
+    ) -> Vec<Complex64> {
+        let n_data = 24usize;
+        let n_uw = 16usize;
+        let n_block = n_data + n_uw;
+        let uw = zadoff_chu_sequence(n_uw, ZC_ROOT);
+        let mut rng = Lcg(seed);
+        let total = n_uw + n_blocks * n_block;
+        let mut tx = Vec::with_capacity(total);
+        tx.extend_from_slice(&uw);
+        for _ in 0..n_blocks {
+            for _ in 0..n_data {
+                let b = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                tx.push(Complex64::new(b, 0.0));
+            }
+            tx.extend_from_slice(&uw);
+        }
+        let tap_pwr: f64 = taps.iter().map(|(_, h)| h.norm_sqr()).sum();
+        let nvar = tap_pwr / 10f64.powf(snr_db / 10.0);
+        let sd = (nvar / 2.0).sqrt();
+        let mut rx = vec![Complex64::new(0.0, 0.0); total];
+        for (i, rx_slot) in rx.iter_mut().enumerate().take(total) {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for &(lag, h) in taps {
+                let src = (i as isize) - lag;
+                if src >= 0 && (src as usize) < total {
+                    acc += h * tx[src as usize];
+                }
+            }
+            *rx_slot = acc + Complex64::new(rng.gauss() * sd, rng.gauss() * sd);
+        }
+        rx
+    }
+
+    #[test]
+    fn narrow_eb_lmmse_shrinks_empty_taps_and_preserves_multipath_taps() {
+        let n_blocks = 24usize;
+        let (n_data, n_uw, l_pre, l_post) = (24, 16, 2, 3);
+        let n_taps = l_pre + l_post + 1;
+
+        // 1. Flat 1-tap AWGN at +2.0 dB: SNR estimate is unbiased and inactive taps are shrunk.
+        let mut snrs = Vec::new();
+        let mut main_p = 0.0f64;
+        let mut side_p = 0.0f64;
+        for seed in 1..=16u64 {
+            let rx = synth_narrow_stream(n_blocks, &[(0, Complex64::new(1.0, 0.0))], 2.0, seed);
+            let cir = estimate_uw_cirs(&rx, n_blocks, n_data, n_uw, l_pre, l_post);
+            snrs.push(cir.est_snr_db);
+            for k in 0..=n_blocks {
+                for t in 0..n_taps {
+                    let p = cir.h_uws[k * n_taps + t].norm_sqr();
+                    if t == l_pre {
+                        main_p += p;
+                    } else {
+                        side_p += p;
+                    }
+                }
+            }
+        }
+        let mean_snr = snrs.iter().sum::<f64>() / (snrs.len() as f64);
+        assert!(
+            (mean_snr - 2.0).abs() < 1.0,
+            "narrow AWGN +2 dB SNR should be unbiased (within 1 dB), got {mean_snr:.2} dB"
+        );
+        let mean_side_rel = (side_p / ((n_taps - 1) as f64)) / main_p.max(1e-12);
+        assert!(
+            mean_side_rel < 0.03,
+            "empty narrow taps should be strongly shrunk (< -15 dB rel main), got {:.4}",
+            mean_side_rel
+        );
+
+        // 2. 2-tap multipath (lag 0 and lag +2 = 5.0 ms, equal power) at +10 dB: both active taps kept.
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let rx_mp = synth_narrow_stream(
+            n_blocks,
+            &[
+                (0, Complex64::new(inv_s2, 0.0)),
+                (2, Complex64::new(0.0, inv_s2)),
+            ],
+            10.0,
+            42,
+        );
+        let cir_mp = estimate_uw_cirs(&rx_mp, n_blocks, n_data, n_uw, l_pre, l_post);
+        let mut avg_tap_p = vec![0.0f64; n_taps];
+        for k in 0..=n_blocks {
+            for (t, slot) in avg_tap_p.iter_mut().enumerate().take(n_taps) {
+                *slot += cir_mp.h_uws[k * n_taps + t].norm_sqr() / ((n_blocks + 1) as f64);
+            }
+        }
+        // lag 0 -> index 2 (l_pre), lag +2 -> index 4 (l_pre + 2)
+        assert!(avg_tap_p[2] > 0.35, "lag-0 tap must be preserved: {:?}", avg_tap_p);
+        assert!(avg_tap_p[4] > 0.35, "lag-+2 multipath tap must be preserved: {:?}", avg_tap_p);
+        for &inactive in &[0usize, 1, 3, 5] {
+            assert!(
+                avg_tap_p[inactive] < 0.02,
+                "inactive tap {inactive} should stay shrunk: {:?}",
+                avg_tap_p
+            );
+        }
     }
 }

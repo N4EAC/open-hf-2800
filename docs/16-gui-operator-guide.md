@@ -90,9 +90,9 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
   - **Auto-QSY Antenna Bands (`auto_bands`):** Leave blank (default) to always require explicit operator confirmation before any **cross-band** QSY. Only list bands (e.g., `40m, 20m`) if your antenna/ATU switches between them automatically without manual tuning. Both QSY settings push live to a running daemon immediately.
 
 ### PSKReporter Spotting (Opt-In)
-- **Off by Default (Opt-In):** Check **Report stations I decode to PSKReporter (and show this station as a monitor)** in Step 1 to enable reporting (`ohf-tui`'s **Setup** tab has the same **PSKReporter Spotting** toggle and **Antenna** / **Rig** fields). While unchecked, no reporter thread is started and no UDP packets are sent.
+- **Off by Default (Opt-In):** Check **Report decoded stations to PSKReporter** in Step 1 to enable reporting (`ohf-tui`'s **Setup** tab has the same **PSKReporter Spotting** toggle and **Antenna** / **Rig** fields). While unchecked, no reporter thread is started and no UDP packets are sent.
 - **Receiver-Only:** PSKReporter spotting never transmits on RF; it only uploads reception reports over UDP.
-- **What Is Sent:** Your station callsign (without `-SSID`), Maidenhead grid, optional antenna and rig descriptions, decoder software string (`open-hf-2800 <version>`), and decoded spots (sender callsign without any `-SSID`, RF frequency, SNR, mode, sender grid when present, and UTC timestamp).
+- **What Is Sent & Active Monitor Visibility:** Your station callsign (without `-SSID`), Maidenhead grid, optional antenna and rig descriptions, decoder software string (`open-hf-2800 <version>`), and fully decoded spots (sender callsign without any `-SSID`, RF frequency, SNR, mode, sender grid when present, and UTC timestamp). Header-only decodes whose payload failed CRC (`HDR_ONLY`) are excluded by default (`--pskreporter-include-hdr-only` enables them). Receiver-only heartbeats update your locator on PSKReporter, while PSKReporter lists your station in its active-monitor map/feed once at least one decoded spot has been reported.
 - **Requirements:** Set both your **Callsign** and a valid 4-, 6-, 8- or 10-character (sent as 6) **Maidenhead Grid** (reporting pauses without them), plus live **CAT** or a **manual dial frequency** so decoded spots have an RF frequency.
 - **Callsign Validation:** The placeholder callsign `N0CALL` or an invalid callsign pauses reporting with a log line.
 - **Optional Antenna & Rig Fields:** Leave blank to use automatic fallbacks. **Antenna** falls back to **QSL Antenna** (`qsl_ant`). **Rig** falls back to the selected radio preset's display name when **Start rigctld for me** matches a preset (for example **FlexRadio SmartSDR CAT (TCP)**), otherwise **QSL Rig** (`qsl_rig`), and is omitted when none of those are set.
@@ -100,7 +100,7 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Narrow-Mode SNR Normalization:** Narrow-mode (`OHF500`) spot SNR is reduced by 7.8 dB so it is referenced to the ~2500 Hz bandwidth used by wide and WSJT-X/JS8Call reports.
 - **Simulated UDP Backend Safety:** With the simulated UDP backend (`--backend udp` / `BACKEND=udp`), live reporting to `report.pskreporter.info:4739` is skipped and a notice is logged; a loopback or custom test host still works.
 - **Cadence & Deduplication:** Batches flush about every **5 minutes** plus up to **60 s** of random jitter; spots still pending when the modem stops (Save & Start, restart, shutdown) are sent right away instead of being dropped. Repeat spots for the same station on the same band are rate-limited (at least 5 minutes between reports, 1 hour when frequency and mode are unchanged, or earlier after 5 minutes on a `≥ 500 Hz` shift).
-- **Verifying in the Daemon Log:** These lines are written to `ohf-modemd` stderr. `ohf-gui` copies that stderr into the **Daemon Log** drawer (open it with the **`Logs`** toggle in the Top HUD), prefixed `[stderr]`. They are not written into the JSONL session log. A daemon started in a terminal shows the same lines on that terminal's stderr.
+- **Verifying in the Logs:** Startup, pause, flush, and send-error events are written to both `ohf-modemd` stderr (shown in the GUI **Daemon Log** drawer prefixed `[stderr]`) and the JSONL session log (`startup.pskreporter_enabled` plus `kind: "pskreporter"` records):
   - On startup: `[ohf-modemd] PSKReporter: started <CALL>/<GRID> -> <host>:<port> (mode <mode>, rig <rig>)`
   - After each flush: `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port>`, with ` (receiver-only)` appended when N is 0.
 
@@ -274,7 +274,7 @@ Four narrowband QSOs can share a single 2.8 kHz SSB passband simultaneously with
 2. **If activating / calling CQ:**
    - Click an open 500 Hz slot (`S1 600`..`S4 2250 Hz`) either on the waterfall or the slot bar.
    - Optionally click **`Send Micro-Beacon`** (3.14 s `G0` burst with your grid & power) so weak-signal hunters spot you.
-   - Click **`CQ`** to send a fast `N2` (480 bps) CQ burst on that slot.
+   - Click **`CQ`** to send a rugged `N1` (240 bps, QPSK R1/2) CQ burst on that slot.
    - When a hunter replies, **double-click** their callsign in **Heard Stations** or the **Live 4-Slot Activity** feed → `Work:`, `Grid:`, `S:`, and their exact slot auto-fill.
    - Click **`Reply`**, wait for their report, enter their received report in **`R:`**, click **`RRR 73`**, and click **`Log ADIF`**.
 3. **If hunting (S&P):**

@@ -37,7 +37,9 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::api_srv::L2ApiServer;
 use crate::kiss::KissTncServer;
-use crate::pskreporter::{udp_backend_blocks_live_reporting, PskReporter, PskReporterConfig};
+use crate::pskreporter::{
+    udp_backend_blocks_live_reporting, PskEventSink, PskReporter, PskReporterConfig,
+};
 use crate::telemetry_srv::OhftTelemetryServer;
 use crate::winlink::WinlinkTncShim;
 
@@ -877,6 +879,16 @@ fn main() -> ExitCode {
                 fields.insert("enforce_bandplan".into(), json!(cli.enforce_bandplan));
                 fields.insert("busy_sensitivity".into(), json!(busy_preset));
                 fields.insert("busy_threshold_offset_db".into(), json!(busy_extra));
+                let psk_enabled_flag = cli.pskreporter && !cli.no_pskreporter;
+                fields.insert("pskreporter_enabled".into(), json!(psk_enabled_flag));
+                if psk_enabled_flag {
+                    fields.insert("pskreporter_host".into(), json!(cli.pskreporter_host));
+                    fields.insert("pskreporter_port".into(), json!(cli.pskreporter_port));
+                    fields.insert(
+                        "pskreporter_include_hdr_only".into(),
+                        json!(cli.pskreporter_include_hdr_only),
+                    );
+                }
                 // No CAT rig identity here: the first CAT poll hasn't run yet, so it would always be
                 // null. `tx_check_*` and `shutdown` events carry it.
                 l.log_startup(fields);
@@ -1239,6 +1251,13 @@ fn main() -> ExitCode {
             eprintln!(
                 "[ohf-modemd] PSKReporter: skipped because --backend udp is a simulated link; live reporting to report.pskreporter.info is disabled (use a loopback or custom test host to test)"
             );
+            if let Some(ref l) = logger {
+                let mut m = JsonMap::new();
+                m.insert("status".into(), json!("skipped_udp"));
+                m.insert("host".into(), json!(cli.pskreporter_host));
+                m.insert("port".into(), json!(cli.pskreporter_port));
+                l.log_event("pskreporter", m);
+            }
             None
         } else {
             let psk_cfg = PskReporterConfig {
@@ -1253,7 +1272,11 @@ fn main() -> ExitCode {
                 rig: cli.pskreporter_rig.trim().to_owned(),
                 include_hdr_only: cli.pskreporter_include_hdr_only,
             };
-            PskReporter::start(psk_cfg).map(Arc::new)
+            let event_sink: Option<PskEventSink> = logger.as_ref().map(|l| {
+                let l_psk = Arc::clone(l);
+                Arc::new(move |fields| l_psk.log_event("pskreporter", fields)) as PskEventSink
+            });
+            PskReporter::start_with_event_sink(psk_cfg, event_sink).map(Arc::new)
         }
     } else {
         None

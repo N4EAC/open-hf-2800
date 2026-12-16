@@ -601,22 +601,41 @@ class BenchModem:
         pinv_ls = np.linalg.solve(Uh @ U + 1e-4 * np.eye(n_taps, dtype=np.complex128), Uh)
         resid_pwrs: list[float] = []
         sig_pwrs: list[float] = []
+        pdp = np.zeros(n_taps, dtype=np.float64)
+        dof = max(n_obs - n_taps, 1)
         for k in range(n_blocks + 1):
             off = k * n_block
             y_obs = rx_syms[off + n_start : off + n_start + n_obs]
             hk = pinv_ls @ y_obs
             res = y_obs - U @ hk
-            dof = max(n_obs - n_taps, 1)
             resid_pwrs.append(float(np.sum(res.real ** 2 + res.imag ** 2)) / float(dof))
-            sig_pwrs.append(float(np.sum(hk.real ** 2 + hk.imag ** 2)))
+            hk_p = hk.real ** 2 + hk.imag ** 2
+            sig_pwrs.append(float(np.sum(hk_p)))
+            pdp += hk_p
+        pdp /= float(n_blocks + 1)
 
-        est_sig_pwr = max(float(np.median(sig_pwrs)), 1e-18)
-        est_noise_var = max(float(np.median(resid_pwrs)), est_sig_pwr * 1e-6, 1e-18)
-        est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
-
-        tap_prior = max(est_sig_pwr / float(n_taps), 1e-18)
-        reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
-        pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
+        est_sig_raw = max(float(np.median(sig_pwrs)), 1e-18)
+        est_noise_var = max(float(np.median(resid_pwrs)), est_sig_raw * 1e-6, 1e-18)
+        if n_data <= 32:
+            # Narrow mode (16-symbol UW, n_taps=6, n_obs=11, dof=5): remove LS noise-projection
+            # bias from both the reported SNR and an Empirical-Bayes per-tap PDP prior.
+            tap_noise_gain = np.sum(pinv_ls.real ** 2 + pinv_ls.imag ** 2, axis=1)
+            est_sig_pwr = max(
+                est_sig_raw - est_noise_var * float(np.sum(tap_noise_gain)),
+                0.05 * est_sig_raw,
+                1e-18,
+            )
+            est_snr_db = 10.0 * math.log10(est_sig_pwr / est_noise_var)
+            tap_floor = max(est_sig_pwr * 1e-3, 1e-18)
+            tap_prior = np.maximum(pdp - est_noise_var * tap_noise_gain, tap_floor)
+            tap_prior[l_pre] = max(float(tap_prior[l_pre]), max(est_sig_pwr / float(n_taps), 1e-18))
+            regs = np.clip(est_noise_var / tap_prior, 1e-6, 1e3)
+            pinv_lmmse = np.linalg.solve(Uh @ U + np.diag(regs.astype(np.complex128)), Uh)
+        else:
+            est_snr_db = 10.0 * math.log10(est_sig_raw / est_noise_var)
+            tap_prior = max(est_sig_raw / float(n_taps), 1e-18)
+            reg = float(np.clip(est_noise_var / tap_prior, 1e-6, 4.0))
+            pinv_lmmse = np.linalg.solve(Uh @ U + reg * np.eye(n_taps, dtype=np.complex128), Uh)
 
         h_uws = np.empty((n_blocks + 1, n_taps), dtype=np.complex128)
         for k in range(n_blocks + 1):
