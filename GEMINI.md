@@ -604,6 +604,10 @@ Tests: Rust `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62`, 
 
 Verified on `random`: workspace tests **393 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean; `cargo fmt --check` clean. Python: the three #62 files plus `test_phase3`, `test_wave2_l2_reliability`, `test_wave4_l2_v2`, `test_header_consistency`, `test_m2_review_hardening`, `test_m3_review_hardening` pass. Undo-check (Rust and Python): reverting fix 1, 2 or 3 each makes its new test fail on the expected assertion.
 
+### Follow-up fix (Gemini, 2026-12-16)
+
+- **EOT slot anchoring:** `end_session_after_eot_locked` no longer resets `session_carrier_hz` to `1500 Hz` while `Disconnecting` still has a pending EOT `ID_FRAME` / CW ID (`finish_disconnect_to_idle_locked` resets it when done), and session-bound `PendingControl` frames check `is_burst_active_near(item.carrier_hz, item.gear_id.is_narrow())` directly in Rust and Python. Regression check added in `connected_session_defers_only_to_bursts_on_its_own_slot_issue_62` and `test_connected_session_defers_only_to_bursts_on_its_own_slot`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

@@ -1148,7 +1148,8 @@ impl EngineState {
             self.peer_addr = None;
             self.active_called_addr = None;
             self.connect_originator.clear();
-            self.session_carrier_hz = USB_CARRIER_HZ as f64;
+            // Keep `session_carrier_hz` until `finish_disconnect_to_idle_locked` so EOT CW ID
+            // and own-slot burst checks stay anchored to the session's actual narrow slot.
             old_p
         } else {
             self.finish_disconnect_to_idle_locked()
@@ -5309,13 +5310,13 @@ impl EngineCore {
             st.pending_beacons_tx = keep_b;
 
             // 3. Control frames
-            let burst_held = self.session_burst_active_locked(&st);
             let mut keep_c = Vec::new();
             let ctrls = std::mem::take(&mut st.pending_control_tx);
             for mut item in ctrls {
                 let item_blocked = tx_hold
                     || if item.session_bound {
-                        burst_held
+                        self.backend
+                            .is_burst_active_near(item.carrier_hz, item.gear_id.is_narrow())
                     } else {
                         busy_held
                     };
@@ -6224,11 +6225,18 @@ impl EngineCore {
         // 3. Drain immediate control frames
         let ctrl_cand = {
             let held_now = self.is_tx_held();
-            let burst_now = self.session_burst_active();
             let st = self.state.lock().unwrap();
             st.pending_control_tx
                 .iter()
-                .find(|c| if c.session_bound { !burst_now } else { !held_now })
+                .find(|c| {
+                    if c.session_bound {
+                        !self
+                            .backend
+                            .is_burst_active_near(c.carrier_hz, c.gear_id.is_narrow())
+                    } else {
+                        !held_now
+                    }
+                })
                 .cloned()
         };
         if let Some(ctrl_item) = ctrl_cand {
@@ -6275,7 +6283,8 @@ impl EngineCore {
                     if self.stopping.load(Ordering::SeqCst)
                         || st.tx_hold
                         || if session_bound {
-                            self.session_burst_active_locked(&st)
+                            self.backend
+                                .is_burst_active_near(c_hz, g.is_narrow())
                         } else {
                             h
                         }
@@ -12194,6 +12203,42 @@ mod tests {
         rig.set_burst_span(None);
         eng.core.run_tick(Duration::ZERO);
         assert_eq!(rig.tx_burst_count(), 1);
+
+        // Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check
+        // burst overlap against its own 600 Hz slot, not the default 1500 Hz carrier.
+        let (clock, rig, eng) = connected_engine(true);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.session_carrier_hz = 600.0;
+            st.session_had_tx = true;
+            st.id_tracker.record_tx(clock.now(), false);
+        }
+        let mut peer_disc = L2Frame::new(
+            FrameType::Disconnect,
+            CallsignAddress::parse("K5DAT-7").unwrap(),
+            CallsignAddress::parse("KG9NI-1").unwrap(),
+        );
+        peer_disc.session_id = 0x4444;
+        eng.core.handle_disconnect(&peer_disc);
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        // Burst on our actual 600 Hz slot holds the EOT ID_FRAME.
+        rig.set_burst_span(Some((600.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            0,
+            "a burst on our 600 Hz slot must hold the 600 Hz EOT ID"
+        );
+        assert_eq!(eng.link_state(), LinkState::Disconnecting);
+        // Burst on unrelated 1500 Hz slot must NOT hold the 600 Hz EOT ID_FRAME.
+        rig.set_burst_span(Some((1_500.0, true)));
+        eng.core.run_tick(Duration::ZERO);
+        assert_eq!(
+            rig.tx_burst_count(),
+            1,
+            "a burst on 1500 Hz must not hold a 600 Hz EOT ID"
+        );
+        assert_eq!(eng.link_state(), LinkState::Idle);
     }
 
     #[test]

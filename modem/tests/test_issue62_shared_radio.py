@@ -698,6 +698,33 @@ def test_connected_session_defers_only_to_bursts_on_its_own_slot() -> None:
     eng._run_tick()
     assert eng.frames_tx == 1
 
+    # Remote DISCONNECT on a non-1500 Hz narrow slot (S1, 600 Hz): EOT ID_FRAME must check burst
+    # overlap against its own 600 Hz slot, not the default 1500 Hz carrier.
+    eng, be = _connected_engine(True)
+    with eng._lock:
+        eng.session_carrier_hz = 600.0
+        eng._session_had_tx = True
+        eng.id_tracker.record_tx(now=time.monotonic(), included_explicit_id=False)
+    disc_rx = L2Frame(
+        ftype=FrameType.DISCONNECT,
+        src=CallsignAddress.parse("K5DAT-7"),
+        dst=CallsignAddress.parse("KG9NI-1"),
+        seq=12,
+        session_id=0x4444,
+    )
+    tx_disc = eng.phy.encode_harq_burst(pack_l2_frame(disc_rx), gear_id="N1", callsign="K5DAT-7", seq_num=12, rv=0)
+    eng._handle_rx_packet(_make_pkt(tx_disc.baseband_iq, 600.0))
+    assert eng.state == "DISCONNECTING"
+    be.forced_burst_active = True
+    be.forced_burst_span = (600.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 0, "a burst on our 600 Hz slot must hold the 600 Hz EOT ID"
+    assert eng.state == "DISCONNECTING"
+    be.forced_burst_span = (1500.0, True)
+    eng._run_tick()
+    assert eng.frames_tx == 1, "a burst on 1500 Hz must not hold a 600 Hz EOT ID"
+    assert eng.state == "IDLE"
+
 
 def test_dead_peer_busy_timeout_traces_skipped_eot_id() -> None:
     """#62: skipping an owed § 97.119 EOT ID after dead_peer_busy_timeout leaves an audit trace."""

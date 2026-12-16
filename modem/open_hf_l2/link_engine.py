@@ -713,7 +713,8 @@ class OpenHFLinkEngine:
             self.peer_addr = None
             self.active_called_addr = None
             self.connect_originator = ""
-            self.session_carrier_hz = USB_CARRIER_HZ
+            # Keep `session_carrier_hz` until `_finish_disconnect_to_idle_locked` so EOT CW ID
+            # and own-slot burst checks stay anchored to the session's actual narrow slot.
         else:
             self._finish_disconnect_to_idle_locked()
 
@@ -1582,7 +1583,6 @@ class OpenHFLinkEngine:
     def _service_tx_queue(self, now: float, busy_held: bool) -> None:
         """Expire or drop held/stale queued transmissions; runs before and after RX on every tick."""
         blocked = busy_held or self.tx_hold
-        burst_held = self._session_burst_active()
         drops: list[tuple[PendingDatagram | PendingBeacon | PendingControl, str, str]] = []
         cw_disc_emit_state = False
         with self._lock:
@@ -1592,7 +1592,11 @@ class OpenHFLinkEngine:
                 for item in queue_:
                     is_ctrl = isinstance(item, PendingControl)
                     if is_ctrl:
-                        item_blocked = self.tx_hold or (burst_held if item.session_bound else busy_held)
+                        item_blocked = self.tx_hold or (
+                            self._burst_active_near(item.carrier_hz, is_narrow_gear(item.gear_id))
+                            if item.session_bound
+                            else busy_held
+                        )
                     else:
                         item_blocked = blocked
                     if item.ctx_dial_hz is None and dial is not None and item.held_since is None:
@@ -2007,15 +2011,18 @@ class OpenHFLinkEngine:
         """True while this session runs on a 500 Hz narrow slot rather than the Wide passband."""
         return bool(self.narrow_only or is_narrow_gear(self.control_gear))
 
+    def _burst_active_near(self, carrier_hz: float, narrow: bool) -> bool:
+        near = getattr(self.backend, "is_burst_active_near", None)
+        if near is None:
+            return bool(self.backend.is_burst_active())
+        return bool(near(float(carrier_hz), bool(narrow)))
+
     def _session_burst_active(self) -> bool:
         """An incoming burst overlapping *our* session band (#62): a QSO on another narrow slot of the
         same passband must not hold our SACKs, teardown, or DATA."""
         with self._lock:
             carrier, narrow = float(self.session_carrier_hz), self._session_is_narrow()
-        near = getattr(self.backend, "is_burst_active_near", None)
-        if near is None:
-            return bool(self.backend.is_burst_active())
-        return bool(near(carrier, narrow))
+        return self._burst_active_near(carrier, narrow)
 
     def _connected_data_held(self) -> bool:
         """Hold for Connected-session DATA (#62). A narrow session ignores passband BUSY and defers only
@@ -2952,10 +2959,13 @@ class OpenHFLinkEngine:
             # 3. Drain immediate control frames (SACK, CONN_ACK, CONN_BUSY, STREAM_RESUME, ID_FRAME, DISCONNECT)
             ctrl_item: PendingControl | None = None
             held_now = self.is_tx_held()
-            burst_now = self._session_burst_active()
             with self._lock:
                 for cand in self._pending_control_tx:
-                    if (not burst_now) if cand.session_bound else (not held_now):
+                    if (
+                        (not self._burst_active_near(cand.carrier_hz, is_narrow_gear(cand.gear_id)))
+                        if cand.session_bound
+                        else (not held_now)
+                    ):
                         ctrl_item = cand
                         break
             if ctrl_item is not None:
@@ -2982,7 +2992,11 @@ class OpenHFLinkEngine:
                         if (
                             self._stopping
                             or self.tx_hold
-                            or (self._session_burst_active() if ctrl_item.session_bound else self.is_tx_held())
+                            or (
+                                self._burst_active_near(c_hz, is_narrow_gear(g))
+                                if ctrl_item.session_bound
+                                else self.is_tx_held()
+                            )
                         ):
                             ctrl_held_or_gone = True
                             return False
