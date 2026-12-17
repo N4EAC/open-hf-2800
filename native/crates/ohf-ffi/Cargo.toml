@@ -1,0 +1,20 @@
+[package]
+name = "ohf-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "C ABI shared & static library (libohf + ohf.h) for embedding open-hf-2800 PHY, detector/BUSY, and Layer 2 ARQ engine"
+
+[lib]
+name = "ohf"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ohf-proto.workspace = true
+ohf-phy.workspace = true
+ohf-l2.workspace = true
+ohf-rig.workspace = true
+num-complex.workspace = true
+serde_json.workspace = true

@@ -208,9 +208,22 @@ jobs:
         working-directory: native
         run: cargo test --locked --workspace --release
 
-      - name: Build release ohf-gui and ohf-modemd
+      - name: Build release ohf-gui, ohf-modemd and libohf (ohf-ffi)
         working-directory: native
-        run: cargo build --release --locked -p ohf-gui -p ohf-modemd
+        run: cargo build --release --locked -p ohf-gui -p ohf-modemd -p ohf-ffi
+
+      - name: Compile and run C99 / C++17 C ABI smoke test against libohf.so
+        run: |
+          set -euo pipefail
+          cc -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/examples/c_smoke.c \
+            -Lnative/target/release -Wl,-rpath,native/target/release -lohf \
+            -o /tmp/ohf_c_smoke
+          /tmp/ohf_c_smoke
+          c++ -std=c++17 -x c++ -fsyntax-only -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/include/ohf.h
 
       - name: Run native ohf-modemd CPU & RAM resource-budget check
         run: python3 modem/tests/test_resource_budget.py --mode daemon --daemon-exe native/target/release/ohf-modemd

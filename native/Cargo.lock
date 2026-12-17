@@ -3119,6 +3119,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohf-ffi"
+version = "0.5.3-beta.4"
+dependencies = [
+ "num-complex",
+ "ohf-l2",
+ "ohf-phy",
+ "ohf-proto",
+ "ohf-rig",
+ "serde_json",
+]
+
+[[package]]
 name = "ohf-gui"
 version = "0.5.3-beta.4"
 dependencies = [

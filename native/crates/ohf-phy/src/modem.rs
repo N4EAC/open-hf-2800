@@ -262,6 +262,12 @@ impl HarqPhyModem {
         self.hdr_soft_buf.clear();
     }
 
+    pub fn clear_all_harq(&mut self) {
+        self.soft_buf.clear();
+        self.soft_order.clear();
+        self.hdr_soft_buf.clear();
+    }
+
     /// Encode a Header-Only Micro-Beacon (`n_payload_blocks == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_beacon(

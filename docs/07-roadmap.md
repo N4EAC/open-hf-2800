@@ -100,7 +100,9 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
   - Opt-in native **PSKReporter IPFIX** receiver spotting (`OHF2800` / `OHF500`) in `ohf-modemd` with JSONL lifecycle logging and Setup running-modem mismatch warnings (`ohf-gui` & `ohf-tui`).
   - Reliable, idempotent **file-transfer abort** (TX & RX without dropping the QSO) gated by the zero-overhead `FLAG_STREAM_ABORT_CAP` handshake bit, with red **Abort** buttons in `ohf-gui` and `/fileabort` in `ohf-tui`.
   - RF frequency stamps on TX/RX messages in Chat & Rapid QSO feeds, editable Rapid QSO CQ message (`CQ DE {CALL} {GRID}` default), rugged `N1` narrow CQ default, debiased narrow UW CIR estimation, and slot-aware connected busy / bounded EOT teardown (#62).
-- [ ] **`v0.5.x` — Embedding & Performance:** C ABI shared library for third-party embedding and targeted SIMD optimization pass after field soak.
+- [x] **`v0.5.4` — Embedding & Performance (Phase 4 Complete):**
+  - Runtime-dispatched SIMD optimization pass (`x86_64` AVX2+FMA, `aarch64` NEON, portable scalar fallback) in `ohf-phy` and `ohf-rig`: `Z=24` QC-LDPC NMS block decoder (10–20× speedup), SoA SIMD max-log APSK demapper & Kronecker-factorized soft symbols (4–9×), SIMD preamble/FIR/TV-MMSE kernels, and exact rational polyphase `SincResampler` (~82× speedup on 44.1 kHz ↔ 48 kHz audio).
+  - Pure C99/C++11 shared & static C ABI library (`ohf-ffi`: `libohf` + `ohf.h`, `docs/20-c-abi-embedding.md`) exposing L1 PHY, streaming detector & `fix11` BUSY, and the full callback-driven Layer 2 ARQ/IR-HARQ/ACM engine with panic-safe FFI boundaries and cross-platform SDK release archives.
 
 ---
 

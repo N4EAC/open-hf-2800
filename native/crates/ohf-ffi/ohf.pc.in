@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libohf
+Description: open-hf-2800 native HF modem PHY, streaming detector/BUSY, and Layer 2 ARQ engine C ABI
+Version: @VERSION@
+Libs: -L${libdir} -lohf
+Cflags: -I${includedir}
