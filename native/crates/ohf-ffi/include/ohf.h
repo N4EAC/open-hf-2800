@@ -370,12 +370,32 @@ typedef struct ohf_engine_config_t {
     int32_t     monitor_dgrams;   /**< Non-zero to deliver overheard third-party datagrams. */
     int32_t     cw_id_enabled;    /**< Non-zero to enable automatic § 97.119 CW station ID. */
     int32_t     enforce_bandplan; /**< Non-zero to hard-enforce advisory bandplan limits. */
+    /** RX->TX turnaround guard (s) after a received burst before keying a reply. Default 0.38 s
+     *  (covers a peer radio's PTT tail + RX mute); use 0.0 only for in-process loopback.
+     *  Negative/non-finite = default; capped at 10 s. */
+    double        rx_turnaround_sec;
+    /** Yield (s) after a mid-transfer SACK / HARQ NACK so the peer's next burst goes first.
+     *  Default 1.8 s; 0.0 for loopback. */
+    double        post_sack_yield_sec;
+    /** Delay (s) between `on_ptt(1)` and `on_tx_audio` for the T/R relay to settle. Default 0.12 s;
+     *  0.0 for loopback or if the host adds its own lead. */
+    double        ptt_lead_sec;
+    /** Optional 500 Hz narrow RX monitor slot centers (Hz, 250..2800, max 8), copied at
+     *  `ohf_engine_new`. NULL/0 = single-carrier mode: narrow bursts are heard only on
+     *  `wide_carrier_hz`. Set e.g. {600, 1150, 1700, 2250} to hear 4-slot narrow sessions. */
+    const double *narrow_slots_hz;
+    size_t        num_narrow_slots;
 } ohf_engine_config_t;
 
 /** Return a zero-initialized `ohf_engine_config_t` populated with recommended defaults. */
 OHF_API ohf_engine_config_t ohf_engine_config_default(const char *callsign);
 
-/** Called by the engine to play/transmit a mono `float` USB-DATA audio burst (synchronous). */
+/**
+ * Called by the engine to play/transmit a mono `float` USB-DATA audio burst. Synchronous: return
+ * once the burst has been played, PTT drops when it returns. A blocking implementation MUST stop
+ * early when `on_tx_abort` fires (or `ohf_engine_tx_abort_requested()` turns non-zero), and the
+ * host must enforce its own PTT timeout (the engine's bursts never exceed 25 s).
+ */
 typedef void (*ohf_tx_audio_cb)(
     const float *samples,
     size_t       len,
@@ -431,6 +451,13 @@ typedef void (*ohf_event_json_cb)(
     void       *user_data
 );
 
+/**
+ * Called when Abort / TX Hold / `ohf_engine_stop()` wants the burst currently handed to
+ * `on_tx_audio` cut short. Runs on the requesting thread (concurrently with `on_tx_audio`), at most
+ * once per burst, possibly during the PTT lead before audio starts. Stop playback and return.
+ */
+typedef void (*ohf_tx_abort_cb)(void *user_data);
+
 /** Host callback table for `ohf_engine_new()`. Any callback pointer may be NULL. */
 typedef struct ohf_engine_callbacks_t {
     uint32_t            struct_size; /**< Must equal `sizeof(ohf_engine_callbacks_t)`. */
@@ -441,6 +468,7 @@ typedef struct ohf_engine_callbacks_t {
     ohf_state_change_cb on_state_change;
     ohf_stream_abort_cb on_stream_abort;
     ohf_event_json_cb   on_event_json;
+    ohf_tx_abort_cb     on_tx_abort;
 } ohf_engine_callbacks_t;
 
 /** Create a new callback-driven Layer 2 ARQ engine. Call `ohf_engine_start()` to begin running. */
@@ -551,6 +579,23 @@ OHF_API ohf_status_t ohf_engine_set_tx_hold(ohf_engine_t *eng, int32_t enabled);
 
 /** Enable or disable LBT channel-busy override (`enabled != 0` ignores busy). */
 OHF_API ohf_status_t ohf_engine_set_ignore_busy(ohf_engine_t *eng, int32_t enabled);
+
+/**
+ * Poll from inside a blocking `on_tx_audio`: non-zero once Abort / TX Hold / stop wants the burst
+ * being played cut short (same condition that fires `on_tx_abort`). NULL-safe (returns 0).
+ */
+OHF_API int32_t ohf_engine_tx_abort_requested(const ohf_engine_t *eng);
+
+/**
+ * Replace the live 500 Hz narrow RX monitor slots (Hz). `slots_hz` may be NULL when
+ * `num_slots == 0` (single-carrier mode). Fails with `OHF_ERR_ENGINE` if it would remove the slot
+ * of an active session.
+ */
+OHF_API ohf_status_t ohf_engine_set_narrow_slots_hz(
+    ohf_engine_t *eng,
+    const double *slots_hz,
+    size_t        num_slots
+);
 
 /** Serialize current `LinkStatus` snapshot to a heap-allocated UTF-8 JSON string (`ohf_free_string`). */
 OHF_API ohf_status_t ohf_engine_get_status_json(ohf_engine_t *eng, char **out_json);

@@ -208,9 +208,26 @@ jobs:
         working-directory: native
         run: cargo test --locked --workspace --release
 
-      - name: Build release ohf-gui, ohf-modemd and libohf (ohf-ffi)
+      - name: Build release ohf-gui and ohf-modemd
         working-directory: native
-        run: cargo build --release --locked -p ohf-gui -p ohf-modemd -p ohf-ffi
+        run: cargo build --release --locked -p ohf-gui -p ohf-modemd
+
+      # Built in its own invocation so ohf-rig's `hardware` feature is NOT unified in: this is the
+      # exact configuration build_sdk.py ships (no cpal/ALSA/serialport in libohf).
+      - name: Build release libohf (ohf-ffi, shipped feature set) and verify no ALSA dependency
+        working-directory: native
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p ohf-ffi
+          readelf -d target/release/libohf.so | tee /tmp/ohf_needed.txt
+          if grep -q 'libasound' /tmp/ohf_needed.txt; then
+            echo "libohf.so must not depend on libasound (ohf-rig hardware feature leaked in)"; exit 1
+          fi
+          cargo rustc --release --locked -p ohf-ffi --lib --crate-type staticlib \
+            -- --print native-static-libs 2>&1 | tee /tmp/ohf_static_libs.txt
+          grep -o 'native-static-libs: .*' /tmp/ohf_static_libs.txt | sed 's/native-static-libs: //' \
+            > /tmp/ohf_static_libs.flags
+          test -s /tmp/ohf_static_libs.flags
 
       - name: Compile and run C99 (shared + static) & C++17 C ABI smoke tests
         run: |
@@ -224,7 +241,7 @@ jobs:
           cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Wall -Wextra -Werror \
             -Inative/crates/ohf-ffi/include \
             native/crates/ohf-ffi/examples/c_smoke.c \
-            native/target/release/libohf.a -lpthread -ldl -lm \
+            native/target/release/libohf.a $(cat /tmp/ohf_static_libs.flags) \
             -o /tmp/ohf_c_smoke_static
           /tmp/ohf_c_smoke_static
           c++ -std=c++17 -x c++ -fsyntax-only -Wall -Wextra -Werror \

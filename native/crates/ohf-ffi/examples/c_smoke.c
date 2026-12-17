@@ -294,11 +294,19 @@ int main(void) {
     cfg_a.bandplan_profile = "unrestricted";
     cfg_a.ignore_busy = 1;
     cfg_a.cw_id_enabled = 0;
+    /* In-process loopback: no radio PTT tail or relay, so skip the real-radio guards. */
+    cfg_a.rx_turnaround_sec = 0.0;
+    cfg_a.post_sack_yield_sec = 0.0;
+    cfg_a.ptt_lead_sec = 0.0;
 
     ohf_engine_config_t cfg_b = ohf_engine_config_default("N0BRAVO");
     cfg_b.bandplan_profile = "unrestricted";
     cfg_b.ignore_busy = 1;
     cfg_b.cw_id_enabled = 0;
+    /* In-process loopback: no radio PTT tail or relay, so skip the real-radio guards. */
+    cfg_b.rx_turnaround_sec = 0.0;
+    cfg_b.post_sack_yield_sec = 0.0;
+    cfg_b.ptt_lead_sec = 0.0;
 
     ohf_engine_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));

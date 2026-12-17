@@ -44,24 +44,76 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def libs_private_for_target(target: str) -> str:
-    if target.startswith("windows"):
-        return "-lws2_32 -lbcrypt -luserenv -lntdll"
-    if target.startswith("macos"):
-        return "-lpthread -lm"
-    return "-lpthread -ldl -lm"
+# Fallback only (used with `--skip-cargo`): the real list comes from rustc's
+# `--print native-static-libs` for the exact toolchain/target being packaged.
+FALLBACK_STATIC_LIBS = {
+    "windows": "kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:libcmt",
+    "macos": "-lSystem -lc -lm",
+    "linux": "-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc",
+}
 
 
-def render_pc_file(version: str, target: str, prefix: str = "/usr/local") -> str:
+def fallback_static_libs(target: str) -> list[str]:
+    key = "windows" if target.startswith("windows") else "macos" if target.startswith("macos") else "linux"
+    return FALLBACK_STATIC_LIBS[key].split()
+
+
+def parse_native_static_libs(output: str) -> list[str] | None:
+    """Extract the token list from rustc's `note: native-static-libs: ...` line."""
+    for line in output.splitlines():
+        marker = "native-static-libs:"
+        if marker in line:
+            return line.split(marker, 1)[1].split()
+    return None
+
+
+def query_native_static_libs(env: dict[str, str]) -> list[str]:
+    """Ask rustc which system libraries a C program must link next to `libohf.a` / `ohf.lib`."""
+    cmd = [
+        "cargo", "rustc", "--release", "--locked", "-p", "ohf-ffi", "--lib",
+        "--crate-type", "staticlib", "--", "--print", "native-static-libs",
+    ]
+    print(f"[sdk] $ {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=NATIVE_DIR, env=env, check=True, capture_output=True, text=True)
+    sys.stderr.write(proc.stderr)
+    libs = parse_native_static_libs(proc.stderr + "\n" + proc.stdout)
+    if not libs:
+        raise RuntimeError("rustc did not report native-static-libs for ohf-ffi")
+    return libs
+
+
+def msvc_link_split(libs: list[str]) -> tuple[list[str], list[str]]:
+    """Split MSVC tokens into `.lib` inputs and `/linker` options (e.g. `/defaultlib:libcmt`)."""
+    inputs = [t for t in libs if not t.startswith("/")]
+    opts = [t for t in libs if t.startswith("/")]
+    return inputs, opts
+
+
+def pc_libs_private(libs: list[str]) -> str:
+    """pkg-config spelling: MSVC `foo.lib` becomes `-lfoo`; linker-only options are dropped."""
+    out = []
+    for t in libs:
+        if t.startswith("/"):
+            continue
+        if t.lower().endswith(".lib"):
+            out.append(f"-l{t[:-4]}")
+        else:
+            out.append(t)
+    return " ".join(out)
+
+
+def render_pc_file(version: str, static_libs: list[str], prefix: str = "/usr/local") -> str:
     tpl = (FFI_DIR / "ohf.pc.in").read_text(encoding="utf-8")
     return (
         tpl.replace("@PREFIX@", prefix)
         .replace("@VERSION@", version)
-        .replace("@LIBS_PRIVATE@", libs_private_for_target(target))
+        .replace("@LIBS_PRIVATE@", pc_libs_private(static_libs))
     )
 
 
-def sdk_readme(version: str, target: str) -> str:
+def sdk_readme(version: str, target: str, static_libs: list[str]) -> str:
+    rpath = "@executable_path/lib" if target.startswith("macos") else "'$ORIGIN/lib'"
+    msvc_libs = " ".join(static_libs) if target.startswith("windows") else FALLBACK_STATIC_LIBS["windows"]
     return f"""# open-hf-2800 C ABI SDK (`libohf` {version} — {target})
 
 Self-contained C/C++ shared and static library for embedding the native Rust
@@ -79,14 +131,16 @@ Self-contained C/C++ shared and static library for embedding the native Rust
 ### Linux / macOS (shared)
 ```sh
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \\
-  -Llib -Wl,-rpath,lib -lohf -o c_smoke
+  -Llib -Wl,-rpath,{rpath} -lohf -o c_smoke
 ./c_smoke
 ```
+
+The rpath is relative to the executable, so `c_smoke` finds `lib/` from any working directory.
 
 ### Linux / macOS (static)
 ```sh
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \\
-  lib/libohf.a {libs_private_for_target(target)} -o c_smoke_static
+  lib/libohf.a {' '.join(static_libs) if not target.startswith("windows") else ''} -o c_smoke_static
 ./c_smoke_static
 ```
 
@@ -97,8 +151,12 @@ copy bin\\ohf.dll .
 c_smoke.exe
 ```
 
-For static linking on Windows (`lib\\ohf.lib`), define `/DOHF_STATIC` and link
-`ws2_32.lib bcrypt.lib userenv.lib ntdll.lib`.
+For static linking on Windows (`lib\\ohf.lib`, built with the static CRT, i.e. `/MT`):
+```bat
+cl /DOHF_STATIC /MT /Iinclude examples\\c_smoke.c /Fe:c_smoke_static.exe /link lib\\ohf.lib {msvc_libs}
+```
+(System libraries as reported by rustc `--print native-static-libs` for this build; also listed
+in `lib/pkgconfig/ohf.pc` `Libs.private`.)
 
 See `include/ohf.h` for full API documentation, memory ownership, and thread-safety rules.
 """
@@ -118,7 +176,9 @@ def cargo_env_for_target(target: str) -> dict[str, str]:
     return env
 
 
-def stage_sdk(version: str, target: str, stage_root: Path, build_dir: Path) -> Path:
+def stage_sdk(
+    version: str, target: str, stage_root: Path, build_dir: Path, static_libs: list[str]
+) -> Path:
     if stage_root.exists():
         shutil.rmtree(stage_root)
     inc_dir = stage_root / "include"
@@ -132,8 +192,8 @@ def stage_sdk(version: str, target: str, stage_root: Path, build_dir: Path) -> P
     shutil.copy2(FFI_DIR / "examples" / "c_smoke.c", ex_dir / "c_smoke.c")
     shutil.copy2(REPO_ROOT / "LICENSE", stage_root / "LICENSE")
     (stage_root / "BUILD-VERSION.txt").write_text(f"{version}\n", encoding="utf-8")
-    (stage_root / "README.md").write_text(sdk_readme(version, target), encoding="utf-8")
-    (pc_dir / "ohf.pc").write_text(render_pc_file(version, target), encoding="utf-8")
+    (stage_root / "README.md").write_text(sdk_readme(version, target, static_libs), encoding="utf-8")
+    (pc_dir / "ohf.pc").write_text(render_pc_file(version, static_libs), encoding="utf-8")
     stage_rust_licenses(stage_root / "licenses", native_dir=NATIVE_DIR)
 
     sysname = platform.system().lower()
@@ -172,7 +232,7 @@ def stage_sdk(version: str, target: str, stage_root: Path, build_dir: Path) -> P
     return stage_root
 
 
-def smoke_test_sdk(stage_root: Path, target: str) -> None:
+def smoke_test_sdk(stage_root: Path, target: str, static_libs: list[str]) -> None:
     inc = stage_root / "include"
     lib = stage_root / "lib"
     src = stage_root / "examples" / "c_smoke.c"
@@ -201,6 +261,28 @@ def smoke_test_sdk(stage_root: Path, target: str) -> None:
                 cwd=tmp,
             )
             run([str(exe)], cwd=tmp)
+            # Static ohf.lib link + run (verifies the documented system library list)
+            exe_static = tmp / "c_smoke_static.exe"
+            win_inputs, win_opts = msvc_link_split(static_libs)
+            run(
+                [
+                    cl,
+                    "/nologo",
+                    "/W4",
+                    "/WX",
+                    "/MT",
+                    "/DOHF_STATIC",
+                    f"/I{inc}",
+                    str(src),
+                    f"/Fe:{exe_static}",
+                    "/link",
+                    str(lib / "ohf.lib"),
+                    *win_inputs,
+                    *win_opts,
+                ],
+                cwd=tmp,
+            )
+            run([str(exe_static)], cwd=tmp)
             # C++17 header cleanliness check on MSVC
             run(
                 [
@@ -244,7 +326,6 @@ def smoke_test_sdk(stage_root: Path, target: str) -> None:
 
             # 2. Static library link + run (verifies Libs.private completeness)
             exe_static = tmp / "c_smoke_static"
-            static_libs = libs_private_for_target(target).split()
             run(
                 [
                     cc,
@@ -338,19 +419,20 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.skip_cargo:
-        run(
-            ["cargo", "build", "--release", "--locked", "-p", "ohf-ffi"],
-            cwd=NATIVE_DIR,
-            env=cargo_env_for_target(args.target),
-        )
+        env = cargo_env_for_target(args.target)
+        run(["cargo", "build", "--release", "--locked", "-p", "ohf-ffi"], cwd=NATIVE_DIR, env=env)
+        static_libs = query_native_static_libs(env)
+    else:
+        static_libs = fallback_static_libs(args.target)
+    print(f"[sdk] static link system libs: {' '.join(static_libs)}", flush=True)
 
     stem = f"open-hf-2800-{args.version}-sdk-{args.target}"
     stage_root = REPO_ROOT / "dist" / "sdk" / stem
     build_dir = NATIVE_DIR / "target" / "release"
-    stage_sdk(args.version, args.target, stage_root, build_dir)
+    stage_sdk(args.version, args.target, stage_root, build_dir, static_libs)
 
     if args.smoke_test:
-        smoke_test_sdk(stage_root, args.target)
+        smoke_test_sdk(stage_root, args.target, static_libs)
 
     is_zip = args.target.startswith("windows")
     archive = archive_sdk(stage_root, args.out_dir, stem, is_zip=is_zip)

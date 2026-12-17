@@ -31,16 +31,21 @@ Pre-built platform SDK archives (`open-hf-2800-<version>-sdk-<target>.tar.gz` / 
 ### Linux / macOS
 
 ```sh
-# Shared library
+# Shared library (Linux: '$ORIGIN/lib'; macOS: @executable_path/lib)
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \
-  -Llib -Wl,-rpath,lib -lohf -o c_smoke
+  -Llib -Wl,-rpath,'$ORIGIN/lib' -lohf -o c_smoke
 ./c_smoke
 
-# Static library (Linux; omit -ldl on macOS)
+# Static library: add the system libraries from `Libs.private` in lib/pkgconfig/ohf.pc
+# (generated from rustc `--print native-static-libs`; the SDK README lists them too)
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \
-  lib/libohf.a -lpthread -ldl -lm -o c_smoke_static
+  lib/libohf.a $(PKG_CONFIG_PATH=lib/pkgconfig pkg-config --static --libs-only-l --libs-only-other ohf | sed 's/-lohf//') \
+  -o c_smoke_static
 ./c_smoke_static
 ```
+
+A relative rpath such as `-Wl,-rpath,lib` is resolved against the *current directory*, not the
+executable, so use `$ORIGIN` / `@executable_path` (or an absolute path).
 
 ### Windows (MSVC)
 
@@ -50,7 +55,7 @@ copy bin\ohf.dll .
 c_smoke.exe
 ```
 
-To link statically against `ohf.lib` on Windows, define `OHF_STATIC` before including `ohf.h` and link `ws2_32.lib bcrypt.lib userenv.lib ntdll.lib`.
+To link statically against `ohf.lib` on Windows, define `OHF_STATIC` before including `ohf.h`, compile with the static CRT (`/MT`, as `ohf.lib` is built `+crt-static`), and link the system libraries listed in the SDK `README.md` (taken from rustc `--print native-static-libs` for that build; the release job smoke-tests exactly that command).
 
 ## Safety, Memory Ownership & Threading Rules
 
@@ -64,6 +69,19 @@ To link statically against `ohf.lib` on Windows, define `OHF_STATIC` before incl
 5. **Threading:**
    - `ohf_phy_t`, `ohf_busy_t`, and `ohf_detector_t` require external synchronization if shared across threads.
    - `ohf_engine_t` is internally thread-safe; callbacks fire on its internal worker thread(s), so `user_data` must remain valid until `ohf_engine_stop()` or `ohf_engine_free()` returns.
+
+## Driving a Real Radio with `ohf_engine_t`
+
+- **Half-duplex timing:** `ohf_engine_config_default()` sets `rx_turnaround_sec = 0.38`,
+  `post_sack_yield_sec = 1.8` and `ptt_lead_sec = 0.12`, the same guards the built-in soundcard
+  backend uses so replies never clip into the peer's PTT tail / RX mute. Set them to `0.0` only for
+  in-process loopback (as `c_smoke.c` does).
+- **Abort / TX Hold:** `on_tx_audio` is synchronous. A host that blocks while the burst plays must
+  stop when `on_tx_abort` fires (or `ohf_engine_tx_abort_requested()` turns non-zero) so Abort,
+  TX Hold and `ohf_engine_stop()` really drop PTT mid-burst. Enforce your own PTT timeout as well.
+- **Narrow slots:** narrow (500 Hz) bursts are heard only on `wide_carrier_hz` unless you list the
+  slot centers in `cfg.narrow_slots_hz` (e.g. `{600, 1150, 1700, 2250}`) or call
+  `ohf_engine_set_narrow_slots_hz()` at runtime.
 
 ## Reference Example
 

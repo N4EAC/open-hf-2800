@@ -719,6 +719,44 @@ Tests (ohf-phy):
 - `axpy_zero_scale_keeps_nan_parity` and `force_scalar_is_bit_identical_to_reference` in `simd.rs`.
 - `soft_symbols_refuse_more_than_128_points` in `constellations.rs`.
 
+## v0.5.4 C ABI (`libohf` / `ohf.h`, `feat/v0.5.4-c-abi-ffi`)
+
+### Claude's review fixes (2026-12-17)
+
+`FfiRigBackend` (in `ohf-ffi`) is what a third-party host uses to drive a **real radio**, so it must
+behave like `SoundcardRigBackend`, not like the zero-latency simulators:
+
+1. **No stale abort latch.** `transmit()` clears `abort_flag` at the start of every burst, and
+   `set_tx_inhibit(false)` clears it too. Before, TX Hold ON→OFF (or an Abort) while idle latched the
+   flag and silently swallowed the next burst. Test:
+   `idle_tx_hold_toggle_or_abort_does_not_swallow_next_burst`.
+2. **The host can be told to stop a burst.** `on_tx_audio` is synchronous, so Abort / TX Hold / stop
+   fire the new `on_tx_abort` callback (once per burst, from the requesting thread). The host can also
+   poll `ohf_engine_tx_abort_requested()`. Hosts must also enforce their own PTT timeout. Test:
+   `abort_and_tx_hold_signal_host_to_stop_blocking_playback`.
+3. **Real-radio timing by default.** The `ohf_engine_config_t` fields `rx_turnaround_sec` (0.38),
+   `post_sack_yield_sec` (1.8) and `ptt_lead_sec` (0.12, abortable) mirror the soundcard backend. Set
+   them to 0 only for in-process loopback (`c_smoke.c` and the Rust tests do). Tests:
+   `engine_config_applies_real_radio_timing_defaults_and_overrides`,
+   `ptt_lead_precedes_audio_and_is_abortable`.
+4. **Narrow slots.** The config fields `narrow_slots_hz` / `num_narrow_slots` plus
+   `ohf_engine_set_narrow_slots_hz()` and `get/set_narrow_slots_hz` overrides. NULL/0 keeps
+   single-carrier mode. Test: `engine_hears_narrow_bursts_on_configured_off_center_slots`.
+5. **CI builds `-p ohf-ffi` alone.** It is built without ohf-rig `hardware`, which is the shipped
+   configuration. CI asserts `libohf.so` has no `libasound` DT_NEEDED and links the static smoke test
+   with rustc's `--print native-static-libs`.
+6. **`build_sdk.py` derives the static-link system libraries from rustc.** They feed `ohf.pc`
+   `Libs.private` and the README, and are no longer hand-written. The Windows release job now also
+   links and runs `c_smoke` against `ohf.lib` with `/DOHF_STATIC /MT`.
+7. **Docs and README use `$ORIGIN/lib` / `@executable_path/lib` rpaths**, not the cwd-relative `lib`.
+
+**Rules for this crate:**
+- When you add an `ohf_engine_config_t` or `ohf_engine_callbacks_t` field, append it at the end and
+  update `ohf.h`, `ohf_engine_config_default`, the `None` callbacks table, and `c_smoke.c` together.
+  The struct sizes are checked for equality.
+- Any `L2RigBackend` hook that the soundcard backend overrides for real-radio behaviour (timing,
+  abort, slots) must be considered for `FfiRigBackend` too.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

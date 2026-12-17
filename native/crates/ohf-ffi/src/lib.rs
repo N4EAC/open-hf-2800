@@ -1056,7 +1056,36 @@ pub struct OhfEngineConfig {
     pub monitor_dgrams: i32,
     pub cw_id_enabled: i32,
     pub enforce_bandplan: i32,
+    /// Half-duplex RX→TX turnaround guard (seconds) after a received burst before keying a reply.
+    /// Default 0.38 s (real radio); set 0.0 for in-process loopback. Negative/non-finite = default.
+    pub rx_turnaround_sec: f64,
+    /// Yield (seconds) after a mid-transfer SACK / HARQ NACK. Default 1.8 s; 0.0 for loopback.
+    pub post_sack_yield_sec: f64,
+    /// Delay (seconds) between `on_ptt(1)` and `on_tx_audio` so the radio's T/R relay settles.
+    /// Default 0.12 s; 0.0 for loopback or when the host adds its own lead.
+    pub ptt_lead_sec: f64,
+    /// Optional 500 Hz narrow RX monitor slot centers (Hz). NULL/0 = single-carrier mode (narrow
+    /// bursts heard only on `wide_carrier_hz`, same as the soundcard backend's default).
+    pub narrow_slots_hz: *const f64,
+    pub num_narrow_slots: usize,
 }
+
+const DEFAULT_RX_TURNAROUND_SEC: f64 = 0.38;
+const DEFAULT_POST_SACK_YIELD_SEC: f64 = 1.8;
+const DEFAULT_PTT_LEAD_SEC: f64 = 0.12;
+/// Longest single guard/yield/lead the C config may request (keeps a typo from stalling the link).
+const MAX_TIMING_SEC: f64 = 10.0;
+
+fn timing_or_default(v: f64, default: f64) -> Duration {
+    let s = if v.is_finite() && v >= 0.0 {
+        v.min(MAX_TIMING_SEC)
+    } else {
+        default
+    };
+    Duration::from_secs_f64(s)
+}
+
+pub type OhfTxAbortCb = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
 
 pub type OhfTxAudioCb = Option<
     unsafe extern "C" fn(
@@ -1121,6 +1150,9 @@ pub struct OhfEngineCallbacks {
     pub on_state_change: OhfStateChangeCb,
     pub on_stream_abort: OhfStreamAbortCb,
     pub on_event_json: OhfEventJsonCb,
+    /// Called (from the thread requesting it) when Abort / TX Hold / stop wants the burst that
+    /// `on_tx_audio` is currently playing cut short: the host must stop playback and return.
+    pub on_tx_abort: OhfTxAbortCb,
 }
 
 struct TxActiveGuard<'a> {
@@ -1142,51 +1174,81 @@ impl Drop for TxActiveGuard<'_> {
     }
 }
 
+/// Half-duplex timing applied by [`FfiRigBackend`] (real-radio defaults; zero for loopback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FfiTiming {
+    rx_turnaround: Duration,
+    post_sack_yield: Duration,
+    ptt_lead: Duration,
+}
+
+impl Default for FfiTiming {
+    fn default() -> Self {
+        Self {
+            rx_turnaround: Duration::from_secs_f64(DEFAULT_RX_TURNAROUND_SEC),
+            post_sack_yield: Duration::from_secs_f64(DEFAULT_POST_SACK_YIELD_SEC),
+            ptt_lead: Duration::from_secs_f64(DEFAULT_PTT_LEAD_SEC),
+        }
+    }
+}
+
 struct FfiRigBackend {
     detector: Mutex<MultiSlotBurstDetector>,
+    narrow_slots_hz: Mutex<Vec<f32>>,
     rx_queue: Mutex<VecDeque<RxBurstPacket>>,
     rx_cv: Condvar,
     tx_audio_cb: OhfTxAudioCb,
     ptt_cb: OhfPttCb,
+    tx_abort_cb: OhfTxAbortCb,
     user_data: SendUserData,
+    timing: FfiTiming,
     dial_freq_hz: Mutex<Option<f64>>,
     tx_gain: Mutex<f64>,
     tx_inhibit: AtomicBool,
     tx_stop: AtomicBool,
     abort_flag: AtomicBool,
+    abort_notified: AtomicBool,
     tx_active: AtomicBool,
     last_tx_aborted: AtomicBool,
     last_tx_keyed: AtomicBool,
 }
 
 impl FfiRigBackend {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         fs_audio: f64,
         wide_carrier_hz: f64,
+        narrow_slots_hz: &[f64],
         initial_dial_hz: Option<f64>,
-        tx_audio_cb: OhfTxAudioCb,
-        ptt_cb: OhfPttCb,
+        timing: FfiTiming,
+        cbs: &OhfEngineCallbacks,
         user_data: SendUserData,
     ) -> Self {
+        let det = MultiSlotBurstDetector::new(
+            fs_audio,
+            wide_carrier_hz,
+            narrow_slots_hz,
+            true,
+            if narrow_slots_hz.is_empty() { 0.25 } else { 0.35 },
+            None,
+        );
+        let applied: Vec<f32> = det.narrow_slots_hz.iter().map(|&f| f as f32).collect();
         Self {
-            detector: Mutex::new(MultiSlotBurstDetector::new(
-                fs_audio,
-                wide_carrier_hz,
-                &[],
-                true,
-                0.25,
-                None,
-            )),
+            detector: Mutex::new(det),
+            narrow_slots_hz: Mutex::new(applied),
             rx_queue: Mutex::new(VecDeque::new()),
             rx_cv: Condvar::new(),
-            tx_audio_cb,
-            ptt_cb,
+            tx_audio_cb: cbs.on_tx_audio,
+            ptt_cb: cbs.on_ptt,
+            tx_abort_cb: cbs.on_tx_abort,
             user_data,
+            timing,
             dial_freq_hz: Mutex::new(initial_dial_hz),
             tx_gain: Mutex::new(1.0),
             tx_inhibit: AtomicBool::new(false),
             tx_stop: AtomicBool::new(false),
             abort_flag: AtomicBool::new(false),
+            abort_notified: AtomicBool::new(false),
             tx_active: AtomicBool::new(false),
             last_tx_aborted: AtomicBool::new(false),
             last_tx_keyed: AtomicBool::new(false),
@@ -1223,18 +1285,60 @@ impl FfiRigBackend {
         q.push_back(pkt);
         self.rx_cv.notify_all();
     }
+
+    /// True while a burst is keyed and Abort / TX Hold / stop has asked for it to be cut short.
+    fn tx_abort_requested(&self) -> bool {
+        self.tx_active.load(Ordering::Acquire) && self.abort_pending()
+    }
+
+    fn abort_pending(&self) -> bool {
+        self.abort_flag.load(Ordering::Acquire)
+            || self.tx_stop.load(Ordering::Acquire)
+            || self.tx_inhibit.load(Ordering::Acquire)
+    }
+
+    /// Tell the host (once per burst) to stop the audio `on_tx_audio` is playing right now.
+    fn notify_host_abort(&self) {
+        if !self.tx_active.load(Ordering::Acquire) {
+            return;
+        }
+        if self.abort_notified.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(cb) = self.tx_abort_cb {
+            // SAFETY: caller supplied `cb` and valid, thread-safe `user_data` for engine lifetime.
+            unsafe { cb(self.user_data.as_ptr()) };
+        }
+    }
+
+    /// Sleep up to `d`, returning `false` early if the burst is aborted meanwhile.
+    fn wait_unless_aborted(&self, d: Duration) -> bool {
+        let deadline = std::time::Instant::now() + d;
+        loop {
+            if self.abort_pending() {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
+    }
 }
 
 impl L2RigBackend for FfiRigBackend {
     fn transmit(&self, _baseband_iq: &[num_complex::Complex64], usb_audio: &[f64]) {
-        if self.tx_stop.load(Ordering::Acquire)
-            || self.tx_inhibit.load(Ordering::Acquire)
-            || self.abort_flag.swap(false, Ordering::AcqRel)
-        {
+        if self.tx_stop.load(Ordering::Acquire) || self.tx_inhibit.load(Ordering::Acquire) {
             self.last_tx_aborted.store(true, Ordering::Release);
             self.last_tx_keyed.store(false, Ordering::Release);
             return;
         }
+        // A new burst starts with no pending abort: an Abort / TX Hold requested while idle must
+        // not cancel the first transmission after the hold is lifted (the engine only aborts an
+        // in-flight burst via `is_tx_active()`, so nothing real is lost by clearing it here).
+        self.abort_flag.store(false, Ordering::Release);
+        self.abort_notified.store(false, Ordering::Release);
         self.last_tx_aborted.store(false, Ordering::Release);
         self.last_tx_keyed.store(true, Ordering::Release);
         self.tx_active.store(true, Ordering::Release);
@@ -1253,22 +1357,27 @@ impl L2RigBackend for FfiRigBackend {
             // SAFETY: caller supplied `ptt` and valid `user_data` for engine lifetime.
             unsafe { ptt(1, self.user_data.as_ptr()) };
             guard.keyed = true;
-        }
-        if let Some(tx_cb) = self.tx_audio_cb {
-            let ptr = if f32_audio.is_empty() {
-                ptr::null()
-            } else {
-                f32_audio.as_ptr()
-            };
-            // SAFETY: caller supplied `tx_cb` and valid `user_data` for engine lifetime.
-            unsafe {
-                tx_cb(ptr, f32_audio.len(), AUDIO_FS_HZ, self.user_data.as_ptr());
+            if !self.timing.ptt_lead.is_zero() && !self.wait_unless_aborted(self.timing.ptt_lead)
+            {
+                self.last_tx_aborted.store(true, Ordering::Release);
+                drop(guard);
+                return;
             }
         }
-        if self.abort_flag.swap(false, Ordering::AcqRel)
-            || self.tx_stop.load(Ordering::Acquire)
-            || self.tx_inhibit.load(Ordering::Acquire)
-        {
+        if let Some(tx_cb) = self.tx_audio_cb {
+            if !self.abort_pending() {
+                let ptr = if f32_audio.is_empty() {
+                    ptr::null()
+                } else {
+                    f32_audio.as_ptr()
+                };
+                // SAFETY: caller supplied `tx_cb` and valid `user_data` for engine lifetime.
+                unsafe {
+                    tx_cb(ptr, f32_audio.len(), AUDIO_FS_HZ, self.user_data.as_ptr());
+                }
+            }
+        }
+        if self.abort_pending() {
             self.last_tx_aborted.store(true, Ordering::Release);
         }
         drop(guard);
@@ -1313,9 +1422,18 @@ impl L2RigBackend for FfiRigBackend {
         self.last_tx_keyed.load(Ordering::Acquire)
     }
 
+    fn rx_turnaround_guard(&self) -> Duration {
+        self.timing.rx_turnaround
+    }
+
+    fn post_sack_yield(&self) -> Duration {
+        self.timing.post_sack_yield
+    }
+
     fn abort_tx(&self) {
         self.abort_flag.store(true, Ordering::Release);
         self.last_tx_aborted.store(true, Ordering::Release);
+        self.notify_host_abort();
         let _guard = self.rx_queue.lock().unwrap();
         self.rx_cv.notify_all();
     }
@@ -1324,6 +1442,7 @@ impl L2RigBackend for FfiRigBackend {
         self.tx_stop.store(true, Ordering::Release);
         self.abort_flag.store(true, Ordering::Release);
         self.last_tx_aborted.store(true, Ordering::Release);
+        self.notify_host_abort();
         let _guard = self.rx_queue.lock().unwrap();
         self.rx_cv.notify_all();
     }
@@ -1338,7 +1457,26 @@ impl L2RigBackend for FfiRigBackend {
         if enabled {
             self.abort_flag.store(true, Ordering::Release);
             self.last_tx_aborted.store(true, Ordering::Release);
+            self.notify_host_abort();
+        } else {
+            self.abort_flag.store(false, Ordering::Release);
         }
+    }
+
+    fn get_narrow_slots_hz(&self) -> Vec<f32> {
+        self.narrow_slots_hz.lock().unwrap().clone()
+    }
+
+    fn set_narrow_slots_hz(&self, slots_hz: &[f64]) -> Option<Vec<f32>> {
+        // Update the reported list while still holding the detector lock (#69 ordering).
+        let mut det = self.detector.lock().unwrap();
+        let applied: Vec<f32> = det
+            .set_narrow_slots(slots_hz)
+            .into_iter()
+            .map(|f| f as f32)
+            .collect();
+        *self.narrow_slots_hz.lock().unwrap() = applied.clone();
+        Some(applied)
     }
 
     fn notify_peer_frame_decoded(&self) {
@@ -1435,6 +1573,11 @@ pub extern "C" fn ohf_engine_config_default(callsign: *const c_char) -> OhfEngin
         monitor_dgrams: 0,
         cw_id_enabled: 1,
         enforce_bandplan: 0,
+        rx_turnaround_sec: DEFAULT_RX_TURNAROUND_SEC,
+        post_sack_yield_sec: DEFAULT_POST_SACK_YIELD_SEC,
+        ptt_lead_sec: DEFAULT_PTT_LEAD_SEC,
+        narrow_slots_hz: ptr::null(),
+        num_narrow_slots: 0,
     }
 }
 
@@ -1484,6 +1627,7 @@ pub unsafe extern "C" fn ohf_engine_new(
                 on_state_change: None,
                 on_stream_abort: None,
                 on_event_json: None,
+                on_tx_abort: None,
             },
         };
 
@@ -1504,14 +1648,14 @@ pub unsafe extern "C" fn ohf_engine_new(
         };
 
         let ud = SendUserData(user_data);
-        let backend = Arc::new(FfiRigBackend::new(
-            fs,
-            wc,
-            dial,
-            c_cbs.on_tx_audio,
-            c_cbs.on_ptt,
-            ud,
-        ));
+        let slots = slice_from_ffi(c.narrow_slots_hz, c.num_narrow_slots, "cfg.narrow_slots_hz")
+            .map_err(|(_, m)| m)?;
+        let timing = FfiTiming {
+            rx_turnaround: timing_or_default(c.rx_turnaround_sec, DEFAULT_RX_TURNAROUND_SEC),
+            post_sack_yield: timing_or_default(c.post_sack_yield_sec, DEFAULT_POST_SACK_YIELD_SEC),
+            ptt_lead: timing_or_default(c.ptt_lead_sec, DEFAULT_PTT_LEAD_SEC),
+        };
+        let backend = Arc::new(FfiRigBackend::new(fs, wc, slots, dial, timing, &c_cbs, ud));
 
         let mut ecfg = EngineConfig::new(call);
         ecfg.bandplan_profile = profile;
@@ -1987,6 +2131,37 @@ pub unsafe extern "C" fn ohf_engine_set_ignore_busy(
     })
 }
 
+/// Poll from inside a blocking `on_tx_audio`: non-zero once Abort / TX Hold / stop wants the
+/// burst being played cut short (same condition that fires `on_tx_abort`).
+#[no_mangle]
+pub unsafe extern "C" fn ohf_engine_tx_abort_requested(eng: *const OhfEngine) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        eng.as_ref()
+            .map(|e| i32::from(e.backend.tx_abort_requested()))
+            .unwrap_or(0)
+    }))
+    .unwrap_or_default()
+}
+
+/// Replace the live 500 Hz narrow RX monitor slots (`NULL`/0 = single-carrier mode).
+#[no_mangle]
+pub unsafe extern "C" fn ohf_engine_set_narrow_slots_hz(
+    eng: *mut OhfEngine,
+    slots_hz: *const f64,
+    num_slots: usize,
+) -> OhfStatus {
+    ffi_status(|| {
+        let Some(e) = eng.as_ref() else {
+            return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
+        };
+        let slots = slice_from_ffi(slots_hz, num_slots, "slots_hz")?;
+        e.engine
+            .set_narrow_slots_hz(slots)
+            .map(|_| ())
+            .map_err(|msg| (OhfStatus::ErrEngine, msg))
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ohf_engine_get_status_json(
     eng: *mut OhfEngine,
@@ -2349,6 +2524,305 @@ mod tests {
         }
     }
 
+    /// In-process loopback has no PTT tail or relay: drop the real-radio guards.
+    fn set_loopback_timing(cfg: &mut OhfEngineConfig) {
+        cfg.rx_turnaround_sec = 0.0;
+        cfg.post_sack_yield_sec = 0.0;
+        cfg.ptt_lead_sec = 0.0;
+    }
+
+    fn no_callbacks() -> OhfEngineCallbacks {
+        OhfEngineCallbacks {
+            struct_size: std::mem::size_of::<OhfEngineCallbacks>() as u32,
+            on_tx_audio: None,
+            on_ptt: None,
+            on_stream_data: None,
+            on_dgram_rx: None,
+            on_state_change: None,
+            on_stream_abort: None,
+            on_event_json: None,
+            on_tx_abort: None,
+        }
+    }
+
+    struct TxCtx {
+        tx_calls: AtomicUsize,
+        ptt_events: Mutex<Vec<i32>>,
+        abort_calls: AtomicUsize,
+        aborted: AtomicBool,
+        saw_abort_requested: AtomicBool,
+        backend: Mutex<Option<Arc<FfiRigBackend>>>,
+    }
+
+    impl TxCtx {
+        fn new() -> Box<Self> {
+            Box::new(Self {
+                tx_calls: AtomicUsize::new(0),
+                ptt_events: Mutex::new(Vec::new()),
+                abort_calls: AtomicUsize::new(0),
+                aborted: AtomicBool::new(false),
+                saw_abort_requested: AtomicBool::new(false),
+                backend: Mutex::new(None),
+            })
+        }
+    }
+
+    unsafe extern "C" fn ctx_on_tx(_s: *const f32, _n: usize, _fs: u32, ud: *mut c_void) {
+        (*(ud as *const TxCtx)).tx_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Plays "forever" like a blocking sound-card write until the engine asks it to stop.
+    unsafe extern "C" fn ctx_on_tx_blocking(_s: *const f32, _n: usize, _fs: u32, ud: *mut c_void) {
+        let ctx = &*(ud as *const TxCtx);
+        ctx.tx_calls.fetch_add(1, Ordering::SeqCst);
+        let backend = ctx.backend.lock().unwrap().clone().unwrap();
+        let t0 = std::time::Instant::now();
+        while !ctx.aborted.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+            if backend.tx_abort_requested() {
+                ctx.saw_abort_requested.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if backend.tx_abort_requested() {
+            ctx.saw_abort_requested.store(true, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn ctx_on_ptt(keyed: i32, ud: *mut c_void) {
+        (*(ud as *const TxCtx)).ptt_events.lock().unwrap().push(keyed);
+    }
+
+    unsafe extern "C" fn ctx_on_abort(ud: *mut c_void) {
+        let ctx = &*(ud as *const TxCtx);
+        ctx.abort_calls.fetch_add(1, Ordering::SeqCst);
+        ctx.aborted.store(true, Ordering::SeqCst);
+    }
+
+    fn test_backend(ctx: &TxCtx, cbs: &OhfEngineCallbacks, timing: FfiTiming) -> Arc<FfiRigBackend> {
+        let b = Arc::new(FfiRigBackend::new(
+            AUDIO_FS_HZ as f64,
+            USB_CARRIER_HZ as f64,
+            &[],
+            None,
+            timing,
+            cbs,
+            SendUserData(ctx as *const TxCtx as *mut c_void),
+        ));
+        *ctx.backend.lock().unwrap() = Some(Arc::clone(&b));
+        b
+    }
+
+    /// Test-only view of an engine's backend (the handle stays valid until `ohf_engine_free`).
+    unsafe fn backend_of<'a>(eng: *mut OhfEngine) -> &'a FfiRigBackend {
+        &(*eng).backend
+    }
+
+    fn zero_timing() -> FfiTiming {
+        FfiTiming {
+            rx_turnaround: Duration::ZERO,
+            post_sack_yield: Duration::ZERO,
+            ptt_lead: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn idle_tx_hold_toggle_or_abort_does_not_swallow_next_burst() {
+        let ctx = TxCtx::new();
+        let mut cbs = no_callbacks();
+        cbs.on_tx_audio = Some(ctx_on_tx);
+        let b = test_backend(&ctx, &cbs, zero_timing());
+        let audio = vec![0.1_f64; 480];
+
+        // TX Hold ON then OFF while idle: the next burst must still key and play.
+        b.set_tx_inhibit(true);
+        b.transmit(&[], &audio);
+        assert_eq!(ctx.tx_calls.load(Ordering::SeqCst), 0, "held burst must not play");
+        assert!(b.was_tx_aborted() && !b.was_tx_keyed());
+        b.set_tx_inhibit(false);
+        b.transmit(&[], &audio);
+        assert_eq!(ctx.tx_calls.load(Ordering::SeqCst), 1, "first burst after TX Hold OFF was lost");
+        assert!(!b.was_tx_aborted() && b.was_tx_keyed());
+
+        // An abort requested while nothing is keyed must not cancel the following burst either.
+        b.abort_tx();
+        b.transmit(&[], &audio);
+        assert_eq!(ctx.tx_calls.load(Ordering::SeqCst), 2, "stale idle abort swallowed a burst");
+        assert!(!b.was_tx_aborted() && b.was_tx_keyed());
+        *ctx.backend.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn abort_and_tx_hold_signal_host_to_stop_blocking_playback() {
+        for how in ["abort", "hold", "stop"] {
+            let ctx = TxCtx::new();
+            let mut cbs = no_callbacks();
+            cbs.on_tx_audio = Some(ctx_on_tx_blocking);
+            cbs.on_ptt = Some(ctx_on_ptt);
+            cbs.on_tx_abort = Some(ctx_on_abort);
+            let b = test_backend(&ctx, &cbs, zero_timing());
+            let b2 = Arc::clone(&b);
+            let killer = std::thread::spawn(move || {
+                while !b2.is_tx_active() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                match how {
+                    "abort" => b2.abort_tx(),
+                    "hold" => b2.set_tx_inhibit(true),
+                    _ => b2.stop_tx(),
+                }
+            });
+            let t0 = std::time::Instant::now();
+            b.transmit(&[], &[0.1_f64; 4800]);
+            let took = t0.elapsed();
+            killer.join().unwrap();
+            assert!(took < Duration::from_secs(2), "{how}: playback not interrupted ({took:?})");
+            assert_eq!(ctx.abort_calls.load(Ordering::SeqCst), 1, "{how}: on_tx_abort once");
+            assert!(ctx.saw_abort_requested.load(Ordering::SeqCst), "{how}: poll never saw abort");
+            assert!(b.was_tx_aborted(), "{how}: burst must be reported aborted");
+            assert_eq!(*ctx.ptt_events.lock().unwrap(), vec![1, 0], "{how}: PTT must drop");
+            assert!(!b.is_tx_active() && !b.tx_abort_requested());
+            *ctx.backend.lock().unwrap() = None;
+        }
+    }
+
+    #[test]
+    fn ptt_lead_precedes_audio_and_is_abortable() {
+        let ctx = TxCtx::new();
+        let mut cbs = no_callbacks();
+        cbs.on_tx_audio = Some(ctx_on_tx);
+        cbs.on_ptt = Some(ctx_on_ptt);
+        let timing = FfiTiming {
+            ptt_lead: Duration::from_millis(150),
+            ..zero_timing()
+        };
+        let b = test_backend(&ctx, &cbs, timing);
+        let t0 = std::time::Instant::now();
+        b.transmit(&[], &[0.1_f64; 48]);
+        assert!(t0.elapsed() >= Duration::from_millis(150), "PTT lead not applied");
+        assert_eq!(ctx.tx_calls.load(Ordering::SeqCst), 1);
+
+        let b2 = Arc::clone(&b);
+        let killer = std::thread::spawn(move || {
+            while !b2.is_tx_active() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            b2.abort_tx();
+        });
+        b.transmit(&[], &[0.1_f64; 48]);
+        killer.join().unwrap();
+        assert_eq!(ctx.tx_calls.load(Ordering::SeqCst), 1, "aborted during lead: no audio");
+        assert!(b.was_tx_aborted() && b.was_tx_keyed());
+        assert_eq!(*ctx.ptt_events.lock().unwrap(), vec![1, 0, 1, 0]);
+        *ctx.backend.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn engine_config_applies_real_radio_timing_defaults_and_overrides() {
+        unsafe {
+            let call = CString::new("NT7S").unwrap();
+            let cfg = ohf_engine_config_default(call.as_ptr());
+            assert_eq!(cfg.rx_turnaround_sec, 0.38);
+            assert_eq!(cfg.post_sack_yield_sec, 1.8);
+            assert_eq!(cfg.ptt_lead_sec, 0.12);
+            let cbs = no_callbacks();
+            let eng = ohf_engine_new(&cfg, &cbs, ptr::null_mut());
+            assert!(!eng.is_null());
+            let be = backend_of(eng);
+            assert_eq!(be.rx_turnaround_guard(), Duration::from_millis(380));
+            assert_eq!(be.post_sack_yield(), Duration::from_millis(1800));
+            assert_eq!(be.timing.ptt_lead, Duration::from_millis(120));
+            ohf_engine_free(eng);
+
+            let mut lo = cfg;
+            set_loopback_timing(&mut lo);
+            let eng = ohf_engine_new(&lo, &cbs, ptr::null_mut());
+            assert_eq!(backend_of(eng).timing, zero_timing());
+            ohf_engine_free(eng);
+
+            let mut bad = cfg;
+            bad.rx_turnaround_sec = -1.0;
+            bad.post_sack_yield_sec = f64::NAN;
+            bad.ptt_lead_sec = 1e9;
+            let eng = ohf_engine_new(&bad, &cbs, ptr::null_mut());
+            let t = backend_of(eng).timing;
+            assert_eq!(t.rx_turnaround, Duration::from_millis(380));
+            assert_eq!(t.post_sack_yield, Duration::from_millis(1800));
+            assert_eq!(t.ptt_lead, Duration::from_secs(10));
+            ohf_engine_free(eng);
+        }
+    }
+
+    #[test]
+    fn engine_hears_narrow_bursts_on_configured_off_center_slots() {
+        unsafe {
+            let phy = ohf_phy_new(0);
+            let call = CString::new("NT7S").unwrap();
+            let msg = b"NARROW SLOT";
+            let mut tx_slot = MaybeUninit::<OhfTxBurst>::uninit();
+            assert_eq!(
+                ohf_phy_encode_burst(
+                    phy,
+                    msg.as_ptr(),
+                    msg.len(),
+                    OhfGear::N1 as i32,
+                    call.as_ptr(),
+                    7,
+                    0,
+                    1150.0,
+                    0.0,
+                    tx_slot.as_mut_ptr()
+                ),
+                OhfStatus::Ok
+            );
+            let mut tx = tx_slot.assume_init();
+            let mut stream = vec![0.0_f32; 24_000];
+            stream.extend_from_slice(slice::from_raw_parts(tx.audio, tx.audio_len));
+            stream.extend_from_slice(&[0.0_f32; 24_000]);
+
+            let run = |slots: &[f64]| -> Option<f64> {
+                let mut cfg = ohf_engine_config_default(call.as_ptr());
+                set_loopback_timing(&mut cfg);
+                cfg.narrow_slots_hz = if slots.is_empty() { ptr::null() } else { slots.as_ptr() };
+                cfg.num_narrow_slots = slots.len();
+                let cbs = no_callbacks();
+                let eng = ohf_engine_new(&cfg, &cbs, ptr::null_mut());
+                assert!(!eng.is_null());
+                let applied = backend_of(eng).get_narrow_slots_hz();
+                assert_eq!(applied.len(), slots.len());
+                for chunk in stream.chunks(2400) {
+                    assert_eq!(
+                        ohf_engine_feed_audio_f32(eng, chunk.as_ptr(), chunk.len()),
+                        OhfStatus::Ok
+                    );
+                }
+                let got = backend_of(eng).receive(Duration::ZERO).map(|p| p.carrier_hz);
+                ohf_engine_free(eng);
+                got
+            };
+
+            let slots = [600.0, 1150.0, 1700.0, 2250.0];
+            let hz = run(&slots).expect("narrow burst on the 1150 Hz slot must be captured");
+            assert!((hz - 1150.0).abs() < 60.0, "captured on {hz} Hz");
+            assert!(run(&[]).is_none(), "single-carrier mode only hears the wide carrier");
+
+            // Live slot changes go through the engine (idle, so always allowed).
+            let cfg = ohf_engine_config_default(call.as_ptr());
+            let eng = ohf_engine_new(&cfg, &no_callbacks(), ptr::null_mut());
+            assert_eq!(
+                ohf_engine_set_narrow_slots_hz(eng, slots.as_ptr(), slots.len()),
+                OhfStatus::Ok
+            );
+            assert_eq!(backend_of(eng).get_narrow_slots_hz(), vec![600.0, 1150.0, 1700.0, 2250.0]);
+            assert_eq!(ohf_engine_tx_abort_requested(eng), 0);
+            assert_eq!(ohf_engine_tx_abort_requested(ptr::null()), 0);
+            ohf_engine_free(eng);
+
+            ohf_tx_burst_free(&mut tx);
+            ohf_phy_free(phy);
+        }
+    }
+
     #[test]
     fn two_engines_exercise_full_l2_surface_via_c_abi() {
         struct StationCtx {
@@ -2448,11 +2922,13 @@ mod tests {
             cfg_a.bandplan_profile = prof.as_ptr();
             cfg_a.ignore_busy = 1;
             cfg_a.cw_id_enabled = 0;
+            set_loopback_timing(&mut cfg_a);
 
             let mut cfg_b = ohf_engine_config_default(call_b.as_ptr());
             cfg_b.bandplan_profile = prof.as_ptr();
             cfg_b.ignore_busy = 1;
             cfg_b.cw_id_enabled = 0;
+            set_loopback_timing(&mut cfg_b);
 
             let cbs = OhfEngineCallbacks {
                 struct_size: std::mem::size_of::<OhfEngineCallbacks>() as u32,
@@ -2463,6 +2939,7 @@ mod tests {
                 on_state_change: Some(on_state),
                 on_stream_abort: None,
                 on_event_json: Some(on_json),
+                on_tx_abort: None,
             };
 
             let eng_a = ohf_engine_new(&cfg_a, &cbs, &*ctx_a as *const StationCtx as *mut c_void);
