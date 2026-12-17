@@ -334,6 +334,21 @@ pub fn format_rapid_qso_cq(template: &str, callsign: &str, grid: &str) -> String
     expanded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Keep a frontend's editable CQ text in step with the expanded `rapid_qso_cq` template.
+///
+/// `expanded` is the current [`format_rapid_qso_cq`] result and `last_auto` the last value this
+/// function placed in `cq_input`. When the expansion changes (new callsign / grid after the
+/// First-Run Wizard, an edited template), `cq_input` follows it unless the operator typed their
+/// own text into it.
+pub fn sync_auto_cq_text(cq_input: &mut String, last_auto: &mut String, expanded: String) {
+    if expanded != *last_auto {
+        if cq_input.trim().is_empty() || *cq_input == *last_auto {
+            *cq_input = expanded.clone();
+        }
+        *last_auto = expanded;
+    }
+}
+
 /// Replace every ASCII-case-insensitive occurrence of `placeholder` (e.g. `{Call}`) in `text`.
 fn replace_placeholder_ci(text: &str, placeholder: &str, value: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -415,6 +430,8 @@ pub struct AppState {
     pub serial_ports: Vec<SerialPortInfo>,
     pub devices_probing: bool,
     pub device_probe_error: Option<String>,
+    /// Latest async notice for the status bar. Write it only through [`Self::set_last_notice`]
+    /// so `last_notice_seq` advances and frontends with their own banner (ohf-tui) show it.
     pub last_notice: Option<String>,
     /// Monotonic counter bumped whenever an asynchronous daemon/controller notice is recorded via
     /// [`Self::set_last_notice`], so frontends with their own local status banner (like `ohf-tui`)
@@ -555,12 +572,12 @@ impl AppState {
                         unchanged,
                     }
                 };
-                self.last_notice = Some(self.profile_sync_state.summary());
+                self.set_last_notice(self.profile_sync_state.summary());
                 push.then_some((active, self.config.enforce_bandplan))
             }
             Err(e) => {
                 self.profile_sync_state = ProfileSyncState::Error(e.clone());
-                self.last_notice = Some(format!("Verified profile sync failed: {e}"));
+                self.set_last_notice(format!("Verified profile sync failed: {e}"));
                 None
             }
         }
@@ -923,7 +940,7 @@ impl AppState {
                     let reason = format!("Link active: {state} ({p})");
                     self.auto_cq.stop(reason.clone());
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
-                    self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
+                    self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
                 }
                 if let Some(st) = &mut self.link_status {
                     st.state = state;
@@ -1018,7 +1035,7 @@ impl AppState {
                     let reason = format!("Reply received from {src}");
                     self.auto_cq.stop(reason.clone());
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
-                    self.last_notice = Some(format!("Auto-CQ stopped: {reason}"));
+                    self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
                 }
                 if !shared_channel_only && !talkgroup_chat {
                     if self.qso_feed.len() >= MAX_QSO_FEED {
@@ -1442,7 +1459,7 @@ impl AppState {
                         )
                     }
                 };
-                self.last_notice = Some(msg.clone());
+                self.set_last_notice(msg.clone());
                 self.push_chat("QSY", msg, false, true);
             }
         }
@@ -1514,7 +1531,7 @@ impl AppState {
                 item.want_header |= want_header;
                 item.updated_at = Utc::now();
             }
-            self.last_notice = Some(format!(
+            self.set_last_notice(format!(
                 "Bulletin fill request from {req_call} for bid={bid} ({} missing blk{})",
                 missing_blocks.len(),
                 if want_header { " + hdr" } else { "" }
@@ -1569,11 +1586,11 @@ impl AppState {
                 Some(false) => "SHA MISMATCH",
                 None => "DONE",
             };
-            self.last_notice = Some(format!(
+            self.set_last_notice(format!(
                 "Bulletin '{title}' from {orig_up} complete ({tag}, {total_bytes} B)"
             ));
         } else if phase == "error" {
-            self.last_notice = Some(format!(
+            self.set_last_notice(format!(
                 "Bulletin bid={bid} error: {}",
                 error.as_deref().unwrap_or("unknown")
             ));
@@ -1841,7 +1858,7 @@ impl AppController {
                     Err(e) => {
                         let mut st = self.state.lock().unwrap();
                         st.conn_state = ConnectionState::Error(e.to_string());
-                        st.last_notice = Some(e.to_string());
+                        st.set_last_notice(e.to_string());
                         (self.wake_ui)();
                         return;
                     }
@@ -1894,7 +1911,7 @@ impl AppController {
             if let Ok(mut s) = st_dc.lock() {
                 s.on_modem_disconnected("modem disconnected", false);
                 s.conn_state = ConnectionState::Error(reason.clone());
-                s.last_notice = Some(reason);
+                s.set_last_notice(reason);
             }
             wake_dc();
         });
@@ -1937,7 +1954,7 @@ impl AppController {
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
                 st.conn_state = ConnectionState::Error(e.to_string());
-                st.last_notice = Some(e.to_string());
+                st.set_last_notice(e.to_string());
                 (self.wake_ui)();
             }
         }
@@ -1995,7 +2012,7 @@ impl AppController {
             notice = if notice.is_empty() { msg } else { format!("{notice}. {msg}") };
         }
         if !notice.is_empty() {
-            st.last_notice = Some(notice);
+            st.set_last_notice(notice);
         }
         drop(st);
         (self.wake_ui)();
@@ -2180,7 +2197,7 @@ impl AppController {
         self.stop_auto_cq("Aborted by operator");
         {
             let mut st = self.state.lock().unwrap();
-            st.last_notice = Some("Aborted active session / TX queue.".into());
+            st.set_last_notice("Aborted active session / TX queue.");
         }
         (self.wake_ui)();
         self.send_cmd_async(ControlCmd::Abort);
@@ -2196,8 +2213,8 @@ impl AppController {
         let (chat_id, chat_epoch) = {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
-                st.last_notice = Some(
-                    "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.".into(),
+                st.set_last_notice(
+                    "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.",
                 );
                 drop(st);
                 (self.wake_ui)();
@@ -2209,9 +2226,8 @@ impl AppController {
                 .map(|s| matches!(s.state.as_str(), "CONNECTED" | "CONNECTING"))
                 .unwrap_or(false);
             if !is_session {
-                st.last_notice = Some(
-                    "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams)."
-                        .into(),
+                st.set_last_notice(
+                    "Connect to a peer first for reliable Stream #1 chat (or use Send CQ / Rapid QSO for datagrams).",
                 );
                 drop(st);
                 (self.wake_ui)();
@@ -2290,7 +2306,7 @@ impl AppController {
                             reason: "modem offline".into(),
                         });
                     }
-                    s.last_notice = Some("Modem is offline — message not sent.".into());
+                    s.set_last_notice("Modem is offline — message not sent.");
                 }
                 wake();
                 return;
@@ -2307,7 +2323,7 @@ impl AppController {
                                 reason: err.clone(),
                             });
                         }
-                        s.last_notice = Some(err);
+                        s.set_last_notice(err);
                     }
                     wake();
                 }
@@ -2322,7 +2338,7 @@ impl AppController {
                                 reason: err.clone(),
                             });
                         }
-                        s.last_notice = Some(err);
+                        s.set_last_notice(err);
                     }
                     wake();
                 }
@@ -2399,7 +2415,7 @@ impl AppController {
                             reason: "modem offline".into(),
                         });
                     }
-                    s.last_notice = Some("Modem is offline — message not sent.".into());
+                    s.set_last_notice("Modem is offline — message not sent.");
                 }
                 wake();
                 return;
@@ -2443,7 +2459,7 @@ impl AppController {
                                     reason: err.clone(),
                                 });
                             }
-                            s.last_notice = Some(err);
+                            s.set_last_notice(err);
                         }
                     }
                 }
@@ -2457,7 +2473,7 @@ impl AppController {
                                 reason: err.clone(),
                             });
                         }
-                        s.last_notice = Some(err);
+                        s.set_last_notice(err);
                     }
                 }
             }
@@ -2470,7 +2486,7 @@ impl AppController {
         let size_check = fs::metadata(path).map(|m| check_file_size_limit(m.len()));
         if let Ok(Err(e)) = size_check {
             let mut st = self.state.lock().unwrap();
-            st.last_notice = Some(format!("Cannot send file: {e}"));
+            st.set_last_notice(format!("Cannot send file: {e}"));
             (self.wake_ui)();
             return;
         }
@@ -2484,7 +2500,7 @@ impl AppController {
             }
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
-                st.last_notice = Some(format!("Failed to read file: {e}"));
+                st.set_last_notice(format!("Failed to read file: {e}"));
                 (self.wake_ui)();
             }
         }
@@ -2501,7 +2517,7 @@ impl AppController {
             .unwrap_or(false);
         if !is_connected {
             let mut st = self.state.lock().unwrap();
-            st.last_notice = Some("Connect to a peer first before sending a file.".into());
+            st.set_last_notice("Connect to a peer first before sending a file.");
             (self.wake_ui)();
             return;
         }
@@ -2547,7 +2563,7 @@ impl AppController {
             }
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
-                st.last_notice = Some(format!("Failed to pack file: {e}"));
+                st.set_last_notice(format!("Failed to pack file: {e}"));
                 (self.wake_ui)();
             }
         }
@@ -2580,7 +2596,7 @@ impl AppController {
     pub fn set_freq_hz(&self, freq_hz: f64) {
         if !freq_hz.is_finite() || !(100_000.0..=1_500_000_000.0).contains(&freq_hz) {
             if let Ok(mut s) = self.state.lock() {
-                s.last_notice = Some(format!(
+                s.set_last_notice(format!(
                     "Invalid QSY frequency ({:.4} MHz — expected 0.1–1500 MHz).",
                     freq_hz / 1e6
                 ));
@@ -2595,9 +2611,8 @@ impl AppController {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
                     s.config.manual_freq_hz = freq_hz;
-                    s.last_notice = Some(
-                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY."
-                            .into(),
+                    s.set_last_notice(
+                        "Modem is offline — click 'Start / Connect' or start the modem in Setup to QSY.",
                     );
                 }
                 wake();
@@ -2625,13 +2640,13 @@ impl AppController {
                             if let Some(ls) = &mut s.link_status {
                                 ls.dial_freq_hz = Some(actual);
                             }
-                            s.last_notice = Some(if source == "cat" {
+                            s.set_last_notice(if source == "cat" {
                                 format!("QSY via CAT -> {:.4} MHz", actual / 1e6)
                             } else {
                                 format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
                             });
                         } else {
-                            s.last_notice = Some(
+                            s.set_last_notice(
                                 resp.error
                                     .unwrap_or_else(|| "Daemon refused QSY request".into()),
                             );
@@ -2641,7 +2656,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("QSY failed: {e}"));
+                        s.set_last_notice(format!("QSY failed: {e}"));
                     }
                     wake();
                 }
@@ -2677,9 +2692,8 @@ impl AppController {
                     if let (Some(ls), Some(old)) = (&mut s.link_status, prev) {
                         ls.ignore_busy = old;
                     }
-                    s.last_notice = Some(
-                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
-                            .into(),
+                    s.set_last_notice(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.",
                     );
                 }
                 wake();
@@ -2700,7 +2714,7 @@ impl AppController {
                             }
                         }
                         if !resp.ok {
-                            s.last_notice = Some(
+                            s.set_last_notice(
                                 resp.error
                                     .unwrap_or_else(|| "Daemon rejected Override BUSY".into()),
                             );
@@ -2713,7 +2727,7 @@ impl AppController {
                         if let (Some(ls), Some(old)) = (&mut s.link_status, prev) {
                             ls.ignore_busy = old;
                         }
-                        s.last_notice = Some(e.to_string());
+                        s.set_last_notice(e.to_string());
                     }
                     wake();
                 }
@@ -2741,7 +2755,7 @@ impl AppController {
                 if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
                     ls.tx_hold = old;
                 }
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             };
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
@@ -2880,7 +2894,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -2924,7 +2938,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -2990,7 +3004,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -3041,7 +3055,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -3092,7 +3106,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -3144,7 +3158,7 @@ impl AppController {
                 },
             };
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(notice);
+                s.set_last_notice(notice);
             }
             wake();
         });
@@ -3222,10 +3236,10 @@ impl AppController {
         };
         if let Err(e) = append_adif(Path::new(&path_s), &entry) {
             let mut st = self.state.lock().unwrap();
-            st.last_notice = Some(format!("ADIF write error: {e}"));
+            st.set_last_notice(format!("ADIF write error: {e}"));
         } else {
             let mut st = self.state.lock().unwrap();
-            st.last_notice = Some(format!("Logged QSO with {} to {path_s}", entry.call));
+            st.set_last_notice(format!("Logged QSO with {} to {path_s}", entry.call));
         }
         (self.wake_ui)();
     }
@@ -3245,7 +3259,7 @@ impl AppController {
             st.config.save_profile(st.profile_name.as_deref())
         };
         if let Err(e) = res {
-            self.state.lock().unwrap().last_notice = Some(format!("Config save failed: {e}"));
+            self.state.lock().unwrap().set_last_notice(format!("Config save failed: {e}"));
         }
     }
 
@@ -3260,7 +3274,7 @@ impl AppController {
             let p = entry.profile.clone();
             st.config.bandplan_profile_id = p.id.clone();
             let enf = st.config.enforce_bandplan;
-            st.last_notice = Some(format!("Bandplan profile set to {} ({})", p.name, p.id));
+            st.set_last_notice(format!("Bandplan profile set to {} ({})", p.name, p.id));
             (p, enf)
         };
         self.save_config();
@@ -3278,10 +3292,10 @@ impl AppController {
             if let Some(ls) = st.link_status.as_mut() {
                 ls.enforce_bandplan = enabled;
             }
-            st.last_notice = Some(if enabled {
-                "Bandplan bandwidth enforcement enabled (strict).".into()
+            st.set_last_notice(if enabled {
+                "Bandplan bandwidth enforcement enabled (strict)."
             } else {
-                "Bandplan bandwidth enforcement set to advisory warnings.".into()
+                "Bandplan bandwidth enforcement set to advisory warnings."
             });
         }
         self.save_config();
@@ -3304,7 +3318,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot join talkgroup.".into());
+                    s.set_last_notice("Modem is offline — cannot join talkgroup.");
                 }
                 wake();
                 return;
@@ -3319,9 +3333,9 @@ impl AppController {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_owned();
-                            s.last_notice = Some(format!("Joined talkgroup {norm}"));
+                            s.set_last_notice(format!("Joined talkgroup {norm}"));
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Join talkgroup failed: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3330,7 +3344,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Join talkgroup RPC failed: {e}"));
+                        s.set_last_notice(format!("Join talkgroup RPC failed: {e}"));
                     }
                 }
             }
@@ -3404,7 +3418,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot change relay state.".into());
+                    s.set_last_notice("Modem is offline — cannot change relay state.");
                 }
                 wake();
                 return;
@@ -3421,13 +3435,13 @@ impl AppController {
                             if let Some(ls) = s.link_status.as_mut() {
                                 ls.relay_enabled = on;
                             }
-                            s.last_notice = Some(if on {
-                                "Attended 1-hop skip-zone relay ENABLED.".into()
+                            s.set_last_notice(if on {
+                                "Attended 1-hop skip-zone relay ENABLED."
                             } else {
-                                "Attended 1-hop skip-zone relay disabled.".into()
+                                "Attended 1-hop skip-zone relay disabled."
                             });
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Relay toggle refused: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3436,7 +3450,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Relay RPC failed: {e}"));
+                        s.set_last_notice(format!("Relay RPC failed: {e}"));
                     }
                 }
             }
@@ -3451,7 +3465,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot relay.".into());
+                    s.set_last_notice("Modem is offline — cannot relay.");
                 }
                 wake();
                 return;
@@ -3461,9 +3475,9 @@ impl AppController {
                     if let Ok(mut s) = st_c.lock() {
                         if resp.ok {
                             let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                            s.last_notice = Some(format!("Queued manual 1-hop relay (seq={seq})."));
+                            s.set_last_notice(format!("Queued manual 1-hop relay (seq={seq})."));
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Manual relay refused: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3472,7 +3486,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Manual relay RPC failed: {e}"));
+                        s.set_last_notice(format!("Manual relay RPC failed: {e}"));
                     }
                 }
             }
@@ -3490,12 +3504,12 @@ impl AppController {
         carrier_hz: Option<f32>,
     ) {
         if bytes.is_empty() {
-            self.state.lock().unwrap().last_notice = Some("Bulletin payload is empty.".into());
+            self.state.lock().unwrap().set_last_notice("Bulletin payload is empty.");
             (self.wake_ui)();
             return;
         }
         if bytes.len() > ohf_proto::MAX_BULLETIN_BYTES {
-            self.state.lock().unwrap().last_notice = Some(format!(
+            self.state.lock().unwrap().set_last_notice(format!(
                 "Bulletin too large ({} B; max {} B / 64 KiB).",
                 bytes.len(),
                 ohf_proto::MAX_BULLETIN_BYTES
@@ -3512,7 +3526,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot send bulletin.".into());
+                    s.set_last_notice("Modem is offline — cannot send bulletin.");
                 }
                 wake();
                 return;
@@ -3535,11 +3549,11 @@ impl AppController {
                                 .get("total_blocks")
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0);
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Queued bulletin '{title_owned}' to {dst_norm} (bid={bid}, {nblk} blocks)."
                             ));
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Bulletin send failed: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3548,7 +3562,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Bulletin send RPC failed: {e}"));
+                        s.set_last_notice(format!("Bulletin send RPC failed: {e}"));
                     }
                 }
             }
@@ -3573,7 +3587,7 @@ impl AppController {
                 self.send_bulletin(dst, title, bytes, gear, compress, carrier_hz);
             }
             Err(e) => {
-                self.state.lock().unwrap().last_notice = Some(e);
+                self.state.lock().unwrap().set_last_notice(e);
                 (self.wake_ui)();
             }
         }
@@ -3595,7 +3609,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot request fills.".into());
+                    s.set_last_notice("Modem is offline — cannot request fills.");
                 }
                 wake();
                 return;
@@ -3611,11 +3625,11 @@ impl AppController {
                 Ok(resp) => {
                     if let Ok(mut s) = st_c.lock() {
                         if resp.ok {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Queued fill request for {orig_u} bid={bid} -> {dst_u}."
                             ));
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Fill request failed: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3624,7 +3638,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Fill request RPC failed: {e}"));
+                        s.set_last_notice(format!("Fill request RPC failed: {e}"));
                     }
                 }
             }
@@ -3650,7 +3664,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot send fills.".into());
+                    s.set_last_notice("Modem is offline — cannot send fills.");
                 }
                 wake();
                 return;
@@ -3677,11 +3691,11 @@ impl AppController {
                                 item.pending_fill_requesters.clear();
                                 item.want_header = false;
                             }
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Queued {q} fill frame(s) for bulletin bid={bid}."
                             ));
                         } else {
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Send fills refused: {}",
                                 resp.error.unwrap_or_else(|| "rejected".into())
                             ));
@@ -3690,7 +3704,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("Send fills RPC failed: {e}"));
+                        s.set_last_notice(format!("Send fills RPC failed: {e}"));
                     }
                 }
             }
@@ -3716,7 +3730,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot propose coordinated QSY.".into());
+                    s.set_last_notice("Modem is offline — cannot propose coordinated QSY.");
                 }
                 wake();
                 return;
@@ -3733,7 +3747,7 @@ impl AppController {
                     if let Ok(mut s) = st_c.lock() {
                         if resp.ok {
                             s.pending_qsy_confirm = None;
-                            s.last_notice = Some(format!(
+                            s.set_last_notice(format!(
                                 "Proposed coordinated QSY to {:.4} MHz.",
                                 freq_hz / 1e6
                             ));
@@ -3750,18 +3764,18 @@ impl AppController {
                                     reason,
                                     message: err.clone(),
                                 });
-                                s.last_notice = Some(format!(
+                                s.set_last_notice(format!(
                                     "QSY needs confirmation: {err} (TUI: rerun /qsy-peer with --confirm)"
                                 ));
                             } else {
-                                s.last_notice = Some(format!("QSY proposal refused: {err}"));
+                                s.set_last_notice(format!("QSY proposal refused: {err}"));
                             }
                         }
                     }
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("QSY proposal RPC failed: {e}"));
+                        s.set_last_notice(format!("QSY proposal RPC failed: {e}"));
                     }
                 }
             }
@@ -3781,7 +3795,7 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some("Modem is offline — cannot respond to QSY.".into());
+                    s.set_last_notice("Modem is offline — cannot respond to QSY.");
                 }
                 wake();
                 return;
@@ -3789,7 +3803,7 @@ impl AppController {
             match c.send_cmd(&ControlCmd::QsyRespond { accept, qid }) {
                 Ok(resp) if !resp.ok => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!(
+                        s.set_last_notice(format!(
                             "QSY response error: {}",
                             resp.error.unwrap_or_else(|| "rejected".into())
                         ));
@@ -3797,7 +3811,7 @@ impl AppController {
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(format!("QSY response RPC failed: {e}"));
+                        s.set_last_notice(format!("QSY response RPC failed: {e}"));
                     }
                 }
                 _ => {}
@@ -3870,10 +3884,9 @@ impl AppController {
                     if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
                         ls.narrow_only = old;
                     }
-                    s.last_notice = Some(
+                    s.set_last_notice(
                         "No modem connected: narrow/wide session mode applies to a running modem. \
-                         Use Setup → Narrow Only for a permanent 500 Hz lock."
-                            .into(),
+                         Use Setup → Narrow Only for a permanent 500 Hz lock.",
                     );
                 }
                 wake();
@@ -3888,10 +3901,10 @@ impl AppController {
                         ) {
                             ls.narrow_only = actual;
                         }
-                        s.last_notice = Some(if enabled {
-                            "Switched session to 500 Hz Narrow Only (G0/N1–N3).".into()
+                        s.set_last_notice(if enabled {
+                            "Switched session to 500 Hz Narrow Only (G0/N1–N3)."
                         } else {
-                            "Switched session to Wide mode (G0–G7).".into()
+                            "Switched session to Wide mode (G0–G7)."
                         });
                     }
                     wake();
@@ -3901,7 +3914,7 @@ impl AppController {
                         if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
                             ls.narrow_only = old;
                         }
-                        s.last_notice = Some(
+                        s.set_last_notice(
                             resp.error
                                 .unwrap_or_else(|| "Modem refused narrow/wide mode change".into()),
                         );
@@ -3913,7 +3926,7 @@ impl AppController {
                         if let (Some(ls), Some(old)) = (s.link_status.as_mut(), prev) {
                             ls.narrow_only = old;
                         }
-                        s.last_notice = Some(format!("Narrow/wide switch failed: {e}"));
+                        s.set_last_notice(format!("Narrow/wide switch failed: {e}"));
                     }
                     wake();
                 }
@@ -4000,7 +4013,7 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             let (p, path) = st.bandplan_registry.import_local_file(src, overwrite)?;
             st.config.bandplan_profile_id = p.id.clone();
-            st.last_notice = Some(format!(
+            st.set_last_notice(format!(
                 "Imported custom profile {} ({}) -> {}",
                 p.name,
                 p.id,
@@ -4033,7 +4046,7 @@ impl AppController {
                 .save_custom(&cloned)
                 .map_err(|e| e.to_string())?;
             st.config.bandplan_profile_id = cloned.id.clone();
-            st.last_notice = Some(format!(
+            st.set_last_notice(format!(
                 "Duplicated profile as {} -> {}",
                 cloned.id,
                 path.display()
@@ -4056,7 +4069,7 @@ impl AppController {
                 .save_custom(&profile)
                 .map_err(|e| e.to_string())?;
             let active = st.config.bandplan_profile_id == profile.id;
-            st.last_notice = Some(format!(
+            st.set_last_notice(format!(
                 "Saved custom profile {} ({})",
                 profile.id,
                 path.display()
@@ -4077,10 +4090,8 @@ impl AppController {
             st.bandplan_registry.reload();
             let p = st.active_bandplan().profile.clone();
             let enf = st.config.enforce_bandplan;
-            st.last_notice = Some(format!(
-                "Reloaded {} bandplan profile(s) from disk.",
-                st.bandplan_registry.list().len()
-            ));
+            let n = st.bandplan_registry.list().len();
+            st.set_last_notice(format!("Reloaded {n} bandplan profile(s) from disk."));
             (p, enf)
         };
         (self.wake_ui)();
@@ -4101,7 +4112,7 @@ impl AppController {
     ) {
         let msg = message.trim().to_owned();
         if msg.is_empty() {
-            self.state.lock().unwrap().last_notice = Some("Enter a CQ message before starting Auto-CQ.".into());
+            self.state.lock().unwrap().set_last_notice("Enter a CQ message before starting Auto-CQ.");
             (self.wake_ui)();
             return;
         }
@@ -4111,7 +4122,7 @@ impl AppController {
         {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.conn_state, ConnectionState::Connected { .. }) {
-                st.last_notice = Some("Modem is offline — start the modem in Setup before starting Auto-CQ.".into());
+                st.set_last_notice("Modem is offline — start the modem in Setup before starting Auto-CQ.");
                 (self.wake_ui)();
                 return;
             }
@@ -4121,7 +4132,7 @@ impl AppController {
                 .map(|s| s.state != "IDLE")
                 .unwrap_or(false)
             {
-                st.last_notice = Some("Already connected to a peer — disconnect before starting Auto-CQ.".into());
+                st.set_last_notice("Already connected to a peer — disconnect before starting Auto-CQ.");
                 (self.wake_ui)();
                 return;
             }
@@ -4196,7 +4207,7 @@ impl AppController {
                             let reason = format!("Timeout reached ({mins}m, {count} CQs sent)");
                             st.auto_cq.stop(reason.clone());
                             st.push_chat("AUTO-CQ", format!("Stopped: {reason}"), false, true);
-                            st.last_notice = Some(format!("Auto-CQ finished: {reason}"));
+                            st.set_last_notice(format!("Auto-CQ finished: {reason}"));
                             should_exit = true;
                             wake_now = true;
                         } else if st.auto_cq.next_tx_at.map(|t| now >= t).unwrap_or(false) {
@@ -4354,7 +4365,7 @@ impl AppController {
         {
             let mut st = self.state.lock().unwrap();
             st.config.qsl_selected_template = template_filename.to_owned();
-            st.last_notice = Some(format!("Saved QSL card -> {}", dest.display()));
+            st.set_last_notice(format!("Saved QSL card -> {}", dest.display()));
             let prof = st.profile_name.clone();
             let _ = st.config.save_profile(prof.as_deref());
         }
@@ -4608,7 +4619,7 @@ fn push_profile_blocking(
         }
         Ok(resp) => {
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(
+                s.set_last_notice(
                     resp.error
                         .unwrap_or_else(|| "Daemon refused bandplan profile change".into()),
                 );
@@ -4617,7 +4628,7 @@ fn push_profile_blocking(
         }
         Err(e) => {
             if let Ok(mut s) = st_c.lock() {
-                s.last_notice = Some(format!("Failed to apply bandplan profile: {e}"));
+                s.set_last_notice(format!("Failed to apply bandplan profile: {e}"));
             }
             wake();
         }

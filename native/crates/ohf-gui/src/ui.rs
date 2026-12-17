@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
     export_diagnostics_bundle, format_plain_summary, format_rapid_qso_cq, format_rf_freq_mhz,
+    sync_auto_cq_text,
     freq_to_band, import_qsl_template, list_qsl_templates, parse_qsy_input_for_profile,
     render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
     ExportedBundle, FeatureSupport, FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry,
@@ -473,9 +474,8 @@ impl OhfGuiApp {
                                 self.ctrl.set_freq_hz(hz);
                             }
                         } else {
-                            self.ctrl.state.lock().unwrap().last_notice = Some(
-                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n)."
-                                    .into(),
+                            self.ctrl.state.lock().unwrap().set_last_notice(
+                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
                             );
                         }
                     }
@@ -1380,7 +1380,7 @@ impl OhfGuiApp {
                                         );
                                     }
                                 } else {
-                                    self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                    self.ctrl.state.lock().unwrap().set_last_notice(format!(
                                         "Could not parse QSY target {raw:?} (use e.g. +5, 14.120, or 40m)."
                                     ));
                                 }
@@ -3897,7 +3897,7 @@ impl OhfGuiApp {
                 }
                 if save_gain_clicked {
                     self.ctrl.save_config();
-                    self.ctrl.state.lock().unwrap().last_notice = Some("Saved Digital TX Gain to config.".into());
+                    self.ctrl.state.lock().unwrap().set_last_notice("Saved Digital TX Gain to config.");
                 }
 
                 ui.add_space(4.0);
@@ -4165,15 +4165,6 @@ impl OhfGuiApp {
     }
 }
 
-fn sync_auto_cq_text(cq_input: &mut String, cq_input_auto: &mut String, expanded: String) {
-    if expanded != *cq_input_auto {
-        if cq_input.trim().is_empty() || *cq_input == *cq_input_auto {
-            *cq_input = expanded.clone();
-        }
-        *cq_input_auto = expanded;
-    }
-}
-
 impl OhfGuiApp {
     /// Keep Tab 1's `cq_input` synchronized with `config.rapid_qso_cq`, `callsign`, and `grid`
     /// whenever the operator hasn't typed a custom override into Tab 1 (prevents first-run
@@ -4367,7 +4358,7 @@ impl eframe::App for OhfGuiApp {
                 if let Some(res) = slot.take() {
                     match res {
                         ProfileImportOutcome::Imported(msg) => {
-                            self.ctrl.state.lock().unwrap().last_notice = Some(msg);
+                            self.ctrl.state.lock().unwrap().set_last_notice(msg);
                         }
                         ProfileImportOutcome::ConfirmOverwrite { id, src } => {
                             self.pending_profile_overwrite = Some((id, src));
@@ -5491,7 +5482,7 @@ impl OhfGuiApp {
                     {
                         match self.ctrl.import_profile_file(&src, true) {
                             Ok((p, dest)) => {
-                                self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                self.ctrl.state.lock().unwrap().set_last_notice(format!(
                                     "Overwrote custom profile {} ({}) -> {}",
                                     p.name,
                                     p.id,
@@ -6068,29 +6059,6 @@ mod cat_ui_tests {
             g = step_tx_gain(g, 1);
         }
         assert_eq!(g, 1.00);
-    }
-
-    #[test]
-    fn sync_auto_cq_text_updates_after_wizard_and_preserves_manual_edits() {
-        let mut cq_input = "CQ DE N0CALL".to_owned();
-        let mut cq_auto = cq_input.clone();
-
-        // Completing First-Run Wizard replaces "CQ DE N0CALL" with real callsign & grid
-        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85kc".into());
-        assert_eq!(cq_input, "CQ DE W7XYZ CN85kc");
-
-        // Editing Tab 2 CQ Msg template updates Tab 1 automatically while untouched
-        sync_auto_cq_text(
-            &mut cq_input,
-            &mut cq_auto,
-            "CQ POTA US-1234 DE W7XYZ CN85kc".into(),
-        );
-        assert_eq!(cq_input, "CQ POTA US-1234 DE W7XYZ CN85kc");
-
-        // Manual edit in Tab 1 is preserved across later config changes
-        cq_input = "CQ DX W7XYZ".into();
-        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85".into());
-        assert_eq!(cq_input, "CQ DX W7XYZ");
     }
 
     #[test]

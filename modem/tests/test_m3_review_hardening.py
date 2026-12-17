@@ -500,7 +500,7 @@ def test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81() -> None:
 
     # 1. Capability gate, epoch in the abort frame, mixed DATA_BURST stripping (no radio needed)
     eng = OpenHFLinkEngine("NT7S", SimRigBackend(SimHFChannelHub(), "NT7S"), cw_id_enabled=False)
-    assert CAP_STREAM_ABORT in eng.capabilities
+    # The capability is advertised by a CONNECT / CONN_ACK header bit (see the 4c5287a test).
     with eng._lock:
         eng.state = "CONNECTED"
         eng.peer_addr = CallsignAddress.parse("K5PO")
@@ -585,10 +585,11 @@ def test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81() -> None:
             assert delivered("three.txt", b"third file after an abort before any data"), "file after abort-before-data dropped"
             assert _wait_until(lambda: eng_a.is_tx_idle(), timeout_sec=10.0)
 
-            # (b) two aborts in a row with nothing queued
+            # (b) two aborts in a row with nothing queued (A stops re-sending once they are SACKed)
             eng_a.abort_stream(2, "tx")
             eng_a.abort_stream(2, "tx")
             assert _wait_until(lambda: len(peer_aborts) >= 3, timeout_sec=10.0)
+            assert _wait_until(lambda: not eng_a._unacked_aborts, timeout_sec=15.0), "aborts never SACKed"
             send("four.txt", b"fourth file after a double abort")
             assert delivered("four.txt", b"fourth file after a double abort"), "file after a double abort dropped"
             assert not (inbox_b / "two.txt").exists()
@@ -732,6 +733,141 @@ def test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81() -> N
     print("[PASS] PR #81 independent-review regressions (no double flip, lost RX abort, offset-0 replace, thread safety)")
 
 
+
+def test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81() -> None:
+    """Review of 4c5287a. Mirrors Rust `abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81`."""
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
+    from open_hf_l2.link_engine import CAP_STREAM_ABORT, FLAG_STREAM_ABORT_CAP, _peer_caps_with_flags
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    def k5po(ftype: FrameType, seq: int, stream_id: int = 2, **kw) -> L2Frame:
+        return L2Frame(
+            ftype=ftype, src=CallsignAddress.parse("K5PO"), dst=CallsignAddress.parse("NT7S"),
+            seq=seq, session_id=0x4242, stream_id=stream_id, **kw,
+        )
+
+    def inject(eng: OpenHFLinkEngine, f: L2Frame) -> None:
+        bb = HARQPhyModem().encode_harq_burst(pack_l2_frame(f), "G4", "K5PO", f.seq, rv=0).baseband_iq
+        eng._handle_rx_packet(RxBurstPacket(samples=bb, fs_hz=48000, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+
+    def abort(seq: int, side: str, epoch: int) -> L2Frame:
+        return k5po(FrameType.STREAM_RESUME, seq, meta={"rx_offset": 0, "abort": True, "side": side, "epoch": epoch})
+
+    # Capability rides on a header bit, not an extra CONNECT string.
+    hello = k5po(FrameType.CONNECT, 1, stream_id=0)
+    assert CAP_STREAM_ABORT not in _peer_caps_with_flags(hello)
+    hello.flags |= FLAG_STREAM_ABORT_CAP
+    assert CAP_STREAM_ABORT in _peer_caps_with_flags(hello)
+
+    eng = OpenHFLinkEngine("NT7S", SimRigBackend(SimHFChannelHub(), "NT7S"), cw_id_enabled=False)
+    assert CAP_STREAM_ABORT not in eng.capabilities, "the string capability must not grow CONNECT"
+    aborts: list[tuple[str, str]] = []
+    eng.on_stream_abort = lambda _sid, side, by: aborts.append((side, by))
+
+    def connect() -> None:
+        with eng._lock:
+            eng.state = "CONNECTED"
+            eng.peer_addr = CallsignAddress.parse("K5PO")
+            eng.session_id = 0x4242
+            eng.peer_capabilities = [CAP_STREAM_ABORT]
+
+    connect()
+    # 1. RX abort, link drop + reconnect: reset clears rx_aborted; FIN clears a stale flag too.
+    with eng._lock:
+        eng.open_stream(2).rx_offset = 512
+    eng.abort_stream(2, "rx")
+    with eng._lock:
+        assert eng._streams[2].rx_aborted
+        eng._reset_session_state()
+        assert not eng._streams[2].rx_aborted, "session reset must clear rx_aborted"
+        assert not eng._unacked_aborts, "session reset must drop pending abort retries"
+        eng._streams[2].rx_aborted = True
+        eng._pending_control_tx.clear()
+    connect()
+    fin = k5po(FrameType.DATA, 300, flags=make_flags(fin=True), payload=b"whole file")
+    inject(eng, fin)
+    with eng._lock:
+        assert eng._streams[2].rx_closed and not eng._streams[2].rx_aborted, "FIN must clear rx_aborted"
+        eng._pending_control_tx.clear()
+    inject(eng, k5po(FrameType.DATA, 301, flags=make_flags(fin=True), payload=b"whole file"))
+    with eng._lock:
+        assert not any(p.frame.ftype == FrameType.STREAM_RESUME for p in eng._pending_control_tx), (
+            "a completed file must never be answered with an abort"
+        )
+
+    # 2. The peer's RX abort is applied once; a re-send (same seq, our SACK lost) must not wipe the
+    #    next file queued in between.
+    with eng._lock:
+        eng._streams[2].tx_buf = bytearray(b"aborted")
+    aborts.clear()
+    inject(eng, abort(310, "rx", 1))
+    assert len(aborts) == 1, "the first copy is applied"
+    with eng._lock:
+        s2 = eng._streams[2]
+        assert not s2.tx_buf
+        s2.tx_closed, s2.tx_buf = True, bytearray(b"next file")
+        eng._pending_control_tx.clear()
+    inject(eng, abort(310, "rx", 1))
+    with eng._lock:
+        assert len(eng._streams[2].tx_buf) == 9, "re-sent RX abort must not wipe the next file"
+        assert any(p.frame.ftype == FrameType.SACK for p in eng._pending_control_tx), "re-send still SACKed"
+    assert len(aborts) == 1, "re-sent abort must not reach the UI again"
+
+    # 3. A TX abort whose "next" epoch we already receive on resets nothing AND fires no callback.
+    aborts.clear()
+    with eng._lock:
+        s2 = eng._streams[2]
+        s2.rx_closed, s2.rx_aborted, s2.rx_epoch, s2.rx_offset = False, False, 1, 2048
+    inject(eng, abort(311, "tx", 1))
+    with eng._lock:
+        assert eng._streams[2].rx_offset == 2048 and not eng._streams[2].rx_closed
+    assert not aborts, "stale TX abort must not fire on_stream_abort while receiving the next file"
+
+    # 3b. Re-emitted RX abort reuses tracked seq, and receiving data on the new epoch clears retries.
+    eng.abort_stream(2, "rx")
+    with eng._lock:
+        rx_abort_seq = next(u.seq for u in eng._unacked_aborts if u.frame.stream_id == 2 and u.frame.meta.get("side") == "rx")
+        eng._pending_control_tx.clear()
+    inject(eng, k5po(FrameType.DATA, 314, flags=make_flags(tx_epoch=1), payload=b"late burst"))
+    with eng._lock:
+        reply = next(p.frame for p in eng._pending_control_tx if p.frame.ftype == FrameType.STREAM_RESUME)
+        assert reply.seq == rx_abort_seq, "re-emitted RX abort must reuse tracked seq"
+    inject(eng, k5po(FrameType.DATA, 315, flags=make_flags(tx_epoch=0), payload=b"next epoch"))
+    with eng._lock:
+        assert not eng._unacked_aborts, "data on new epoch clears pending RX abort retries"
+
+    # 4. Our TX abort is re-sent until SACKed; a stale RX abort meanwhile re-sends ours instead of wiping.
+    eng.abort_stream(2, "tx")
+    with eng._lock:
+        seq = eng._unacked_aborts[-1].seq
+        eng._pending_control_tx.clear()
+        eng._streams[2].tx_buf = bytearray(b"queued after abort")
+    eng._service_abort_retries(1000.0)
+    eng._service_abort_retries(1009.0)
+    with eng._lock:
+        assert any(p.frame.seq == seq for p in eng._pending_control_tx), "lost abort is re-sent"
+        eng._pending_control_tx.clear()
+        next_tx = eng._streams[2].tx_epoch & 1
+    inject(eng, abort(312, "rx", next_tx ^ 1))
+    with eng._lock:
+        assert len(eng._streams[2].tx_buf) == 18, "stale RX abort must not wipe the queued file"
+        assert any(p.frame.seq == seq for p in eng._pending_control_tx), "our abort is re-sent at once"
+    inject(eng, k5po(FrameType.SACK, 313, stream_id=0, meta={"ack_seq": seq, "ok": True}))
+    with eng._lock:
+        assert not eng._unacked_aborts, "SACK stops the retries"
+        s2 = eng._streams[2]
+        s2.tx_buf.clear()
+        s2.tx_closed = False
+        epoch_before = s2.tx_epoch & 1
+    # 5. A repeat abort with nothing sent since keeps the epoch, so it duplicates the first one.
+    eng.abort_stream(2, "tx")
+    with eng._lock:
+        assert eng._streams[2].tx_epoch & 1 == epoch_before, "idle repeat abort must not flip the epoch"
+        assert eng._unacked_aborts[-1].frame.meta["epoch"] == epoch_before
+    print("[PASS] rx_aborted cleared on reset/FIN, duplicate aborts ignored, lost aborts retried")
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -745,4 +881,5 @@ if __name__ == "__main__":
     test_stream_abort_api_file_receiver_and_qso_default_profile()
     test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81()
     test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
+    test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
     print("[PASS] All M3 review hardening tests passed!")

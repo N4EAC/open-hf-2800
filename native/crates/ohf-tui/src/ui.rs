@@ -1686,6 +1686,26 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    /// Review of 4c5287a: a notice raised while a command runs (here `/file` on an oversized
+    /// file) must win over the command's own "Queued ..." banner.
+    #[test]
+    fn notice_raised_during_command_supersedes_its_banner_pr81() {
+        let mut app = seeded_app();
+        let big = std::env::temp_dir().join(format!("ohf_tui_big_{}.bin", std::process::id()));
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(ohf_proto::MAX_FILE_SIZE_BYTES as u64 + 1)
+            .unwrap();
+        let (outcome, seq_before) = app.run_command(&format!("/file {}", big.display()));
+        app.show_outcome(outcome, seq_before);
+        let screen = render_to_string(&app, 160, 30);
+        let _ = std::fs::remove_file(&big);
+        assert!(
+            screen.contains("Cannot send file"),
+            "the size-limit error must not hide behind 'Queued file transfer':\n{screen}"
+        );
+    }
+
     #[test]
     fn async_daemon_rejection_supersedes_local_banner_and_offline_hides_psk_mismatch() {
         let mut app = seeded_app();

@@ -32,6 +32,7 @@ from .cw_id import CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, cw_callsign_text, g
 from .cbor_codec import COMP_NONE, cbor_loads, compress_payload, decompress_payload, has_zstd, supported_comp_names
 from .frames import (
     FLAG_FIN,
+    FLAG_URGENT,
     MAX_BURST_SUBFRAMES,
     FrameType,
     L2Frame,
@@ -248,6 +249,33 @@ MAX_RX_OOO_BYTES_PER_STREAM = 1_048_576
 # {abort: true, side, epoch} file-transfer abort. Aborts are only sent to peers that advertise it
 # (older peers read the frame as a plain resume request and clear the wrong side of the stream).
 CAP_STREAM_ABORT = "stream_abort"
+# CONNECT / CONN_ACK header bit advertising CAP_STREAM_ABORT: URGENT means nothing on these frames,
+# so the handshake costs no extra bytes (like FLAG_WIDE_N1_BRIDGE). Matches Rust FLAG_STREAM_ABORT_CAP.
+FLAG_STREAM_ABORT_CAP = FLAG_URGENT
+# Re-sends of an unacknowledged STREAM_RESUME abort (after the first). Matches Rust MAX_ABORT_RETRIES.
+MAX_ABORT_RETRIES = 3
+# STREAM_RESUME handler marker for a re-sent abort (same seq) already applied, or a peer RX abort that
+# crossed our own newer TX abort: SACKed, but no state change and no callback.
+_DUPLICATE_ABORT = "duplicate"
+
+
+@dataclass
+class _UnackedAbort:
+    """A STREAM_RESUME abort re-sent until the peer SACKs its seq (Rust `UnackedAbort`)."""
+
+    seq: int
+    frame: L2Frame
+    sent_at: float | None = None
+    retries: int = 0
+
+
+def _peer_caps_with_flags(frame: L2Frame) -> list[str]:
+    """Peer CONNECT / CONN_ACK `caps` plus CAP_STREAM_ABORT when FLAG_STREAM_ABORT_CAP is set."""
+    p_caps = frame.meta.get("caps", [])
+    caps = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
+    if frame.flags & FLAG_STREAM_ABORT_CAP and CAP_STREAM_ABORT not in caps:
+        caps.append(CAP_STREAM_ABORT)
+    return caps
 _VALID_GEAR_IDS = frozenset({"G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "N1", "N2", "N3"})
 
 
@@ -389,8 +417,6 @@ class OpenHFLinkEngine:
         self.phy = phy or HARQPhyModem()
         self.logger = logger
         self.capabilities: list[str] = list(capabilities) if capabilities is not None else ["chat", "file", "qso"]
-        if CAP_STREAM_ABORT not in self.capabilities:
-            self.capabilities.append(CAP_STREAM_ABORT)
         self.peer_capabilities: list[str] = []
         self.peer_wide_n1_bridge = False  # peer set FLAG_WIDE_N1_BRIDGE on its CONNECT / CONN_ACK
         self.narrow_only = bool(narrow_only)
@@ -462,6 +488,9 @@ class OpenHFLinkEngine:
         self._streams: dict[int, StreamState] = {}
         self._rx_delivered_seqs: dict[tuple[int, int], None] = {}  # FIFO dedup (seq, sub_idx; -1 for single DATA)
         self._pending_control_tx: list[PendingControl] = []
+        self._unacked_aborts: list[_UnackedAbort] = []
+        # (stream_id, seq) of the peer's recent STREAM_RESUME aborts: a re-send is SACKed, not re-applied.
+        self._peer_abort_seqs: list[tuple[int, int]] = []
         self._pending_dgrams_tx: list[PendingDatagram] = []
         self._busy_hold_started = 0.0
         self._busy_hold_logged = 0.0
@@ -653,6 +682,8 @@ class OpenHFLinkEngine:
         self._sack_upgrade_blocked_mono = None
         self._last_data_ack_seq = None
         self._sack_yield_until = 0.0
+        self._unacked_aborts.clear()
+        self._peer_abort_seqs.clear()
         if old_peer is not None:
             self.phy.clear_peer_entries(old_peer.format())
         for st in self._streams.values():
@@ -660,6 +691,7 @@ class OpenHFLinkEngine:
             st.tx_acked_offset = 0
             st.rx_offset = 0
             st.rx_closed = False
+            st.rx_aborted = False
             st.rx_fin_offset = None
             st.rx_epoch = 0
             st.tx_epoch = 0
@@ -767,7 +799,7 @@ class OpenHFLinkEngine:
                 dst=self.peer_addr,
                 seq=seq,
                 session_id=self.session_id,
-                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE,
+                flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP,
                 meta={
                     "gear": self.acm.current_gear.gear_id,
                     "proto": "ohf2800-l2-v3.2",
@@ -1076,16 +1108,62 @@ class OpenHFLinkEngine:
                 and str(p.frame.meta.get("side", "")).strip().lower() == "rx"
             ):
                 return
-        frame = L2Frame(
-            ftype=FrameType.STREAM_RESUME,
-            src=self._session_local_addr(),
-            dst=self.peer_addr,
-            seq=self._alloc_seq(),
-            stream_id=stream_id,
-            session_id=self.session_id,
-            meta={"rx_offset": 0, "abort": True, "side": "rx", "epoch": int(next_epoch) & 1},
-        )
+        frame: L2Frame | None = None
+        for u in self._unacked_aborts:
+            if u.frame.stream_id == stream_id and u.frame.meta.get("side") == "rx":
+                frame = u.frame
+                break
+        if frame is None:
+            frame = L2Frame(
+                ftype=FrameType.STREAM_RESUME,
+                src=self._session_local_addr(),
+                dst=self.peer_addr,
+                seq=self._alloc_seq(),
+                stream_id=stream_id,
+                session_id=self.session_id,
+                meta={"rx_offset": 0, "abort": True, "side": "rx", "epoch": int(next_epoch) & 1},
+            )
         self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=True)
+
+    def _service_abort_retries(self, now: float) -> None:
+        """Re-send a STREAM_RESUME abort not SACKed within 2 x ack_timeout_sec of leaving the control
+        queue, up to MAX_ABORT_RETRIES times (Rust `service_abort_retries`)."""
+        with self._lock:
+            if not self._unacked_aborts:
+                return
+            if self.state != "CONNECTED":
+                self._unacked_aborts.clear()
+                return
+            timeout = max(1.0, self.ack_timeout_sec * 2.0)
+            queued = {p.frame.seq for p in self._pending_control_tx if p.frame.ftype == FrameType.STREAM_RESUME}
+            keep: list[_UnackedAbort] = []
+            resend: list[L2Frame] = []
+            for u in self._unacked_aborts:
+                if u.seq in queued:
+                    u.sent_at = None
+                elif u.sent_at is None:
+                    u.sent_at = now
+                elif now - u.sent_at >= timeout:
+                    if u.retries >= MAX_ABORT_RETRIES:
+                        continue
+                    u.retries += 1
+                    u.sent_at = None
+                    resend.append(u.frame)
+                keep.append(u)
+            self._unacked_aborts = keep
+            for f in resend:
+                self._queue_control_tx(f, self.control_gear, self.session_carrier_hz, session_bound=True)
+
+    def _remember_peer_abort_locked(self, stream_id: int, seq: int) -> None:
+        if len(self._peer_abort_seqs) >= 16:
+            self._peer_abort_seqs.pop(0)
+        self._peer_abort_seqs.append((stream_id, seq))
+
+    def _pending_tx_abort_locked(self, stream_id: int) -> _UnackedAbort | None:
+        for u in self._unacked_aborts:
+            if u.frame.stream_id == stream_id and u.frame.meta.get("side") == "tx":
+                return u
+        return None
 
     def _purge_stream_tx_locked(self, stream_id: int) -> bool:
         """Drop every pending (in-flight or retry) piece of `stream_id` after an abort.
@@ -1139,10 +1217,14 @@ class OpenHFLinkEngine:
                 st.tx_offset = 0
                 st.tx_acked_offset = 0
                 st.tx_closed = False
-                st.tx_epoch ^= 1
-                next_epoch = st.tx_epoch & 1
                 if self._purge_stream_tx_locked(stream_id):
                     active = True
+                # Fresh epoch only if the current one carried a transfer: a repeat abort with nothing
+                # sent since re-sends the same epoch, so a lost first copy cannot make the second
+                # look like the peer's "next" epoch (mirrors Rust abort_stream).
+                if active:
+                    st.tx_epoch ^= 1
+                next_epoch = st.tx_epoch & 1
             else:
                 if st.rx_offset > 0 or len(st.rx_ooo) > 0 or st.rx_fin_offset is not None:
                     active = True
@@ -1165,6 +1247,13 @@ class OpenHFLinkEngine:
                     session_id=self.session_id,
                     meta={"rx_offset": 0, "abort": True, "side": side_norm, "epoch": next_epoch},
                 )
+                # A newer abort of the same stream side supersedes any unacknowledged older one.
+                self._unacked_aborts = [
+                    u
+                    for u in self._unacked_aborts
+                    if not (u.frame.stream_id == stream_id and u.frame.meta.get("side") == side_norm)
+                ]
+                self._unacked_aborts.append(_UnackedAbort(seq=frame.seq, frame=frame))
                 self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=True)
             dir_lbl = "outgoing" if side_norm == "tx" else "incoming"
             self._trace(f"[L2] Aborted {dir_lbl} stream #{stream_id}")
@@ -3072,6 +3161,7 @@ class OpenHFLinkEngine:
 
             # Re-service queue after receive/decode so items that expired or became stale during RX never key.
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
+            self._service_abort_retries(time.monotonic())
 
             # Operator TX Hold or active live calibration: normal L2 TX must not key concurrently.
             if self.tx_hold or self._calibrating_tx:
@@ -3900,6 +3990,16 @@ class OpenHFLinkEngine:
             st.rx_fin_offset = None
             st.rx_ooo.clear()
             st.rx_epoch = ep
+            # Receiving data on `ep` proves the peer already moved on, so stop retrying any RX abort for `ep`.
+            self._unacked_aborts = [
+                u
+                for u in self._unacked_aborts
+                if not (
+                    u.frame.stream_id == stream_id
+                    and u.frame.meta.get("side") == "rx"
+                    and u.frame.meta.get("epoch") == ep
+                )
+            ]
 
         if is_fin:
             fin_end = off + len(raw_data)
@@ -3940,6 +4040,9 @@ class OpenHFLinkEngine:
             chunk_fin = st.rx_fin_offset is not None and st.rx_offset >= st.rx_fin_offset
             if chunk_fin:
                 st.rx_closed = True
+                # A completed transfer is not an aborted one: a retransmit of its final burst
+                # (our FIN SACK lost) must get a SACK, never a STREAM_RESUME abort.
+                st.rx_aborted = False
                 st.rx_fin_offset = None
             delivered.append((st.stream_id, cur_off, chunk, chunk_fin))
         return delivered
@@ -4632,7 +4735,7 @@ class OpenHFLinkEngine:
                 peer_comp = frame.meta.get("comp", ["zlib"])
                 self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                 p_caps = frame.meta.get("caps", [])
-                self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
+                self.peer_capabilities = _peer_caps_with_flags(frame)
                 self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                 reply_gear, rec_gear = self._reply_and_rec_gear(rx, self.narrow_only, self.control_gear)
                 self.acm.update_from_feedback(peer_recommended_gear=rec_gear, acked=True, rv_used=0)
@@ -4642,7 +4745,7 @@ class OpenHFLinkEngine:
                     dst=frame.src,
                     seq=self._alloc_seq(),
                     session_id=self.session_id,
-                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE,
+                    flags=make_flags(eot_id=True, narrow=self.narrow_only) | FLAG_WIDE_N1_BRIDGE | FLAG_STREAM_ABORT_CAP,
                     meta={
                         "ack_seq": frame.seq,
                         "snr": int(round(float(rx.est_snr_db))),
@@ -4720,7 +4823,7 @@ class OpenHFLinkEngine:
                     peer_comp = frame.meta.get("comp", ["zlib"])
                     self.peer_supports_zstd = isinstance(peer_comp, list) and ("zstd" in peer_comp)
                     p_caps = frame.meta.get("caps", [])
-                    self.peer_capabilities = [str(c) for c in p_caps] if isinstance(p_caps, list) else []
+                    self.peer_capabilities = _peer_caps_with_flags(frame)
                     self.peer_wide_n1_bridge = bool(frame.flags & FLAG_WIDE_N1_BRIDGE)
                     self.acm.update_from_feedback(
                         rx_snr_db=frame.meta.get("snr"),
@@ -4766,7 +4869,46 @@ class OpenHFLinkEngine:
                 if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
                     return
                 st = self._get_or_create_stream_locked(frame.stream_id)
-                if is_abort and peer_side == "tx":
+                pending_tx_abort = self._pending_tx_abort_locked(frame.stream_id) if is_abort else None
+                if is_abort and (frame.stream_id, frame.seq) in self._peer_abort_seqs:
+                    # Re-send of an abort already applied (our SACK lost): SACK again, never re-apply.
+                    abort_local_side = _DUPLICATE_ABORT
+                elif (
+                    is_abort
+                    and peer_side == "tx"
+                    and peer_epoch is not None
+                    and not st.rx_closed
+                    and st.rx_epoch == peer_epoch
+                    and (st.rx_offset > 0 or bool(st.rx_ooo))
+                ):
+                    # Already receiving the peer's next transfer on `next`: ignore completely so
+                    # `on_stream_abort` does not wipe the active next file in `AutoFileReceiver`.
+                    self._remember_peer_abort_locked(frame.stream_id, frame.seq)
+                    abort_local_side = _DUPLICATE_ABORT
+                elif (
+                    is_abort
+                    and peer_side == "tx"
+                    and peer_epoch is not None
+                    and (
+                        (st.rx_closed and st.rx_epoch == peer_epoch ^ 1)
+                        or (not st.rx_closed and st.rx_epoch == peer_epoch)
+                    )
+                ):
+                    # Nothing to reset: closed on next ^ 1 (completed or already aborted; re-marking a
+                    # completed file as aborted would answer its retransmits with aborts), or
+                    # open on `next` with no bytes received yet.
+                    self._remember_peer_abort_locked(frame.stream_id, frame.seq)
+                    abort_local_side = "rx"
+                elif is_abort and peer_side != "tx" and pending_tx_abort is not None:
+                    # Peer has not seen our newer TX abort: re-send it instead of wiping new data.
+                    if not any(p.frame.seq == pending_tx_abort.seq for p in self._pending_control_tx):
+                        self._queue_control_tx(
+                            pending_tx_abort.frame, self.control_gear, self.session_carrier_hz, session_bound=True
+                        )
+                    self._remember_peer_abort_locked(frame.stream_id, frame.seq)
+                    abort_local_side = _DUPLICATE_ABORT
+                elif is_abort and peer_side == "tx":
+                    self._remember_peer_abort_locked(frame.stream_id, frame.seq)
                     st.rx_offset = 0
                     st.rx_fin_offset = None
                     st.rx_ooo.clear()
@@ -4782,6 +4924,7 @@ class OpenHFLinkEngine:
                     st.tx_buf.clear()
                     if is_abort:
                         # Peer aborted its incoming transfer: restart on the epoch it now accepts.
+                        self._remember_peer_abort_locked(frame.stream_id, frame.seq)
                         st.tx_closed = False
                         st.tx_epoch = peer_epoch if peer_epoch is not None else ((st.tx_epoch & 1) ^ 1)
                         self._purge_stream_tx_locked(frame.stream_id)
@@ -4790,7 +4933,9 @@ class OpenHFLinkEngine:
                         self._retry_subframes = [sf for sf in self._retry_subframes if sf.stream_id != frame.stream_id]
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
-            if abort_local_side is not None:
+            if abort_local_side == _DUPLICATE_ABORT:
+                self._trace(f"[L2] Ignored duplicate stream #{frame.stream_id} abort from {frame.src.format()} (already applied)")
+            elif abort_local_side is not None:
                 dir_lbl = "outgoing" if abort_local_side == "tx" else "incoming"
                 self._trace(f"[L2] Peer {frame.src.format()} aborted {dir_lbl} stream #{frame.stream_id}")
                 if self.on_stream_abort is not None:
@@ -4828,6 +4973,8 @@ class OpenHFLinkEngine:
             with self._lock:
                 inf = self._in_flight
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
+                if sess_ok and self.peer_addr is not None and frame.src == self.peer_addr:
+                    self._unacked_aborts = [u for u in self._unacked_aborts if u.seq != ack_seq]
                 if (
                     inf is not None
                     and inf.seq == ack_seq

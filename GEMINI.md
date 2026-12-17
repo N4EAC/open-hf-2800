@@ -658,6 +658,42 @@ Verified on `random`:
 - The new gate runs seeds 1007–1014. Every run must complete with a good SHA-256 and stay under the Genie-L2 bound, and the mean must be ≥ 1650 bps (before 1806, after 1853 for those 8 seeds).
 - Any change to frame bytes reshuffles single-seed results. Recalibrate this gate from a seed sweep, never from one run.
 
+### Claude's fixes after the independent review of `4c5287a` (2026-12-17)
+
+**Stale `rx_aborted` (Rust + Python).**
+- `rx_aborted` is now cleared on session reset and whenever a FIN completes a transfer.
+- Before this, a completed file whose FIN SACK was lost had its retransmitted final burst answered with a STREAM_RESUME abort. The sender then showed "Aborted by peer" for a file that had arrived.
+
+**Abort frames are reliable and idempotent.** Control frames are still sent once; aborts now get their own retry layer.
+- `unacked_aborts` / `_unacked_aborts`:
+  - An abort is re-sent with the same seq after `2 × ack_timeout_sec` (counted from when it leaves the control queue), up to `MAX_ABORT_RETRIES = 3` times.
+  - A SACK with that `ack_seq` stops the retries. A newer abort of the same stream side replaces an older one.
+  - Session reset or leaving CONNECTED clears the list.
+- Duplicates are detected by **seq**, not by epoch: `peer_abort_seqs` / `_peer_abort_seqs` keeps the last 16 applied `(stream_id, seq)`. A re-send is SACKed but never re-applied, and fires no callback.
+  - Do not go back to epoch-based duplicate detection. With a 1-bit epoch, "already applied" looks the same as "the receiver has not seen anything of the transfer just queued". The two Rust two-station abort tests depend on that difference.
+- On the receiver, a peer TX abort whose `next` epoch we are already receiving on (open on `next`), or that leaves us closed on `next ^ 1`, changes no stream state. The callback still fires. This stops a late abort from killing the peer's next file, and stops a completed file from being re-marked as aborted.
+- A peer RX abort that arrives while our own TX abort for that stream is still unacknowledged is stale (it crossed ours). We re-send our abort and keep whatever we queued since.
+- `abort_stream("tx")` flips `tx_epoch` only if the current epoch carried a transfer: data queued, sent or in flight, or a completed file. A repeat abort with nothing sent since re-sends the same epoch, so a lost first copy cannot make the second one look like the receiver's "next" epoch.
+
+**The capability is a header bit.**
+- `FLAG_STREAM_ABORT_CAP = FLAG_URGENT` (0x10) is set on CONNECT and CONN_ACK. URGENT has no meaning on those frames and neither engine reads it there, as with `FLAG_WIDE_N1_BRIDGE`.
+- The `"stream_abort"` string is no longer added to our own `caps`, so CONNECT is back to its old size.
+- `peer_caps_with_flags` / `_peer_caps_with_flags` adds `CAP_STREAM_ABORT` to `peer_capabilities` when the bit, or the legacy string, is present.
+
+**Notices.**
+- Every `last_notice` write in ohf-app and ohf-gui goes through `AppState::set_last_notice`, which bumps `last_notice_seq`. Do not assign `last_notice` directly.
+- The TUI records `last_notice_seq` *before* running a command (`run_command` / `set_command_notice`). A notice raised during the command (for example "Cannot send file" from `/file`) therefore wins over the command's own "Queued …" banner.
+
+**Other fixes.**
+- **CQ sync is shared:** `sync_auto_cq_text` moved from ohf-gui to `ohf_app` (re-exported from `lib.rs`), and its test moved with it.
+- **NVIS gate:** the 8-seed mean must be ≥ 1700 bps (seeds 1007–1014 measured 1806 now that CONNECT is its old size). Each seed must also reach ≥ 1300 bps (lowest measured: 1384), so a collapse on one or two seeds cannot hide in the mean.
+
+Tests:
+- Rust: `abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81` (engine.rs), `notice_raised_during_command_supersedes_its_banner_pr81` (ohf-tui ui.rs), `sync_auto_cq_text_updates_after_wizard_and_preserves_manual_edits` (moved to ohf-app lib.rs).
+- Python: `test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81`.
+- `test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81` now also waits for A's aborts to be SACKed, and no longer asserts that our own capabilities contain the string.
+- Undo-check: reverting any one of these makes the new Python test fail: FIN clear, reset clear, seq dedupe, the receiver epoch guard, the crossed-abort re-send, the retry, SACK clearing, or the no-flip-on-idle rule.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

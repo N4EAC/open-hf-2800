@@ -45,7 +45,7 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz,
+    dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz, sync_auto_cq_text,
     pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
     AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
     ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt,
@@ -1717,6 +1717,25 @@ winlink_enabled = true
             "CQ DE NT7S CN85kc"
         );
         assert_eq!(format_rapid_qso_cq("{cAlL}{CALL}", "nt7s", ""), "NT7SNT7S");
+    }
+
+    #[test]
+    fn sync_auto_cq_text_updates_after_wizard_and_preserves_manual_edits() {
+        let mut cq_input = "CQ DE N0CALL".to_owned();
+        let mut cq_auto = cq_input.clone();
+
+        // Completing the First-Run Wizard replaces "CQ DE N0CALL" with the real callsign and grid.
+        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85kc".into());
+        assert_eq!(cq_input, "CQ DE W7XYZ CN85kc");
+
+        // Editing the CQ template updates the untouched text.
+        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ POTA US-1234 DE W7XYZ CN85kc".into());
+        assert_eq!(cq_input, "CQ POTA US-1234 DE W7XYZ CN85kc");
+
+        // A manual edit survives later config changes.
+        cq_input = "CQ DX W7XYZ".into();
+        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85".into());
+        assert_eq!(cq_input, "CQ DX W7XYZ");
     }
 
     #[test]

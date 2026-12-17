@@ -246,9 +246,9 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
     // Fast-Doppler NVIS goodput swings between a few discrete rate levels (~1.4 to ~2.4 kbps)
     // from one channel realization to the next, and any change to frame bytes (e.g. a new
     // CONNECT capability) reshuffles the draw. A single seeded run therefore passed or failed on
-    // luck, so gate on the mean over 8 seeds instead (PR #81 review: 1806 bps before the
-    // `stream_abort` capability, 1853 bps after). Every run must still complete with a good SHA
-    // and stay under the Genie-L2 bound.
+    // luck, so gate on the mean over 8 seeds instead (seeds 1007-1014 measured 1806 bps, every
+    // seed >= 1384 bps). Every run must still complete with a good SHA, stay under the Genie-L2
+    // bound and clear a per-seed floor, so a collapse on one or two seeds cannot hide in the mean.
     let nvis_base = scenario_by_name("nvis_40m_3hz_20db").unwrap();
     let mut nvis_bps = Vec::new();
     for seed in nvis_base.seed..nvis_base.seed + 8 {
@@ -264,11 +264,16 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
             "Genie-L2 bound exceeded on NVIS seed {seed}: {:.1}%",
             r.scorecard.eta_genie_l2 * 100.0
         );
+        assert!(
+            r.scorecard.actual_goodput_bps >= 1_300.0,
+            "nvis_40m_3hz_20db seed {seed} collapsed: {:.0} bps",
+            r.scorecard.actual_goodput_bps
+        );
         nvis_bps.push(r.scorecard.actual_goodput_bps);
     }
     let nvis_mean = nvis_bps.iter().sum::<f64>() / nvis_bps.len() as f64;
     assert!(
-        nvis_mean >= 1_650.0,
+        nvis_mean >= 1_700.0,
         "nvis_40m_3hz_20db regressed: mean {nvis_mean:.0} bps over 8 seeds ({nvis_bps:.0?})"
     );
 
