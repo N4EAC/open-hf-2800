@@ -2,7 +2,7 @@
 
 `ohf-ffi` compiles the native Rust `open-hf-2800` core into a self-contained C99/C++11 shared library (`libohf.so` / `libohf.dylib` / `ohf.dll`) and static archive (`libohf.a` / `ohf.lib`) with a single header: [`ohf.h`](../native/crates/ohf-ffi/include/ohf.h).
 
-Zero Python runtime, zero external shared-library dependencies on Windows (`+crt-static`), and runtime-dispatched SIMD (`avx2+fma` on x86_64, `neon` on ARM64, portable scalar fallback).
+Zero Python runtime, zero external shared-library dependencies on Windows (`+crt-static`), and runtime-dispatched SIMD (`avx2+fma` on x86_64, `neon` on ARM64, portable scalar fallback; set `OHF_SIMD=scalar` before startup if you need bit-identical scalar rounding across CPUs, and inspect the active backend with `ohf_simd_backend()`).
 
 ## Three Embedding Tiers
 

@@ -9,7 +9,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 - **`ohf-modemd.exe`** — the native Rust Layer 1/Layer 2 modem daemon (launched and supervised automatically by `ohf-gui.exe` or `ohf-tui.exe --local` — no Python, NumPy, or PortAudio DLL required)
 - **`hamlib\rigctld.exe` & `hamlib\rigctl.exe`** — official [Hamlib](https://hamlib.github.io/) 4.7.2 CAT/PTT utilities so you can key 250+ transceivers without a separate Hamlib install (see [Licenses & Credits](#9-licenses--credits) below)
 
-### PC Requirements (`v0.5.0` Native Rust Core)
+### PC Requirements (`v0.5.x` Native Rust Core)
 
 - **OS:** Windows 10 or Windows 11 (64-bit x64).
 - **CPU & RAM:** Any modern 64-bit dual-core or quad-core PC with 2+ GB RAM (older 2015–2017 shack laptops and VMs run comfortably with the native Rust `ohf-modemd` engine and default **30 Hz** waterfall). Keep Windows on **Balanced** or **Best performance** (avoid **Battery Saver / Best power efficiency**), and lower Waterfall FPS to **30 Hz** / **15 Hz** if needed.
@@ -25,6 +25,8 @@ Download the latest release from the **[Releases page](https://github.com/NT7S/o
 | :--- | :--- | :--- |
 | **Per-User Installer** *(Recommended)* | `open-hf-2800-<version>-windows-x64-setup.exe` | Most operators. Installs into `%LOCALAPPDATA%\Programs\open-hf-2800` with **no Administrator rights required**, adds Start Menu shortcuts, and registers a standard Windows uninstaller. |
 | **Portable ZIP** | `open-hf-2800-<version>-windows-x64-portable.zip` | Field laptops, USB sticks, or operators who prefer no installer. Extract anywhere and run `ohf-gui.exe`. |
+
+*(Developers embedding the modem core in third-party C/C++ apps can also download `open-hf-2800-<version>-sdk-windows-x64.zip` — see [docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md).)*
 
 ### Windows SmartScreen Warning (Unsigned Open-Source Build)
 

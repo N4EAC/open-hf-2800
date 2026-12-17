@@ -75,6 +75,13 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 | `SET_TX_GAIN` | `gain: float` | Live-updates digital TX drive gain (`0.05..=1.0`). |
 | `CALIBRATE_TX` | `mode: "tone" \| "burst_g4" \| "stop"`, optional `duration_sec`, `gain` | Generates a controlled 1,500 Hz tone or `G4` test burst for Zero-ALC transmitter calibration; automatically unkeys on expiry or `mode: "stop"`. Rejected in `--unattended` or `TX Hold`. |
 | `SET_WATERFALL_FPS` | `fps` (clamped `15..=240`) | Updates the sliding-STFT hop interval on the `:7351` telemetry tap. |
+| `STREAM_ABORT` *(v0.5.3)* | `stream_id`, optional `direction: "tx" \| "rx"` (default `"tx"`), optional `reason` | Aborts an active file/stream transfer without dropping the QSO (gated by `FLAG_STREAM_ABORT_CAP` handshake). |
+| `SET_NARROW_SLOTS` *(v0.5.2)* | `slots_hz: [float, ...]` | Replaces the active 500 Hz narrow RX monitor slot centers (rejected if removing an active session's slot). |
+| `SET_PROFILE` / `SET_ENFORCE_BANDPLAN` *(v0.5.2)* | `profile_id` / `enabled: bool` | Switches the active regional bandplan TOML profile or toggles strict advisory bandplan enforcement. |
+| `JOIN_TALKGROUP` / `LEAVE_TALKGROUP` *(v0.5.2)* | `group` (e.g. `"#PNWNET"`) | Subscribes or unsubscribes a named `#TALKGROUP` roundtable channel. |
+| `SET_RELAY` / `RELAY_LAST` *(v0.5.2)* | `enabled: bool` / optional `group`, `text` | Controls attended-only 1-hop skip-zone relay (`StreamId::Relay = 14`; hard-blocked in `--unattended`). |
+| `BULLETIN_SEND` / `BULLETIN_REQ_FILLS` / `BULLETIN_SEND_FILLS` *(v0.5.2)* | `bulletin_id`, `name`, `data_b64`, `missing_blocks` | Sends or requests missing-block fills for FLAMP-style multicast bulletins (`StreamId::Bulletin = 13`, ≤ 64 KiB). |
+| `QSY_PROPOSE` / `QSY_RESPOND` / `QSY_CANCEL` / `SET_QSY_CONFIG` *(v0.5.2)* | `target_freq_hz`, `accept: bool`, `fallback_sec`, `auto_bands` | Orchestrates fail-safe 2-phase coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) with atomic fallback rollback. |
 | `SHUTDOWN` | *(none)* | Unkeys PTT cleanly, sends § 97.119 EOT ID if required, flushes logs, and exits daemon. |
 
 *Note: All boolean and numeric request fields are strictly typed in both `ohf-modemd` and `ohf-daemon`; lines exceeding `32 MiB` are rejected and disconnected.*
@@ -85,11 +92,14 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 - **`STATE`**: `{event:"STATE", state, peer}`
 - **`STREAM_DATA`**: `{event:"STREAM_DATA", stream_id, offset, data_b64, fin}`
 - **`STREAM_RESUME_REQ`**: `{event:"STREAM_RESUME_REQ", stream_id, rx_offset}`
+- **`STREAM_ABORT`** *(v0.5.3)*: `{event:"STREAM_ABORT", stream_id, direction, reason, peer}`
 - **`DGRAM_RX`**: `{event:"DGRAM_RX", src, dst, addressed_to_us, stream_id, seq, gear, snr_db, evm_db, cfo_hz, carrier_hz, rf_freq_hz, delay_spread_ms, coherence, data_b64}`
 - **`DGRAM_ACK`**: `{event:"DGRAM_ACK", src, seq, snr_db, evm_db, rec_gear}`
 - **`BEACON_RX`**: `{event:"BEACON_RX", src, grid, pwr_dbm, caps, caps_names, beacon_seq, gear, snr_db, evm_db, carrier_hz, rf_freq_hz, delay_spread_ms, coherence}`
 - **`SPOT_RX`**: Unified propagation spot emitted on every valid decoded burst.
-- **`FILE_RX`**: `{event:"FILE_RX", phase:"start"|"progress"|"complete"|"error", name, size, sha256, bytes_rx, pct, path, sha_ok, snr_db, peer}`
+- **`FILE_RX`**: `{event:"FILE_RX", phase:"start"|"progress"|"complete"|"aborted"|"error", name, size, sha256, bytes_rx, pct, path, sha_ok, snr_db, peer}`
+- **`BULLETIN_RX`** *(v0.5.2)*: `{event:"BULLETIN_RX", phase, bulletin_id, sender, name, blocks_rx, total_blocks, path, sha_ok}`
+- **`QSY`** *(v0.5.2)*: `{event:"QSY", phase, target_freq_hz, origin_freq_hz, peer, reason}`
 - **`WINLINK_STATUS`** *(Phase 4)*: `{event:"WINLINK_STATUS", enabled, control_port, data_port, client_connected, mycall, bw_hz, buffer_bytes}`
 - **`DAEMON_ALERT`** *(Phase 4)*: `{event:"DAEMON_ALERT", level:"info"|"warn"|"error", code, message}` (e.g., audio device disconnect, CAT poll failure, TOT tripped, regulatory band block).
 

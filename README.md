@@ -21,9 +21,10 @@ When the FCC lifted the 300-baud HF symbol-rate cap in January 2024 and replaced
 - **Single-Carrier `UW-SC-FDE` + APSK instead of OFDM:** Multi-carrier OFDM has high Peak-to-Average Power Ratio (PAPR), forcing a stock Class AB SSB amplifier to back way down or splatter outside 2.8 kHz. Unique-Word Single-Carrier Frequency-Domain Equalization (`UW-SC-FDE`) with concentric **APSK** constellations keeps PAPR low (~2× more clean average RF watts on a 100 W Class AB rig) while still equalizing HF multipath notches in the frequency domain—plus kurtosis-gated QRN blanking and automatic blind 50/60 Hz mains-hum cancellation.
 - **Closed-Loop Adaptive Gearbox + Type-II IR-HARQ:** Frozen QC-LDPC codes with incremental redundancy smoothly shift from **`G7` (10,500 bps PHY burst, 128-APSK)** down to **`G0` (80 bps in 500 Hz)** below the noise floor, plus three higher-speed 500 Hz narrowband gears (**`N1`–`N3`**, 240–720 bps) for 30 m, crowded bands, and § 97.221(c)(2) automatic control. Multi-subframe `DATA_BURST` aggregation (L2 Wire v2 `0x32`) sustains **~60–75% of PHY burst rate** on bulk transfers.
 - **Built for Real Ham Workflows (Linux, macOS, Windows):**
-  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `TX CHECK` cleanliness HUD & live operator coaching (`H(f)` passband sparkline, Doppler/Delay/QRN health strip, `TX DRIVE HOT` / `NARROW IF FILTER` hints, post-QSO capacity summary), **country & regional bandplan profiles** (`us-fcc`, `uk-rsgb`, `iaru-r1/r2/r3`, `unrestricted` + custom/imported `.toml` & SHA-256 verified catalog sync), `TX Hold` & instant `Abort`, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files with **fail-safe coordinated CAT QSY** (atomic fallback rollback + `auto_bands` cross-band guard), **Auto-CQ with safety timeout timer**, **Template-Based ASCII QSL Card Studio**, 4-slot Rapid QSO / ADIF logging, **`#TALKGROUP` Roundtable, attended 1-hop skip-zone relay & FLAMP-style multicast bulletins**, Winlink/Pat & KISS TNC bridge toggles, **one-click SHA-256 verified auto-updater**, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-modemd` with zero terminal commands.
-  - **`ohf-tui` (Native Rust `ratatui` Terminal UI):** Keyboard-first terminal interface bundled across all 5 platforms, sharing `ohf-app` with `ohf-gui` under a compiler-enforced GUI ↔ TUI parity contract (including Bandplan Profiles, Roundtable/Bulletins Tab 3, and `/qsy-peer` coordinated CAT QSY). Attaches cleanly to an already-running `ohf-modemd` over SSH/LAN by default (`ohf-tui` / `ohf-tui --host <ip>` without stopping the daemon on exit — ideal for headless Raspberry Pi stations), or runs standalone with `ohf-tui --local` (or `./open-hf-2800-*.AppImage --tui`).
-  - **`ohf-modemd` (Native Rust Modem Daemon):** Compiled zero-runtime-dependency background daemon (`cpal` native audio + `flrig`/`rigctld`/CI-V/Kenwood/RTS/DTR/VOX), mode-independent `fix11` listen-before-talk busy detector, **Virtual Carrier Sense (NAV) + slotted CSMA/CA shared-channel MAC**, **`#TALKGROUP` roundtable, attended-only 1-hop relay & SHA-256 verified multicast bulletins**, **fail-safe coordinated CAT QSY (`QSY_REQ`/`QSY_ACK`)**, layered regional bandplan & statutory TX policy enforcement, raised-cosine CW ID + `--unattended` automatic-control guards, `:7351` `OHFT` binary waterfall telemetry, `:8100` KISS-over-TCP, and a built-in **VARA-HF-compatible TCP TNC shim (`8300`/`8301`)** for **Pat / Winlink P2P** email (100% over-the-air compatible with `v0.4.x` stations for 1-to-1 sessions, chat, files, Rapid QSO, and Winlink).
+  - **`ohf-gui` (Native Rust + `egui`/`wgpu` Desktop Client):** High-refresh **30–144 Hz GPU waterfall & spectrum scope**, live equalized constellation, `TX CHECK` cleanliness HUD & live operator coaching (`H(f)` passband sparkline, Doppler/Delay/QRN health strip, `TX DRIVE HOT` / `NARROW IF FILTER` hints, post-QSO capacity summary), **country & regional bandplan profiles** (`us-fcc`, `uk-rsgb`, `iaru-r1/r2/r3`, `unrestricted` + custom/imported `.toml` & SHA-256 verified catalog sync), `TX Hold` & instant `Abort`, first-run Setup & Zero-ALC Calibration wizard, Chat & Resumable Files with **in-session file-transfer abort**, RF frequency stamps, and **fail-safe coordinated CAT QSY** (atomic fallback rollback + `auto_bands` cross-band guard), **Auto-CQ with safety timeout timer**, **Template-Based ASCII QSL Card Studio**, 4-slot Rapid QSO (editable CQ message + ADIF logging), **opt-in PSKReporter IPFIX spotting (`OHF2800`/`OHF500`)**, **`#TALKGROUP` Roundtable, attended 1-hop skip-zone relay & FLAMP-style multicast bulletins**, Winlink/Pat & KISS TNC bridge toggles, **one-click SHA-256 verified auto-updater**, and `--profile <name>` multi-rig support—auto-launching and supervising `ohf-modemd` with zero terminal commands.
+  - **`ohf-tui` (Native Rust `ratatui` Terminal UI):** Keyboard-first terminal interface bundled across all 5 platforms, sharing `ohf-app` with `ohf-gui` under a compiler-enforced GUI ↔ TUI parity contract (including Bandplan Profiles, PSKReporter Setup, `/fileabort`, Roundtable/Bulletins Tab 3, and `/qsy-peer` coordinated CAT QSY). Attaches cleanly to an already-running `ohf-modemd` over SSH/LAN by default (`ohf-tui` / `ohf-tui --host <ip>` without stopping the daemon on exit — ideal for headless Raspberry Pi stations), or runs standalone with `ohf-tui --local` (or `./open-hf-2800-*.AppImage --tui`).
+  - **`ohf-modemd` (Native Rust Modem Daemon):** Compiled zero-runtime-dependency background daemon (`cpal` native audio + exact rational polyphase 44.1→48 kHz resampling + runtime-dispatched **AVX2+FMA / ARM64 NEON SIMD** DSP kernels + `flrig`/`rigctld`/CI-V/Kenwood/RTS/DTR/VOX), mode-independent `fix11` listen-before-talk busy detector, **Virtual Carrier Sense (NAV) + slotted CSMA/CA shared-channel MAC**, **`#TALKGROUP` roundtable, attended-only 1-hop relay & SHA-256 verified multicast bulletins**, **fail-safe coordinated CAT QSY (`QSY_REQ`/`QSY_ACK`)**, opt-in **PSKReporter IPFIX** receiver spotting, layered regional bandplan & statutory TX policy enforcement, raised-cosine CW ID + `--unattended` automatic-control guards, `:7351` `OHFT` binary waterfall telemetry, `:8100` KISS-over-TCP, and a built-in **VARA-HF-compatible TCP TNC shim (`8300`/`8301`)** for **Pat / Winlink P2P** email (100% over-the-air compatible with `v0.4.x` stations for 1-to-1 sessions, chat, files, Rapid QSO, and Winlink).
+  - **`ohf-ffi` (`libohf` + `ohf.h` C ABI SDK):** Self-contained C99/C++11 shared & static library exposing L1 PHY, streaming detector & `fix11` BUSY, and the full callback-driven Layer 2 ARQ engine for third-party apps (C, C++, Go, Python, SDR suites) with cross-platform SDK archives on every release. See **[docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md)**.
   - **`ohf-scorecard` (`ohf-bench`):** Pure-Rust virtual-time HF channel benchmark, passive ZC-UW WAV channel sounder, and 4-rung **Gap-to-Capacity** on-air QSO grader (`ohf-report-*.zip` → Shannon / Genie-PHY / Genie-L2 / Digital Twin). See **[docs/18-channel-benchmark-and-scorecard-guide.md](docs/18-channel-benchmark-and-scorecard-guide.md)**.
 
 ---
@@ -53,9 +54,9 @@ Download the latest release from **[GitHub Releases](https://github.com/NT7S/ope
 - **Multiple rigs / profiles:** Launch a second independent station window anytime with `ohf-gui --profile ic705` or `ohf-tui --local --profile ic705` (separate config, inbox, and logs).
 - **Terminal / SSH operation:** Run `ohf-tui` to attach to a running `ohf-modemd` (e.g., over SSH on a Raspberry Pi), `ohf-tui --local` to spawn a supervised local daemon, or `./open-hf-2800-*.AppImage --tui` on Linux. See **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md#5a-native-terminal-ui-ohf-tui-for-ssh-headless--modest-pcs)**.
 
-### System Requirements (`v0.5.0` Native Rust Core)
+### System Requirements (`v0.5.x` Native Rust Core)
 
-Both the desktop GUI (`ohf-gui`) and the Layer 1/Layer 2 DSP modem daemon (`ohf-modemd`) are compiled native Rust binaries (~7–10 MiB RSS, <1% steady-state RX CPU on modern desktops):
+Both the desktop GUI (`ohf-gui`) and the Layer 1/Layer 2 DSP modem daemon (`ohf-modemd`) are compiled native Rust binaries with runtime-dispatched SIMD (`x86_64` AVX2+FMA, `aarch64` NEON, portable scalar fallback; set `OHF_SIMD=scalar` for bit-identical cross-CPU bench/interop runs) (~7–10 MiB RSS, low steady-state RX CPU on modern desktops):
 
 - **Desktop / Field Laptops (Windows, Linux, macOS):** Any 64-bit x86_64 or ARM64 machine with 2+ GB RAM; hardware GPU (DirectX 12 / Vulkan / Metal) or software renderer at 30 Hz waterfall.
 - **Single-Board Computers (Raspberry Pi 4 / 5, Linux ARM64):** Supported natively via the `.deb` and `.tar.gz` ARM64 packages.
@@ -82,6 +83,7 @@ ohf-modemd --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt 
 - **Transceiver checklist, CLI `ohf-modemd` flags & Pat P2P reference:** **[docs/08-operator-setup-guide.md](docs/08-operator-setup-guide.md)**
 - **Custom ASCII QSL templates & AI agent design guide:** **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)**
 - **HF Channel Benchmark & Gap-to-Capacity Scorecard (`ohf-scorecard`):** **[docs/18-channel-benchmark-and-scorecard-guide.md](docs/18-channel-benchmark-and-scorecard-guide.md)**
+- **Embedding via the C ABI SDK (`libohf` + `ohf.h`):** **[docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md)**
 - **Calling frequencies (profile-driven in `v0.5.2+`):** Built-in regional profiles (`us-fcc`, `uk-rsgb`, `iaru-r1`, `iaru-r2`, `iaru-r3`, `unrestricted`) supply Wide (`2.8 kHz`) and Narrow (`500 Hz`) calling presets matching local bandplans—including 500 Hz narrowband segments such as UK RSGB 80 m `3.570–3.600 MHz`, and a unified global 20 m Wide calling channel at `14.145 MHz` USB. Default US/FCC USB-D trial frequencies: 80 m `3.581 MHz`, 60 m Ch 1–5 (`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035 MHz`), 40 m `7.088 MHz`, 30 m `10.133 MHz` (500 Hz Narrow Only), 20 m `14.145 MHz`, 10 m `28.110 MHz`.
 - **Beta-tester feedback:** In `ohf-gui`, click **`Report`** (top-right) → **`Export Diagnostics .zip`** and either click **`Open GitHub Issue`** or **`Email Report`** (`milldrum@gmail.com` with `[open-hf-2800]` in the subject if you don't have a GitHub account). Headless CLI users: pass `--log-dir ./ohf_logs --save-failed-wavs`. Reports from **Yaesu, Kenwood, Elecraft, FlexRadio, and Hermes-Lite 2 / ANAN (PureSignal DPD)** across Windows, macOS, and Linux are especially helpful!
 
@@ -95,6 +97,8 @@ Requires the standard [Rust toolchain](https://rustup.rs/) (`cargo` 1.95+; on De
 git clone https://github.com/NT7S/open-hf-2800.git
 cd open-hf-2800/native
 cargo build --release --locked -p ohf-gui -p ohf-tui -p ohf-modemd
+# Optional: build the C ABI shared/static library (`libohf` + `ohf.h`) standalone (no ALSA/cpal deps):
+cargo build --release --locked -p ohf-ffi
 # Optional: build the Gap-to-Capacity channel simulator & on-air QSO grader:
 cargo build --release --locked -p ohf-bench --bin ohf-scorecard
 cd ..
@@ -141,7 +145,8 @@ open-hf-2800/
 │   ├── windows/                         # Native Rust Windows x64 installer (Hamlib 4.7.2, Inno Setup 6, smoke tests)
 │   ├── linux/                           # Linux x86_64 & ARM64 `.deb`, `.AppImage`, `.tar.gz` + `ohf-modemd.service`
 │   ├── arch/                            # Arch Linux / Omarchy `PKGBUILD` & `.pkg.tar.zst` builder
-│   └── macos/                           # Apple Silicon `.app`, `.dmg` & `.tar.gz` builder
+│   ├── macos/                           # Apple Silicon `.app`, `.dmg` & `.tar.gz` builder
+│   └── sdk/                             # Cross-platform C ABI SDK (`libohf` + `ohf.h` + `ohf.pc`) packager & smoke tester
 ├── profiles/                            # Verified country/regional TOML bandplan profiles (`us-fcc`, `uk-rsgb`, `iaru-r1/r2/r3`, `unrestricted`) + `manifest.json`
 ├── scripts/
 │   └── capture_field_trial.py           # Zero-dependency on-air WAV + NOAA SWPC field-trial capture helper
@@ -165,13 +170,14 @@ open-hf-2800/
 │   ├── 17-qsl-templates-and-agent-guide.md # Custom ASCII QSL templates (`{{TAG:width}}`) & AI agent design guide
 │   ├── 18-channel-benchmark-and-scorecard-guide.md # Virtual-time HF simulator, WAV sounder & Gap-to-Capacity grader
 │   ├── 19-gap-to-capacity-white-paper.md # Mathematical derivation, prior art & ACM/HARQ optimization case studies
-│   ├── benchmark-scenarios.md           # 26-scenario `ohf-scorecard` benchmark catalog & v0.5.1 UX roadmap
+│   ├── 20-c-abi-embedding.md            # C99/C++11 embedding guide for `libohf` + `ohf.h` (`ohf-ffi` SDK)
+│   ├── benchmark-scenarios.md           # `ohf-scorecard` benchmark catalog & live telemetry coaching reference
 │   ├── images/                          # Annotated v0.5 `ohf-gui` operator screenshots
 │   └── scripts/                         # Reproducible screenshot annotation script
 ├── native/                              # Native Rust workspace (v0.5 core, GUI, TUI, daemon & benchmark)
 │   ├── Cargo.toml                       # Rust workspace manifest
 │   ├── build_on_random.sh               # Remote build/test sync helper
-│   ├── crates/                          # `ohf-proto`, `ohf-phy`, `ohf-l2`, `ohf-rig`, `ohf-modemd`, `ohf-bench`, `ohf-app`, `ohf-gui`, `ohf-tui`
+│   ├── crates/                          # `ohf-proto`, `ohf-phy`, `ohf-l2`, `ohf-rig`, `ohf-modemd`, `ohf-ffi`, `ohf-bench`, `ohf-app`, `ohf-gui`, `ohf-tui`
 │   └── test_vectors/                    # Frozen golden parity vectors (`golden_l1_l2_v2.json`, `busy_replay_golden.json`)
 ├── sandbox/
 │   └── hf_modulation_sandbox.html       # Interactive browser baseband DSP & Web Audio simulator
