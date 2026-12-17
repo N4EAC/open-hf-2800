@@ -1899,20 +1899,28 @@ mod tests {
     /// its scalar reference (the switch reproducible benches rely on).
     #[test]
     fn force_scalar_is_bit_identical_to_reference() {
+        struct ScalarGuard(bool);
+        impl Drop for ScalarGuard {
+            fn drop(&mut self) {
+                set_force_scalar(!self.0);
+            }
+        }
         let mut rng = Lcg(0x005e_ed0f_5ca1);
         let a: Vec<f64> = (0..37).map(|_| rng.f64_sym()).collect();
         let b: Vec<f64> = (0..37).map(|_| rng.f64_sym()).collect();
         let ca: Vec<Complex64> = a.iter().zip(&b).map(|(&r, &i)| Complex64::new(r, i)).collect();
         let cb: Vec<Complex64> = b.iter().zip(&a).map(|(&r, &i)| Complex64::new(r, -i)).collect();
-        let was_enabled = simd_enabled();
-        set_force_scalar(true);
-        assert_eq!(active_backend(), SimdBackend::Scalar);
-        let dot = dot_f64(&a, &b);
-        let cdot = c64_dot(&ca, &cb);
-        let cconj = c64_dot_conj_b(&ca, &cb);
-        let mut prod = vec![Complex64::new(0.0, 0.0); ca.len()];
-        mul_c64(&ca, &cb, &mut prod);
-        set_force_scalar(!was_enabled);
+        let (dot, cdot, cconj, prod) = {
+            let _guard = ScalarGuard(simd_enabled());
+            set_force_scalar(true);
+            assert_eq!(active_backend(), SimdBackend::Scalar);
+            let dot = dot_f64(&a, &b);
+            let cdot = c64_dot(&ca, &cb);
+            let cconj = c64_dot_conj_b(&ca, &cb);
+            let mut prod = vec![Complex64::new(0.0, 0.0); ca.len()];
+            mul_c64(&ca, &cb, &mut prod);
+            (dot, cdot, cconj, prod)
+        };
         assert_eq!(dot.to_bits(), dot_f64_scalar(&a, &b).to_bits());
         assert_eq!(cdot, c64_dot_scalar(&ca, &cb));
         assert_eq!(cconj, c64_dot_conj_b_scalar(&ca, &cb));
