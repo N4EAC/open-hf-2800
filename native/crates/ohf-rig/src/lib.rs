@@ -2,17 +2,25 @@
 //! detector, continuous ZC preamble RX detector, universal CAT/PTT + TOT watchdog, managed
 //! `rigctld`, and UDP burst loopback backend.
 
+#[cfg(feature = "hardware")]
 use std::sync::Arc;
+#[cfg(feature = "hardware")]
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+#[cfg(feature = "hardware")]
 pub mod audio;
 pub mod busy;
 pub mod detector;
+#[cfg(feature = "hardware")]
 pub mod pipewire;
+#[cfg(feature = "hardware")]
 pub mod ptt;
+#[cfg(feature = "hardware")]
 pub mod rigctld;
+#[cfg(feature = "hardware")]
 pub mod udp;
 
+#[cfg(feature = "hardware")]
 pub use audio::{probe_audio_devices, AudioError, SincResampler, SoundcardConfig, SoundcardRigBackend};
 pub use busy::{
     format_busy_levels, read_wav_mono, replay_busy, BusyDetectorConfig, BusyReplaySummary,
@@ -22,19 +30,24 @@ pub use detector::{
     DetectedBurst, MultiSlotBurstDetector, StreamingBurstDetector, StreamingDetectorConfig,
 };
 pub use ohf_proto::{AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+#[cfg(feature = "hardware")]
 pub use ptt::{
     civ_addr_rig_name, decode_civ_bcd_freq, encode_civ_bcd_freq, format_kenwood_fa_set,
     list_serial_ports, parse_kenwood_fa_response, parse_rigctld_caps, CatPoller, CivPtt, FlrigPtt,
     KenwoodCatPtt, KenwoodPttMode, PttDriver, PttError, PttWatchdog, RigctldPtt, SerialPin,
     SerialPtt, VoxPtt, HAMLIB_DUMMY_MODELS,
 };
+#[cfg(feature = "hardware")]
 pub use rigctld::{build_rigctld_args, find_rigctld, port_is_listening, ManagedRigctld};
+#[cfg(feature = "hardware")]
 pub use udp::UdpAudioBackend;
 
 /// Audio tap callback invoked on RX and TX audio buffers (`(samples_48k, is_tx)`).
+#[cfg(feature = "hardware")]
 pub type AudioTapFn = Arc<dyn Fn(&[f64], bool) + Send + Sync>;
 
 /// Structured audio health warning callback (`(event_kind, json_fields)`).
+#[cfg(feature = "hardware")]
 pub type AudioWarningFn = Arc<dyn Fn(&str, JsonMap<String, JsonValue>) + Send + Sync>;
 
 /// Standard calling USB dial frequencies (Hz), matching `rig_io.py` (`v0.4.0-beta.10`).

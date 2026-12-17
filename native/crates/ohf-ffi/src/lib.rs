@@ -129,7 +129,7 @@ impl OhfDecodeMode {
 }
 
 // ============================================================================
-// Thread-local error & panic barrier helpers
+// Thread-local error, pointer-validation & panic barrier helpers
 // ============================================================================
 
 thread_local! {
@@ -166,7 +166,11 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 fn ffi_status<F: FnOnce() -> Result<(), (OhfStatus, String)>>(f: F) -> OhfStatus {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => OhfStatus::Ok,
+        Ok(Ok(())) => {
+            // Clear again on success so errors set inside re-entrant user callbacks don't leak.
+            clear_last_error();
+            OhfStatus::Ok
+        }
         Ok(Err((code, msg))) => {
             set_last_error(msg);
             code
@@ -181,7 +185,10 @@ fn ffi_status<F: FnOnce() -> Result<(), (OhfStatus, String)>>(f: F) -> OhfStatus
 fn ffi_ptr<T, F: FnOnce() -> Result<*mut T, String>>(f: F) -> *mut T {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(p)) => p,
+        Ok(Ok(p)) => {
+            clear_last_error();
+            p
+        }
         Ok(Err(msg)) => {
             set_last_error(msg);
             ptr::null_mut()
@@ -195,6 +202,57 @@ fn ffi_ptr<T, F: FnOnce() -> Result<*mut T, String>>(f: F) -> *mut T {
 
 fn ffi_void<F: FnOnce()>(f: F) {
     let _ = catch_unwind(AssertUnwindSafe(f));
+}
+
+/// Validate a non-null, properly aligned C out-parameter pointer without forming `&mut T`
+/// (which would be UB if the caller passed uninitialized stack memory).
+#[inline]
+fn check_out_ptr<T>(p: *mut T, name: &str) -> Result<*mut T, (OhfStatus, String)> {
+    if p.is_null() {
+        return Err((OhfStatus::ErrNullPtr, format!("{name} is NULL")));
+    }
+    if !p.is_aligned() {
+        return Err((OhfStatus::ErrInvalidArg, format!("{name} is misaligned")));
+    }
+    Ok(p)
+}
+
+/// Validate an optional C out-parameter pointer (`NULL` allowed; if non-NULL must be aligned).
+#[inline]
+fn check_opt_out_ptr<T>(p: *mut T, name: &str) -> Result<Option<*mut T>, (OhfStatus, String)> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    if !p.is_aligned() {
+        return Err((OhfStatus::ErrInvalidArg, format!("{name} is misaligned")));
+    }
+    Ok(Some(p))
+}
+
+/// Validate a C input array `(ptr, len)` before calling `slice::from_raw_parts`.
+unsafe fn slice_from_ffi<'a, T>(
+    ptr: *const T,
+    len: usize,
+    name: &str,
+) -> Result<&'a [T], (OhfStatus, String)> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err((OhfStatus::ErrNullPtr, format!("{name} is NULL with len > 0")));
+    }
+    if !ptr.is_aligned() {
+        return Err((OhfStatus::ErrInvalidArg, format!("{name} is misaligned")));
+    }
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let max_elems = (isize::MAX as usize) / elem_size;
+    if len > max_elems {
+        return Err((
+            OhfStatus::ErrInvalidArg,
+            format!("{name} length {len} exceeds maximum addressable slice size"),
+        ));
+    }
+    Ok(slice::from_raw_parts(ptr, len))
 }
 
 unsafe fn cstr_required<'a>(p: *const c_char, name: &str) -> Result<&'a str, (OhfStatus, String)> {
@@ -295,17 +353,15 @@ pub extern "C" fn ohf_simd_backend() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ohf_last_error() -> *const c_char {
-    match catch_unwind(|| {
+    catch_unwind(|| {
         LAST_ERROR.with(|slot| {
             slot.borrow()
                 .as_ref()
                 .map(|c| c.as_ptr())
                 .unwrap_or(ptr::null())
         })
-    }) {
-        Ok(p) => p,
-        Err(_) => ptr::null(),
-    }
+    })
+    .unwrap_or(ptr::null())
 }
 
 #[no_mangle]
@@ -485,24 +541,12 @@ pub unsafe extern "C" fn ohf_phy_encode_burst(
         let Some(p) = phy.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "phy is NULL".to_owned()));
         };
-        let Some(out) = out_burst.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_burst is NULL".to_owned()));
-        };
-        if payload_len > 0 && payload.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "payload is NULL with payload_len > 0".to_owned(),
-            ));
-        }
+        let out_ptr = check_out_ptr(out_burst, "out_burst")?;
+        let data = slice_from_ffi(payload, payload_len, "payload")?;
         let Some(gear_id) = OhfGear::from_i32(gear) else {
             return Err((OhfStatus::ErrInvalidArg, format!("invalid gear: {gear}")));
         };
         let call = cstr_required(callsign, "callsign")?;
-        let data = if payload_len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(payload, payload_len)
-        };
         let c_hz = if carrier_hz > 0.0 && carrier_hz.is_finite() {
             carrier_hz
         } else {
@@ -520,12 +564,12 @@ pub unsafe extern "C" fn ohf_phy_encode_burst(
             .map_err(|e| (OhfStatus::ErrPhy, e.to_string()))?;
         let audio_f32: Vec<f32> = tx.usb_audio.iter().map(|&v| v as f32).collect();
         let (ptr, len) = into_boxed_raw(audio_f32);
-        *out = OhfTxBurst {
+        out_ptr.write(OhfTxBurst {
             audio: ptr,
             audio_len: len,
             sample_rate_hz: AUDIO_FS_HZ,
             duration_sec: tx.duration_sec,
-        };
+        });
         Ok(())
     })
 }
@@ -547,9 +591,13 @@ pub unsafe extern "C" fn ohf_phy_encode_beacon(
         let Some(p) = phy.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "phy is NULL".to_owned()));
         };
-        let Some(out) = out_burst.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_burst is NULL".to_owned()));
-        };
+        let out_ptr = check_out_ptr(out_burst, "out_burst")?;
+        if pwr_dbm > 63 {
+            return Err((
+                OhfStatus::ErrInvalidArg,
+                format!("pwr_dbm {pwr_dbm} exceeds wire max 63"),
+            ));
+        }
         let call = cstr_required(callsign, "callsign")?;
         let grid_s = cstr_optional(grid, "grid")?.unwrap_or("");
         let c_hz = if carrier_hz > 0.0 && carrier_hz.is_finite() {
@@ -567,7 +615,7 @@ pub unsafe extern "C" fn ohf_phy_encode_beacon(
             .encode_beacon(
                 call,
                 grid_s,
-                pwr_dbm.min(63),
+                pwr_dbm,
                 caps,
                 seq_num,
                 narrow_mode != 0,
@@ -577,12 +625,12 @@ pub unsafe extern "C" fn ohf_phy_encode_beacon(
             .map_err(|e| (OhfStatus::ErrPhy, e.to_string()))?;
         let audio_f32: Vec<f32> = tx.usb_audio.iter().map(|&v| v as f32).collect();
         let (ptr, len) = into_boxed_raw(audio_f32);
-        *out = OhfTxBurst {
+        out_ptr.write(OhfTxBurst {
             audio: ptr,
             audio_len: len,
             sample_rate_hz: AUDIO_FS_HZ,
             duration_sec: tx.duration_sec,
-        };
+        });
         Ok(())
     })
 }
@@ -616,15 +664,8 @@ pub unsafe extern "C" fn ohf_phy_decode_audio_f32(
         let Some(p) = phy.as_mut() else {
             return Err((OhfStatus::ErrNullPtr, "phy is NULL".to_owned()));
         };
-        let Some(out) = out_result.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_result is NULL".to_owned()));
-        };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
+        let out_ptr = check_out_ptr(out_result, "out_result")?;
+        let raw = slice_from_ffi(samples, len, "samples")?;
         let Some(dec_mode) = OhfDecodeMode::from_i32(mode) else {
             return Err((
                 OhfStatus::ErrInvalidArg,
@@ -647,18 +688,11 @@ pub unsafe extern "C" fn ohf_phy_decode_audio_f32(
             250.0
         };
         let passes = if turbo_passes == 0 { 3 } else { turbo_passes };
-        let audio: Vec<f64> = if len == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(samples, len)
-                .iter()
-                .map(|&v| v as f64)
-                .collect()
-        };
+        let audio: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
         let res = p
             .modem
             .decode_harq_usb_audio(&audio, fs, c_hz, dec_mode, cfo, None, passes);
-        *out = rx_result_to_c(res);
+        out_ptr.write(rx_result_to_c(res));
         Ok(())
     })
 }
@@ -679,15 +713,8 @@ pub unsafe extern "C" fn ohf_phy_decode_audio_f64(
         let Some(p) = phy.as_mut() else {
             return Err((OhfStatus::ErrNullPtr, "phy is NULL".to_owned()));
         };
-        let Some(out) = out_result.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_result is NULL".to_owned()));
-        };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
+        let out_ptr = check_out_ptr(out_result, "out_result")?;
+        let audio = slice_from_ffi(samples, len, "samples")?;
         let Some(dec_mode) = OhfDecodeMode::from_i32(mode) else {
             return Err((
                 OhfStatus::ErrInvalidArg,
@@ -710,15 +737,10 @@ pub unsafe extern "C" fn ohf_phy_decode_audio_f64(
             250.0
         };
         let passes = if turbo_passes == 0 { 3 } else { turbo_passes };
-        let audio = if len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(samples, len)
-        };
         let res = p
             .modem
             .decode_harq_usb_audio(audio, fs, c_hz, dec_mode, cfo, None, passes);
-        *out = rx_result_to_c(res);
+        out_ptr.write(rx_result_to_c(res));
         Ok(())
     })
 }
@@ -744,12 +766,8 @@ pub unsafe extern "C" fn ohf_phy_generate_cw_id(
     out_len: *mut usize,
 ) -> OhfStatus {
     ffi_status(|| {
-        let Some(os) = out_samples.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_samples is NULL".to_owned()));
-        };
-        let Some(ol) = out_len.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_len is NULL".to_owned()));
-        };
+        let os_ptr = check_out_ptr(out_samples, "out_samples")?;
+        let ol_ptr = check_out_ptr(out_len, "out_len")?;
         let txt = cstr_required(text, "text")?;
         let mut params = CwAudioParams::default();
         if sample_rate_hz > 0 {
@@ -768,8 +786,8 @@ pub unsafe extern "C" fn ohf_phy_generate_cw_id(
             generate_cw_audio(txt, params).map_err(|e| (OhfStatus::ErrPhy, e.to_string()))?;
         let f32s: Vec<f32> = wav.iter().map(|&v| v as f32).collect();
         let (ptr, len) = into_boxed_raw(f32s);
-        *os = ptr;
-        *ol = len;
+        os_ptr.write(ptr);
+        ol_ptr.write(len);
         Ok(())
     })
 }
@@ -827,23 +845,12 @@ pub unsafe extern "C" fn ohf_busy_push_f32(
         let Some(b) = busy.as_mut() else {
             return Err((OhfStatus::ErrNullPtr, "busy is NULL".to_owned()));
         };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
-        let buf: Vec<f64> = if len == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(samples, len)
-                .iter()
-                .map(|&v| v as f64)
-                .collect()
-        };
+        let out_opt = check_opt_out_ptr(out_is_busy, "out_is_busy")?;
+        let raw = slice_from_ffi(samples, len, "samples")?;
+        let buf: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
         let state = b.inner.push(&buf);
-        if let Some(o) = out_is_busy.as_mut() {
-            *o = i32::from(state);
+        if let Some(o) = out_opt {
+            o.write(i32::from(state));
         }
         Ok(())
     })
@@ -860,20 +867,11 @@ pub unsafe extern "C" fn ohf_busy_push_f64(
         let Some(b) = busy.as_mut() else {
             return Err((OhfStatus::ErrNullPtr, "busy is NULL".to_owned()));
         };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
-        let buf = if len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(samples, len)
-        };
+        let out_opt = check_opt_out_ptr(out_is_busy, "out_is_busy")?;
+        let buf = slice_from_ffi(samples, len, "samples")?;
         let state = b.inner.push(buf);
-        if let Some(o) = out_is_busy.as_mut() {
-            *o = i32::from(state);
+        if let Some(o) = out_opt {
+            o.write(i32::from(state));
         }
         Ok(())
     })
@@ -927,9 +925,8 @@ pub unsafe extern "C" fn ohf_detector_new(
     scan_interval_sec: f64,
 ) -> *mut OhfDetector {
     ffi_ptr(|| {
-        if num_narrow_slots > 0 && narrow_slots_hz.is_null() {
-            return Err("narrow_slots_hz is NULL with num_narrow_slots > 0".to_owned());
-        }
+        let slots = slice_from_ffi(narrow_slots_hz, num_narrow_slots, "narrow_slots_hz")
+            .map_err(|(_, m)| m)?;
         let fs = if sample_rate_hz > 0.0 && sample_rate_hz.is_finite() {
             sample_rate_hz
         } else {
@@ -939,11 +936,6 @@ pub unsafe extern "C" fn ohf_detector_new(
             wide_carrier_hz
         } else {
             USB_CARRIER_HZ as f64
-        };
-        let slots = if num_narrow_slots == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(narrow_slots_hz, num_narrow_slots)
         };
         let scan_sec = if scan_interval_sec > 0.0 && scan_interval_sec.is_finite() {
             scan_interval_sec
@@ -980,32 +972,22 @@ pub unsafe extern "C" fn ohf_detector_push_f32(
         let Some(d) = det.as_mut() else {
             return Err((OhfStatus::ErrNullPtr, "det is NULL".to_owned()));
         };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
-        if len == 0 {
+        let raw = slice_from_ffi(samples, len, "samples")?;
+        if raw.is_empty() {
             return Ok(());
         }
-        let buf: Vec<f64> = slice::from_raw_parts(samples, len)
-            .iter()
-            .map(|&v| v as f64)
-            .collect();
+        let buf: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
         let bursts = d.inner.push(&buf, skip_idle_scan != 0);
         if let Some(func) = cb {
             for pkt in bursts {
                 let f32s: Vec<f32> = pkt.audio.iter().map(|&v| v as f32).collect();
+                let ptr = if f32s.is_empty() {
+                    ptr::null()
+                } else {
+                    f32s.as_ptr()
+                };
                 let mode = OhfDecodeMode::from_decode_mode(pkt.mode_hint) as i32;
-                func(
-                    f32s.as_ptr(),
-                    f32s.len(),
-                    pkt.fs_hz,
-                    pkt.carrier_hz,
-                    mode,
-                    user_data,
-                );
+                func(ptr, f32s.len(), pkt.fs_hz, pkt.carrier_hz, mode, user_data);
             }
         }
         Ok(())
@@ -1141,6 +1123,25 @@ pub struct OhfEngineCallbacks {
     pub on_event_json: OhfEventJsonCb,
 }
 
+struct TxActiveGuard<'a> {
+    tx_active: &'a AtomicBool,
+    ptt_cb: OhfPttCb,
+    user_data: SendUserData,
+    keyed: bool,
+}
+
+impl Drop for TxActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.keyed {
+            if let Some(ptt) = self.ptt_cb {
+                // SAFETY: caller guarantees `ptt_cb` & `user_data` live until `stop()`/`free()`.
+                unsafe { ptt(0, self.user_data.as_ptr()) };
+            }
+        }
+        self.tx_active.store(false, Ordering::Release);
+    }
+}
+
 struct FfiRigBackend {
     detector: Mutex<MultiSlotBurstDetector>,
     rx_queue: Mutex<VecDeque<RxBurstPacket>>,
@@ -1152,6 +1153,7 @@ struct FfiRigBackend {
     tx_gain: Mutex<f64>,
     tx_inhibit: AtomicBool,
     tx_stop: AtomicBool,
+    abort_flag: AtomicBool,
     tx_active: AtomicBool,
     last_tx_aborted: AtomicBool,
     last_tx_keyed: AtomicBool,
@@ -1184,6 +1186,7 @@ impl FfiRigBackend {
             tx_gain: Mutex::new(1.0),
             tx_inhibit: AtomicBool::new(false),
             tx_stop: AtomicBool::new(false),
+            abort_flag: AtomicBool::new(false),
             tx_active: AtomicBool::new(false),
             last_tx_aborted: AtomicBool::new(false),
             last_tx_keyed: AtomicBool::new(false),
@@ -1224,7 +1227,10 @@ impl FfiRigBackend {
 
 impl L2RigBackend for FfiRigBackend {
     fn transmit(&self, _baseband_iq: &[num_complex::Complex64], usb_audio: &[f64]) {
-        if self.tx_stop.load(Ordering::Acquire) || self.tx_inhibit.load(Ordering::Acquire) {
+        if self.tx_stop.load(Ordering::Acquire)
+            || self.tx_inhibit.load(Ordering::Acquire)
+            || self.abort_flag.swap(false, Ordering::AcqRel)
+        {
             self.last_tx_aborted.store(true, Ordering::Release);
             self.last_tx_keyed.store(false, Ordering::Release);
             return;
@@ -1233,29 +1239,39 @@ impl L2RigBackend for FfiRigBackend {
         self.last_tx_keyed.store(true, Ordering::Release);
         self.tx_active.store(true, Ordering::Release);
 
+        let mut guard = TxActiveGuard {
+            tx_active: &self.tx_active,
+            ptt_cb: self.ptt_cb,
+            user_data: self.user_data,
+            keyed: false,
+        };
+
         let gain = *self.tx_gain.lock().unwrap();
         let f32_audio: Vec<f32> = usb_audio.iter().map(|&s| (s * gain) as f32).collect();
 
         if let Some(ptt) = self.ptt_cb {
             // SAFETY: caller supplied `ptt` and valid `user_data` for engine lifetime.
-            unsafe { ptt(1, self.user_data.0) };
+            unsafe { ptt(1, self.user_data.as_ptr()) };
+            guard.keyed = true;
         }
         if let Some(tx_cb) = self.tx_audio_cb {
+            let ptr = if f32_audio.is_empty() {
+                ptr::null()
+            } else {
+                f32_audio.as_ptr()
+            };
             // SAFETY: caller supplied `tx_cb` and valid `user_data` for engine lifetime.
             unsafe {
-                tx_cb(
-                    f32_audio.as_ptr(),
-                    f32_audio.len(),
-                    AUDIO_FS_HZ,
-                    self.user_data.0,
-                );
+                tx_cb(ptr, f32_audio.len(), AUDIO_FS_HZ, self.user_data.as_ptr());
             }
         }
-        if let Some(ptt) = self.ptt_cb {
-            // SAFETY: caller supplied `ptt` and valid `user_data` for engine lifetime.
-            unsafe { ptt(0, self.user_data.0) };
+        if self.abort_flag.swap(false, Ordering::AcqRel)
+            || self.tx_stop.load(Ordering::Acquire)
+            || self.tx_inhibit.load(Ordering::Acquire)
+        {
+            self.last_tx_aborted.store(true, Ordering::Release);
         }
-        self.tx_active.store(false, Ordering::Release);
+        drop(guard);
     }
 
     fn receive(&self, timeout: Duration) -> Option<RxBurstPacket> {
@@ -1263,7 +1279,7 @@ impl L2RigBackend for FfiRigBackend {
         if let Some(pkt) = q.pop_front() {
             return Some(pkt);
         }
-        if timeout.is_zero() {
+        if timeout.is_zero() || self.tx_stop.load(Ordering::Acquire) {
             return None;
         }
         let (mut q2, _) = self.rx_cv.wait_timeout(q, timeout).unwrap();
@@ -1298,23 +1314,29 @@ impl L2RigBackend for FfiRigBackend {
     }
 
     fn abort_tx(&self) {
+        self.abort_flag.store(true, Ordering::Release);
         self.last_tx_aborted.store(true, Ordering::Release);
+        let _guard = self.rx_queue.lock().unwrap();
         self.rx_cv.notify_all();
     }
 
     fn stop_tx(&self) {
         self.tx_stop.store(true, Ordering::Release);
+        self.abort_flag.store(true, Ordering::Release);
         self.last_tx_aborted.store(true, Ordering::Release);
+        let _guard = self.rx_queue.lock().unwrap();
         self.rx_cv.notify_all();
     }
 
     fn clear_tx_stop(&self) {
         self.tx_stop.store(false, Ordering::Release);
+        self.abort_flag.store(false, Ordering::Release);
     }
 
     fn set_tx_inhibit(&self, enabled: bool) {
         self.tx_inhibit.store(enabled, Ordering::Release);
         if enabled {
+            self.abort_flag.store(true, Ordering::Release);
             self.last_tx_aborted.store(true, Ordering::Release);
         }
     }
@@ -1394,7 +1416,7 @@ fn emit_json_event(
         return;
     };
     // SAFETY: `func` and `ud` are valid for the lifetime of the engine.
-    unsafe { func(et.as_ptr(), js.as_ptr(), ud.0) };
+    unsafe { func(et.as_ptr(), js.as_ptr(), ud.as_ptr()) };
 }
 
 #[no_mangle]
@@ -1595,6 +1617,45 @@ pub unsafe extern "C" fn ohf_engine_new(
                 });
                 emit_json_event(ej, ud, "talkgroup_rx", &v);
             }));
+            rust_cbs.on_bulletin_rx = Some(Arc::new(move |ev| {
+                let v = json!({
+                    "phase": ev.phase,
+                    "bid": ev.bid,
+                    "orig": ev.orig,
+                    "dst": ev.dst,
+                    "title": ev.title,
+                    "total_blocks": ev.total_blocks,
+                    "received_blocks": ev.received_blocks,
+                    "missing_blocks": ev.missing_blocks,
+                    "want_header": ev.want_header,
+                    "total_bytes": ev.total_bytes,
+                    "sha256_hex": ev.sha256_hex,
+                    "sha_ok": ev.sha_ok,
+                    "data_b64": ev.data_b64,
+                    "requester": ev.requester,
+                    "snr_db": ev.snr_db,
+                    "error": ev.error,
+                });
+                emit_json_event(ej, ud, "bulletin_rx", &v);
+            }));
+            rust_cbs.on_qsy_event = Some(Arc::new(move |ev| {
+                let v = json!({
+                    "phase": ev.phase,
+                    "qid": ev.qid,
+                    "peer": ev.peer,
+                    "from_hz": ev.from_hz,
+                    "to_hz": ev.to_hz,
+                    "from_band": ev.from_band,
+                    "to_band": ev.to_band,
+                    "is_cross_band": ev.is_cross_band,
+                    "narrow": ev.narrow,
+                    "fallback_sec": ev.fallback_sec,
+                    "requires_confirm": ev.requires_confirm,
+                    "advisory": ev.advisory,
+                    "reason": ev.reason,
+                });
+                emit_json_event(ej, ud, "qsy", &v);
+            }));
             rust_cbs.on_status_update = Some(Arc::new(move |st| {
                 if let Ok(v) = serde_json::to_value(&st) {
                     emit_json_event(ej, ud, "status", &v);
@@ -1652,14 +1713,8 @@ pub unsafe extern "C" fn ohf_engine_feed_audio_f32(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
-        if len > 0 {
-            let sl = slice::from_raw_parts(samples, len);
+        let sl = slice_from_ffi(samples, len, "samples")?;
+        if !sl.is_empty() {
             e.backend.feed_audio(sl);
         }
         Ok(())
@@ -1679,12 +1734,7 @@ pub unsafe extern "C" fn ohf_engine_inject_burst_f32(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        if len > 0 && samples.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "samples is NULL with len > 0".to_owned(),
-            ));
-        }
+        let raw = slice_from_ffi(samples, len, "samples")?;
         let Some(dec_mode) = OhfDecodeMode::from_i32(mode) else {
             return Err((
                 OhfStatus::ErrInvalidArg,
@@ -1701,14 +1751,7 @@ pub unsafe extern "C" fn ohf_engine_inject_burst_f32(
         } else {
             USB_CARRIER_HZ as f64
         };
-        let audio: Vec<f64> = if len == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(samples, len)
-                .iter()
-                .map(|&v| v as f64)
-                .collect()
-        };
+        let audio: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
         e.backend
             .inject_burst(RxBurstPacket::from_audio(audio, fs, c_hz, dec_mode));
         Ok(())
@@ -1784,17 +1827,7 @@ pub unsafe extern "C" fn ohf_engine_send_stream(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        if len > 0 && data.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "data is NULL with len > 0".to_owned(),
-            ));
-        }
-        let bytes = if len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(data, len)
-        };
+        let bytes = slice_from_ffi(data, len, "data")?;
         e.engine
             .send_stream_data(
                 stream_id,
@@ -1819,13 +1852,14 @@ pub unsafe extern "C" fn ohf_engine_abort_stream(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
+        let out_opt = check_opt_out_ptr(out_had_activity, "out_had_activity")?;
         let side_str = cstr_required(side, "side")?;
         let active = e
             .engine
             .abort_stream(stream_id, side_str)
             .map_err(|msg| (OhfStatus::ErrInvalidArg, msg))?;
-        if let Some(o) = out_had_activity.as_mut() {
-            *o = i32::from(active);
+        if let Some(o) = out_opt {
+            o.write(i32::from(active));
         }
         Ok(())
     })
@@ -1846,12 +1880,8 @@ pub unsafe extern "C" fn ohf_engine_send_dgram(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        if len > 0 && data.is_null() {
-            return Err((
-                OhfStatus::ErrNullPtr,
-                "data is NULL with len > 0".to_owned(),
-            ));
-        }
+        let out_opt = check_opt_out_ptr(out_seq, "out_seq")?;
+        let bytes = slice_from_ffi(data, len, "data")?;
         let dst = cstr_required(dst_callsign, "dst_callsign")?;
         let gear = if gear_id < 0 {
             None
@@ -1863,17 +1893,12 @@ pub unsafe extern "C" fn ohf_engine_send_dgram(
                 )
             })?)
         };
-        let bytes = if len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(data, len)
-        };
         let seq = e
             .engine
             .send_datagram(dst, bytes, gear, stream_id, None, 0, ack_req != 0, None, 0.0)
             .map_err(map_engine_error)?;
-        if let Some(o) = out_seq.as_mut() {
-            *o = seq;
+        if let Some(o) = out_opt {
+            o.write(seq);
         }
         Ok(())
     })
@@ -1892,16 +1917,23 @@ pub unsafe extern "C" fn ohf_engine_send_beacon(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
+        let out_opt = check_opt_out_ptr(out_seq, "out_seq")?;
+        if pwr_dbm > 63 {
+            return Err((
+                OhfStatus::ErrInvalidArg,
+                format!("pwr_dbm {pwr_dbm} exceeds wire max 63"),
+            ));
+        }
         let g = cstr_optional(grid, "grid")?;
         let seq = e.engine.send_beacon_now(
             g,
-            Some(pwr_dbm.min(63)),
+            Some(pwr_dbm),
             Some(caps),
             Some(narrow_mode != 0),
             None,
         );
-        if let Some(o) = out_seq.as_mut() {
-            *o = seq;
+        if let Some(o) = out_opt {
+            o.write(seq);
         }
         Ok(())
     })
@@ -1964,13 +1996,11 @@ pub unsafe extern "C" fn ohf_engine_get_status_json(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        let Some(out) = out_json.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_json is NULL".to_owned()));
-        };
+        let out_ptr = check_out_ptr(out_json, "out_json")?;
         let status = e.engine.get_status();
         let js = serde_json::to_string(&status)
             .map_err(|err| (OhfStatus::ErrInternal, err.to_string()))?;
-        *out = string_to_c_heap(js)?;
+        out_ptr.write(string_to_c_heap(js)?);
         Ok(())
     })
 }
@@ -1985,9 +2015,7 @@ pub unsafe extern "C" fn ohf_engine_get_heard_json(
         let Some(e) = eng.as_ref() else {
             return Err((OhfStatus::ErrNullPtr, "eng is NULL".to_owned()));
         };
-        let Some(out) = out_json.as_mut() else {
-            return Err((OhfStatus::ErrNullPtr, "out_json is NULL".to_owned()));
-        };
+        let out_ptr = check_out_ptr(out_json, "out_json")?;
         let age = if max_age_sec > 0.0 && max_age_sec.is_finite() {
             Some(max_age_sec)
         } else {
@@ -1996,7 +2024,7 @@ pub unsafe extern "C" fn ohf_engine_get_heard_json(
         let heard = e.engine.get_heard(age);
         let js = serde_json::to_string(&heard)
             .map_err(|err| (OhfStatus::ErrInternal, err.to_string()))?;
-        *out = string_to_c_heap(js)?;
+        out_ptr.write(string_to_c_heap(js)?);
         Ok(())
     })
 }
@@ -2004,10 +2032,11 @@ pub unsafe extern "C" fn ohf_engine_get_heard_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::MaybeUninit;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn abi_introspection_and_null_guards_never_panic() {
+    fn abi_introspection_and_null_and_bounds_guards_never_panic() {
         assert_eq!(ohf_abi_version(), OHF_ABI_VERSION);
         unsafe {
             let ver = CStr::from_ptr(ohf_version_string()).to_str().unwrap();
@@ -2022,6 +2051,46 @@ mod tests {
             assert!(!err.is_null());
             assert!(CStr::from_ptr(err).to_str().unwrap().contains("NULL"));
 
+            // Huge length exceeding isize::MAX is rejected cleanly
+            let phy = ohf_phy_new(0);
+            let dummy = 0.0_f32;
+            let mut rx_uninit = MaybeUninit::<OhfRxResult>::uninit();
+            assert_eq!(
+                ohf_phy_decode_audio_f32(
+                    phy,
+                    &dummy,
+                    usize::MAX,
+                    48_000.0,
+                    1500.0,
+                    OhfDecodeMode::Wide as i32,
+                    250.0,
+                    3,
+                    rx_uninit.as_mut_ptr()
+                ),
+                OhfStatus::ErrInvalidArg
+            );
+
+            // Beacon pwr_dbm > 63 rejected cleanly
+            let call = CString::new("NT7S").unwrap();
+            let grid = CString::new("CN85").unwrap();
+            let mut tx_uninit = MaybeUninit::<OhfTxBurst>::uninit();
+            assert_eq!(
+                ohf_phy_encode_beacon(
+                    phy,
+                    call.as_ptr(),
+                    grid.as_ptr(),
+                    64,
+                    0,
+                    1,
+                    1,
+                    1500.0,
+                    0.0,
+                    tx_uninit.as_mut_ptr()
+                ),
+                OhfStatus::ErrInvalidArg
+            );
+            ohf_phy_free(phy);
+
             // Freeing NULL is a safe no-op
             ohf_phy_free(ptr::null_mut());
             ohf_busy_free(ptr::null_mut());
@@ -2033,48 +2102,50 @@ mod tests {
     }
 
     #[test]
-    fn phy_encode_decode_beacon_and_cw_roundtrip_via_c_abi() {
+    fn phy_encode_decode_f32_f64_beacon_and_cw_roundtrip_with_uninit_out_params() {
         unsafe {
             let phy = ohf_phy_new(0);
             assert!(!phy.is_null());
 
             let call = CString::new("NT7S").unwrap();
             let payload = b"HELLO FROM LIBOHF C ABI";
-            let mut tx = OhfTxBurst {
-                audio: ptr::null_mut(),
-                audio_len: 0,
-                sample_rate_hz: 0,
-                duration_sec: 0.0,
-            };
-            let st = ohf_phy_encode_burst(
-                phy,
-                payload.as_ptr(),
-                payload.len(),
-                OhfGear::G4 as i32,
-                call.as_ptr(),
-                42,
-                0,
-                0.0,
-                0.0,
-                &mut tx,
+            let mut tx_slot = MaybeUninit::<OhfTxBurst>::uninit();
+            assert_eq!(
+                ohf_phy_encode_burst(
+                    phy,
+                    payload.as_ptr(),
+                    payload.len(),
+                    OhfGear::G4 as i32,
+                    call.as_ptr(),
+                    42,
+                    0,
+                    0.0,
+                    0.0,
+                    tx_slot.as_mut_ptr(),
+                ),
+                OhfStatus::Ok
             );
-            assert_eq!(st, OhfStatus::Ok);
+            let mut tx = tx_slot.assume_init();
             assert!(!tx.audio.is_null() && tx.audio_len > 10000);
             assert_eq!(tx.sample_rate_hz, AUDIO_FS_HZ);
 
-            let mut rx = OhfRxResult::default();
-            let st2 = ohf_phy_decode_audio_f32(
-                phy,
-                tx.audio,
-                tx.audio_len,
-                0.0,
-                0.0,
-                OhfDecodeMode::Wide as i32,
-                0.0,
-                0,
-                &mut rx,
+            // Decode via f32 into uninitialized OhfRxResult
+            let mut rx_slot = MaybeUninit::<OhfRxResult>::uninit();
+            assert_eq!(
+                ohf_phy_decode_audio_f32(
+                    phy,
+                    tx.audio,
+                    tx.audio_len,
+                    0.0,
+                    0.0,
+                    OhfDecodeMode::Wide as i32,
+                    0.0,
+                    0,
+                    rx_slot.as_mut_ptr(),
+                ),
+                OhfStatus::Ok
             );
-            assert_eq!(st2, OhfStatus::Ok);
+            let mut rx = rx_slot.assume_init();
             assert_eq!(rx.detected, 1);
             assert_eq!(rx.header_ok, 1);
             assert_eq!(rx.payload_ok, 1);
@@ -2084,13 +2155,38 @@ mod tests {
                 CStr::from_ptr(rx.src_callsign.as_ptr()).to_str().unwrap(),
                 "NT7S"
             );
-            let dec = slice::from_raw_parts(rx.payload, rx.payload_len);
-            assert_eq!(dec, payload);
+            assert_eq!(slice::from_raw_parts(rx.payload, rx.payload_len), payload);
             ohf_rx_result_free(&mut rx);
+
+            // Decode via f64 path
+            let f64_audio: Vec<f64> = slice::from_raw_parts(tx.audio, tx.audio_len)
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            let mut rx64_slot = MaybeUninit::<OhfRxResult>::uninit();
+            assert_eq!(
+                ohf_phy_decode_audio_f64(
+                    phy,
+                    f64_audio.as_ptr(),
+                    f64_audio.len(),
+                    48_000.0,
+                    1500.0,
+                    OhfDecodeMode::Wide as i32,
+                    250.0,
+                    3,
+                    rx64_slot.as_mut_ptr(),
+                ),
+                OhfStatus::Ok
+            );
+            let mut rx64 = rx64_slot.assume_init();
+            assert_eq!(rx64.payload_ok, 1);
+            assert_eq!(slice::from_raw_parts(rx64.payload, rx64.payload_len), payload);
+            ohf_rx_result_free(&mut rx64);
             ohf_tx_burst_free(&mut tx);
 
             // Micro-Beacon roundtrip
             let grid = CString::new("CN85").unwrap();
+            let mut btx_slot = MaybeUninit::<OhfTxBurst>::uninit();
             assert_eq!(
                 ohf_phy_encode_beacon(
                     phy,
@@ -2102,61 +2198,85 @@ mod tests {
                     1,
                     1500.0,
                     0.0,
-                    &mut tx
+                    btx_slot.as_mut_ptr()
                 ),
                 OhfStatus::Ok
             );
+            let mut btx = btx_slot.assume_init();
+            let mut brx_slot = MaybeUninit::<OhfRxResult>::uninit();
             assert_eq!(
                 ohf_phy_decode_audio_f32(
                     phy,
-                    tx.audio,
-                    tx.audio_len,
+                    btx.audio,
+                    btx.audio_len,
                     0.0,
                     1500.0,
                     OhfDecodeMode::Narrow as i32,
                     0.0,
                     0,
-                    &mut rx
+                    brx_slot.as_mut_ptr()
                 ),
                 OhfStatus::Ok
             );
-            assert_eq!(rx.header_ok, 1);
-            assert_eq!(rx.is_beacon, 1);
+            let mut brx = brx_slot.assume_init();
+            assert_eq!(brx.header_ok, 1);
+            assert_eq!(brx.is_beacon, 1);
             assert_eq!(
-                CStr::from_ptr(rx.beacon_grid.as_ptr()).to_str().unwrap(),
+                CStr::from_ptr(brx.beacon_grid.as_ptr()).to_str().unwrap(),
                 "CN85"
             );
-            assert_eq!(rx.beacon_pwr_dbm, 37);
-            ohf_rx_result_free(&mut rx);
-            ohf_tx_burst_free(&mut tx);
+            assert_eq!(brx.beacon_pwr_dbm, 37);
+            ohf_rx_result_free(&mut brx);
+            ohf_tx_burst_free(&mut btx);
 
             // CW ID generation
             let cw_txt = CString::new("DE NT7S").unwrap();
-            let mut cw_ptr: *mut f32 = ptr::null_mut();
-            let mut cw_len: usize = 0;
+            let mut cw_ptr = MaybeUninit::<*mut f32>::uninit();
+            let mut cw_len = MaybeUninit::<usize>::uninit();
             assert_eq!(
-                ohf_phy_generate_cw_id(cw_txt.as_ptr(), 0, 0.0, 0.0, 0.0, &mut cw_ptr, &mut cw_len),
+                ohf_phy_generate_cw_id(
+                    cw_txt.as_ptr(),
+                    0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    cw_ptr.as_mut_ptr(),
+                    cw_len.as_mut_ptr()
+                ),
                 OhfStatus::Ok
             );
-            assert!(!cw_ptr.is_null() && cw_len > 10000);
-            ohf_free_f32(cw_ptr, cw_len);
+            let (p, n) = (cw_ptr.assume_init(), cw_len.assume_init());
+            assert!(!p.is_null() && n > 10000);
+            ohf_free_f32(p, n);
 
             ohf_phy_free(phy);
         }
     }
 
     #[test]
-    fn busy_and_streaming_detector_work_via_c_abi() {
+    fn busy_f32_f64_and_streaming_detector_work_via_c_abi() {
         unsafe {
             let busy = ohf_busy_new(48_000.0, 0.0, 0, 0);
             assert!(!busy.is_null());
-            let silence = vec![0.0_f32; 4800];
-            let mut flag = -1i32;
+            let silence32 = vec![0.0_f32; 4800];
+            let mut flag = MaybeUninit::<i32>::uninit();
             assert_eq!(
-                ohf_busy_push_f32(busy, silence.as_ptr(), silence.len(), &mut flag),
+                ohf_busy_push_f32(busy, silence32.as_ptr(), silence32.len(), flag.as_mut_ptr()),
                 OhfStatus::Ok
             );
-            assert_eq!(flag, 0);
+            assert_eq!(flag.assume_init(), 0);
+            let silence64 = vec![0.0_f64; 4800];
+            let mut flag64 = MaybeUninit::<i32>::uninit();
+            assert_eq!(
+                ohf_busy_push_f64(
+                    busy,
+                    silence64.as_ptr(),
+                    silence64.len(),
+                    flag64.as_mut_ptr()
+                ),
+                OhfStatus::Ok
+            );
+            assert_eq!(flag64.assume_init(), 0);
             assert_eq!(ohf_busy_is_busy(busy), 0);
             let band = CString::new("20m").unwrap();
             assert_eq!(ohf_busy_reset(busy, band.as_ptr()), OhfStatus::Ok);
@@ -2165,12 +2285,7 @@ mod tests {
             // Feed a real encoded G1 burst into ohf_detector_t and verify callback fires.
             let phy = ohf_phy_new(0);
             let call = CString::new("NT7S").unwrap();
-            let mut tx = OhfTxBurst {
-                audio: ptr::null_mut(),
-                audio_len: 0,
-                sample_rate_hz: 0,
-                duration_sec: 0.0,
-            };
+            let mut tx_slot = MaybeUninit::<OhfTxBurst>::uninit();
             let msg = b"DETECTOR TEST";
             assert_eq!(
                 ohf_phy_encode_burst(
@@ -2183,10 +2298,11 @@ mod tests {
                     0,
                     1500.0,
                     0.0,
-                    &mut tx
+                    tx_slot.as_mut_ptr()
                 ),
                 OhfStatus::Ok
             );
+            let mut tx = tx_slot.assume_init();
             let det = ohf_detector_new(48_000.0, 1500.0, ptr::null(), 0, 1, 0.25);
             assert!(!det.is_null());
 
@@ -2200,6 +2316,8 @@ mod tests {
                 ud: *mut c_void,
             ) {
                 if audio_len > 0 {
+                    // Trigger an error inside callback to verify outer call still clears LAST_ERROR
+                    let _ = ohf_phy_clear_harq(ptr::null_mut());
                     (*(ud as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -2221,6 +2339,7 @@ mod tests {
                     ),
                     OhfStatus::Ok
                 );
+                assert!(ohf_last_error().is_null());
             }
             assert!(hits.load(Ordering::SeqCst) >= 1, "expected detector to capture burst");
             assert_eq!(ohf_detector_reset(det), OhfStatus::Ok);
@@ -2231,20 +2350,16 @@ mod tests {
     }
 
     #[test]
-    fn two_engines_exchange_stream_and_dgram_via_c_abi() {
+    fn two_engines_exercise_full_l2_surface_via_c_abi() {
         struct StationCtx {
             peer: Mutex<Option<usize>>,
             connected: AtomicBool,
+            json_events: AtomicUsize,
             rx_stream: Mutex<Vec<u8>>,
             rx_dgram: Mutex<Vec<u8>>,
         }
 
-        unsafe extern "C" fn on_tx(
-            samples: *const f32,
-            len: usize,
-            fs: u32,
-            ud: *mut c_void,
-        ) {
+        unsafe extern "C" fn on_tx(samples: *const f32, len: usize, fs: u32, ud: *mut c_void) {
             let ctx = &*(ud as *const StationCtx);
             if let Some(peer_addr) = *ctx.peer.lock().unwrap() {
                 let peer_eng = peer_addr as *mut OhfEngine;
@@ -2300,16 +2415,27 @@ mod tests {
             }
         }
 
+        unsafe extern "C" fn on_json(
+            _event_type: *const c_char,
+            _json_payload: *const c_char,
+            ud: *mut c_void,
+        ) {
+            let ctx = &*(ud as *const StationCtx);
+            ctx.json_events.fetch_add(1, Ordering::SeqCst);
+        }
+
         unsafe {
             let ctx_a = Box::new(StationCtx {
                 peer: Mutex::new(None),
                 connected: AtomicBool::new(false),
+                json_events: AtomicUsize::new(0),
                 rx_stream: Mutex::new(Vec::new()),
                 rx_dgram: Mutex::new(Vec::new()),
             });
             let ctx_b = Box::new(StationCtx {
                 peer: Mutex::new(None),
                 connected: AtomicBool::new(false),
+                json_events: AtomicUsize::new(0),
                 rx_stream: Mutex::new(Vec::new()),
                 rx_dgram: Mutex::new(Vec::new()),
             });
@@ -2336,7 +2462,7 @@ mod tests {
                 on_dgram_rx: Some(on_dgram),
                 on_state_change: Some(on_state),
                 on_stream_abort: None,
-                on_event_json: None,
+                on_event_json: Some(on_json),
             };
 
             let eng_a = ohf_engine_new(&cfg_a, &cbs, &*ctx_a as *const StationCtx as *mut c_void);
@@ -2346,12 +2472,30 @@ mod tests {
             *ctx_a.peer.lock().unwrap() = Some(eng_b as usize);
             *ctx_b.peer.lock().unwrap() = Some(eng_a as usize);
 
+            // Control setters & audio feed smoke checks
+            assert_eq!(ohf_engine_set_dial_freq_hz(eng_a, 14_145_000.0), OhfStatus::Ok);
+            assert_eq!(ohf_engine_set_tx_hold(eng_a, 0), OhfStatus::Ok);
+            assert_eq!(ohf_engine_set_ignore_busy(eng_a, 1), OhfStatus::Ok);
+            let silence = vec![0.0_f32; 480];
+            assert_eq!(
+                ohf_engine_feed_audio_f32(eng_b, silence.as_ptr(), silence.len()),
+                OhfStatus::Ok
+            );
+
             assert_eq!(ohf_engine_start(eng_a), OhfStatus::Ok);
             assert_eq!(ohf_engine_start(eng_b), OhfStatus::Ok);
 
-            // 1. Connectionless datagram A -> B
+            // Beacon + Datagram + Connect + Stream
+            let grid = CString::new("CN85").unwrap();
+            let mut bseq = MaybeUninit::<u16>::uninit();
+            assert_eq!(
+                ohf_engine_send_beacon(eng_a, grid.as_ptr(), 37, 1, 1, bseq.as_mut_ptr()),
+                OhfStatus::Ok
+            );
+            let _ = bseq.assume_init();
+
             let dgram_msg = b"CQ DE N0ALPHA C-ABI DGRAM";
-            let mut seq: u16 = 0;
+            let mut seq = MaybeUninit::<u16>::uninit();
             assert_eq!(
                 ohf_engine_send_dgram(
                     eng_a,
@@ -2361,12 +2505,12 @@ mod tests {
                     dgram_msg.len(),
                     OhfGear::G1 as i32,
                     0,
-                    &mut seq
+                    seq.as_mut_ptr()
                 ),
                 OhfStatus::Ok
             );
+            let _ = seq.assume_init();
 
-            // 2. Connect A -> B and send ordered stream data
             assert_eq!(
                 ohf_engine_connect(eng_a, call_b.as_ptr(), OhfGear::G2 as i32, 1500.0),
                 OhfStatus::Ok
@@ -2397,19 +2541,42 @@ mod tests {
             assert!(ctx_a.connected.load(Ordering::SeqCst), "A should reach CONNECTED");
             assert_eq!(*ctx_b.rx_dgram.lock().unwrap(), dgram_msg);
             assert_eq!(*ctx_b.rx_stream.lock().unwrap(), stream_msg);
+            assert!(ctx_b.json_events.load(Ordering::SeqCst) >= 1);
 
-            // 3. Status JSON snapshot
-            let mut status_json: *mut c_char = ptr::null_mut();
+            // Stream abort (idle stream returns Ok + had_activity=0)
+            let side_tx = CString::new("tx").unwrap();
+            let mut had_act = MaybeUninit::<i32>::uninit();
             assert_eq!(
-                ohf_engine_get_status_json(eng_a, &mut status_json),
+                ohf_engine_abort_stream(eng_a, 2, side_tx.as_ptr(), had_act.as_mut_ptr()),
                 OhfStatus::Ok
             );
-            assert!(!status_json.is_null());
-            let s = CStr::from_ptr(status_json).to_str().unwrap();
-            assert!(s.contains("\"CONNECTED\"") && s.contains("N0BRAVO"));
-            ohf_free_string(status_json);
+            assert_eq!(had_act.assume_init(), 0);
 
-            // Stop both before freeing contexts so callbacks can never race teardown.
+            // Status & Heard JSON snapshots
+            let mut status_json = MaybeUninit::<*mut c_char>::uninit();
+            assert_eq!(
+                ohf_engine_get_status_json(eng_a, status_json.as_mut_ptr()),
+                OhfStatus::Ok
+            );
+            let sp = status_json.assume_init();
+            let s = CStr::from_ptr(sp).to_str().unwrap();
+            assert!(s.contains("\"CONNECTED\"") && s.contains("N0BRAVO"));
+            ohf_free_string(sp);
+
+            let mut heard_json = MaybeUninit::<*mut c_char>::uninit();
+            assert_eq!(
+                ohf_engine_get_heard_json(eng_b, 0.0, heard_json.as_mut_ptr()),
+                OhfStatus::Ok
+            );
+            let hp = heard_json.assume_init();
+            let hs = CStr::from_ptr(hp).to_str().unwrap();
+            assert!(hs.contains("N0ALPHA"), "heard list should include N0ALPHA: {hs}");
+            ohf_free_string(hp);
+
+            // Disconnect & abort exercise cleanly
+            assert_eq!(ohf_engine_disconnect(eng_a), OhfStatus::Ok);
+            assert_eq!(ohf_engine_abort(eng_b), OhfStatus::Ok);
+
             *ctx_a.peer.lock().unwrap() = None;
             *ctx_b.peer.lock().unwrap() = None;
             assert_eq!(ohf_engine_stop(eng_a), OhfStatus::Ok);

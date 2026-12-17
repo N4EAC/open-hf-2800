@@ -103,10 +103,12 @@ jobs:
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found; cannot locate MSVC toolchain" }
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $vsPath" }
-          cmd /c "`"$vcvars`" && python packaging/sdk/build_sdk.py --version `"${{ steps.meta.outputs.version }}`" --target windows-x64 --out-dir dist/windows/release --append-checksums dist/windows/release/SHA256SUMS-windows-x64.txt --smoke-test"
+          $ver = "${{ steps.meta.outputs.version }}"
+          cmd /c "call `"$vcvars`" && python packaging/sdk/build_sdk.py --version $ver --target windows-x64 --out-dir dist/windows/release --append-checksums dist/windows/release/SHA256SUMS-windows-x64.txt --smoke-test"
           if ($LASTEXITCODE -ne 0) { throw "Windows C ABI SDK build/smoke-test failed" }
 
       - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe, ohf.dll)

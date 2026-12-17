@@ -212,15 +212,21 @@ jobs:
         working-directory: native
         run: cargo build --release --locked -p ohf-gui -p ohf-modemd -p ohf-ffi
 
-      - name: Compile and run C99 / C++17 C ABI smoke test against libohf.so
+      - name: Compile and run C99 (shared + static) & C++17 C ABI smoke tests
         run: |
           set -euo pipefail
-          cc -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror \
+          cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Wall -Wextra -Werror \
             -Inative/crates/ohf-ffi/include \
             native/crates/ohf-ffi/examples/c_smoke.c \
             -Lnative/target/release -Wl,-rpath,native/target/release -lohf \
-            -o /tmp/ohf_c_smoke
-          /tmp/ohf_c_smoke
+            -o /tmp/ohf_c_smoke_dyn
+          /tmp/ohf_c_smoke_dyn
+          cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/examples/c_smoke.c \
+            native/target/release/libohf.a -lpthread -ldl -lm \
+            -o /tmp/ohf_c_smoke_static
+          /tmp/ohf_c_smoke_static
           c++ -std=c++17 -x c++ -fsyntax-only -Wall -Wextra -Werror \
             -Inative/crates/ohf-ffi/include \
             native/crates/ohf-ffi/include/ohf.h

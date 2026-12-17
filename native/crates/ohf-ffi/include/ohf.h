@@ -16,11 +16,16 @@
  *   - Buffers returned by `ohf_phy_encode_*`, `ohf_phy_decode_*`, `ohf_phy_generate_cw_id`, and
  *     `ohf_engine_get_*_json` must be released with `ohf_tx_burst_free`, `ohf_rx_result_free`,
  *     `ohf_free_f32`, or `ohf_free_string` respectively.
- *   - Static strings returned by `ohf_version_string()`, `ohf_simd_backend()`, and
- *     `ohf_last_error()` are library-owned and must NOT be freed.
+ *   - Static strings returned by `ohf_version_string()` and `ohf_simd_backend()` are library-owned
+ *     and must NOT be freed. `ohf_last_error()` returns a thread-local string valid until the next
+ *     `ohf_*` call on the same thread and must NOT be freed.
+ *   - All `out_*` pointer parameters are pure out-parameters: callers need not pre-zero them before
+ *     first use, and must free any prior contents before reusing an `ohf_tx_burst_t` or
+ *     `ohf_rx_result_t` struct.
  *   - `ohf_engine_t` invokes callbacks from its internal worker thread(s); the caller's
  *     `user_data` pointer must remain valid until `ohf_engine_stop()` or `ohf_engine_free()`
- *     returns.
+ *     returns. Do NOT call `ohf_engine_stop()` or `ohf_engine_free()` from inside an engine
+ *     callback (doing so would attempt to join the current thread).
  *   - `ohf_phy_t`, `ohf_detector_t`, and `ohf_busy_t` require external synchronization if shared
  *     across threads; `ohf_engine_t` is internally thread-safe.
  *
@@ -56,21 +61,23 @@ extern "C" {
 /** Default USB-DATA carrier center frequency (Hz). */
 #define OHF_DEFAULT_CARRIER_HZ 1500.0
 
-/** Status codes returned by `ohf_*` functions. */
-typedef enum ohf_status_t {
-    OHF_OK             =  0,
+/** Fixed-width status codes returned by `ohf_*` functions (guaranteed 32-bit signed ABI). */
+typedef int32_t ohf_status_t;
+enum {
+    OHF_OK              =  0,
     OHF_ERR_INVALID_ARG = -1,
-    OHF_ERR_NULL_PTR   = -2,
-    OHF_ERR_PHY        = -3,
-    OHF_ERR_ENGINE     = -4,
-    OHF_ERR_BUSY       = -5,
-    OHF_ERR_REGULATORY = -6,
-    OHF_ERR_INTERNAL   = -7,
-    OHF_ERR_PANIC      = -8
-} ohf_status_t;
+    OHF_ERR_NULL_PTR    = -2,
+    OHF_ERR_PHY         = -3,
+    OHF_ERR_ENGINE      = -4,
+    OHF_ERR_BUSY        = -5,
+    OHF_ERR_REGULATORY  = -6,
+    OHF_ERR_INTERNAL    = -7,
+    OHF_ERR_PANIC       = -8
+};
 
 /** Operational modulation & coding gears (Wide 2400 Bd: G0..G7; Narrow 400 Bd: G0, N1..N3). */
-typedef enum ohf_gear_t {
+typedef int32_t ohf_gear_t;
+enum {
     OHF_GEAR_G0 = 0,
     OHF_GEAR_G1 = 1,
     OHF_GEAR_G2 = 2,
@@ -82,14 +89,15 @@ typedef enum ohf_gear_t {
     OHF_GEAR_N1 = 8,
     OHF_GEAR_N2 = 9,
     OHF_GEAR_N3 = 10
-} ohf_gear_t;
+};
 
 /** Receiver decode mode hint. */
-typedef enum ohf_decode_mode_t {
+typedef int32_t ohf_decode_mode_t;
+enum {
     OHF_MODE_AUTO   = 0,
     OHF_MODE_WIDE   = 1,
     OHF_MODE_NARROW = 2
-} ohf_decode_mode_t;
+};
 
 /* -------------------------------------------------------------------------
  * Version, Introspection, Error & Memory Helpers
@@ -184,7 +192,10 @@ OHF_API ohf_status_t ohf_phy_encode_burst(
     ohf_tx_burst_t  *out_burst
 );
 
-/** Encode a Header-Only Micro-Beacon burst (`narrow_mode != 0` uses 500 Hz narrow `G0`). */
+/**
+ * Encode a Header-Only Micro-Beacon burst (`narrow_mode != 0` uses 500 Hz narrow `G0`).
+ * `pwr_dbm` must be in `0..=63` (returns `OHF_ERR_INVALID_ARG` if out of range).
+ */
 OHF_API ohf_status_t ohf_phy_encode_beacon(
     const ohf_phy_t *phy,
     const char      *callsign,
@@ -231,7 +242,7 @@ OHF_API ohf_status_t ohf_phy_decode_audio_f64(
     ohf_rx_result_t  *out_result
 );
 
-/** Release heap memory inside an `ohf_rx_result_t` and zero its fields. NULL-safe. */
+/** Release heap memory inside an `ohf_rx_result_t` and reset fields to defaults. NULL-safe. */
 OHF_API void ohf_rx_result_free(ohf_rx_result_t *res);
 
 /**
@@ -349,7 +360,7 @@ typedef struct ohf_engine_config_t {
     uint32_t    struct_size;      /**< Must equal `sizeof(ohf_engine_config_t)`. */
     const char *callsign;         /**< Required station callsign (e.g. `"NT7S"` or `"NT7S-1"`). */
     const char *bandplan_profile; /**< Profile ID (`"us-fcc"`, `"unrestricted"`, etc.), or NULL for default. */
-    double      sample_rate_hz;   /**< Audio sample rate (default `48000.0`). */
+    double      sample_rate_hz;   /**< RX audio input sample rate (default `48000.0`). Note: `on_tx_audio` always outputs `OHF_AUDIO_FS_HZ` (48000 Hz). */
     double      wide_carrier_hz;  /**< Wide USB carrier center Hz (default `1500.0`). */
     double      dial_freq_hz;     /**< Optional initial RF dial frequency in Hz (0.0 = unset). */
     double      ack_timeout_sec;  /**< L2 ACK timeout in seconds (<= 0.0 uses default 4.0 s). */
@@ -519,7 +530,10 @@ OHF_API ohf_status_t ohf_engine_send_dgram(
     uint16_t      *out_seq
 );
 
-/** Queue an immediate Header-Only Micro-Beacon transmission (`out_seq` optional). */
+/**
+ * Queue an immediate Header-Only Micro-Beacon transmission (`out_seq` optional).
+ * `pwr_dbm` must be in `0..=63` (returns `OHF_ERR_INVALID_ARG` if out of range).
+ */
 OHF_API ohf_status_t ohf_engine_send_beacon(
     ohf_engine_t *eng,
     const char   *grid,

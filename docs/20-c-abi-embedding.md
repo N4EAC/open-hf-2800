@@ -31,9 +31,15 @@ Pre-built platform SDK archives (`open-hf-2800-<version>-sdk-<target>.tar.gz` / 
 ### Linux / macOS
 
 ```sh
-cc -std=c99 -D_POSIX_C_SOURCE=200809L -Iinclude examples/c_smoke.c \
+# Shared library
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \
   -Llib -Wl,-rpath,lib -lohf -o c_smoke
 ./c_smoke
+
+# Static library (Linux; omit -ldl on macOS)
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \
+  lib/libohf.a -lpthread -ldl -lm -o c_smoke_static
+./c_smoke_static
 ```
 
 ### Windows (MSVC)
@@ -44,7 +50,7 @@ copy bin\ohf.dll .
 c_smoke.exe
 ```
 
-To link statically against `ohf.lib` on Windows, define `OHF_STATIC` before including `ohf.h`.
+To link statically against `ohf.lib` on Windows, define `OHF_STATIC` before including `ohf.h` and link `ws2_32.lib bcrypt.lib userenv.lib ntdll.lib`.
 
 ## Safety, Memory Ownership & Threading Rules
 

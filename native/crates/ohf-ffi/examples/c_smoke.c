@@ -1,7 +1,7 @@
 /*
  * Portable C99 integration smoke test for `libohf` (`include/ohf.h`).
  *
- * Exercises all three C ABI tiers against the compiled shared library:
+ * Exercises all three C ABI tiers against the compiled shared or static library:
  *   1. Version / ABI / SIMD introspection & NULL error handling
  *   2. L1 PHY burst encode/decode (G4 wide & N2 narrow), Micro-Beacon, and CW ID
  *   3. Standalone fix11 BUSY detector & streaming MultiSlotBurstDetector
@@ -17,9 +17,20 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
-static void sleep_ms(unsigned ms) { Sleep(ms); }
+typedef CRITICAL_SECTION ohf_mutex_t;
+static void mu_init(ohf_mutex_t *m)    { InitializeCriticalSection(m); }
+static void mu_destroy(ohf_mutex_t *m) { DeleteCriticalSection(m); }
+static void mu_lock(ohf_mutex_t *m)    { EnterCriticalSection(m); }
+static void mu_unlock(ohf_mutex_t *m)  { LeaveCriticalSection(m); }
+static void sleep_ms(unsigned ms)      { Sleep(ms); }
 #else
+#  include <pthread.h>
 #  include <time.h>
+typedef pthread_mutex_t ohf_mutex_t;
+static void mu_init(ohf_mutex_t *m)    { (void)pthread_mutex_init(m, NULL); }
+static void mu_destroy(ohf_mutex_t *m) { (void)pthread_mutex_destroy(m); }
+static void mu_lock(ohf_mutex_t *m)    { (void)pthread_mutex_lock(m); }
+static void mu_unlock(ohf_mutex_t *m)  { (void)pthread_mutex_unlock(m); }
 static void sleep_ms(unsigned ms) {
     struct timespec ts;
     ts.tv_sec = (time_t)(ms / 1000u);
@@ -35,6 +46,17 @@ static void sleep_ms(unsigned ms) {
             fprintf(stderr, "FAIL (%s:%d): %s [last_error=%s]\n",              \
                     __FILE__, __LINE__, (msg), err__ ? err__ : "(none)");      \
             return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+#define CHECK_QSO(cond, msg)                                                   \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            const char *err__ = ohf_last_error();                              \
+            fprintf(stderr, "FAIL (%s:%d): %s [last_error=%s]\n",              \
+                    __FILE__, __LINE__, (msg), err__ ? err__ : "(none)");      \
+            rc = 1;                                                            \
+            goto cleanup_engines;                                              \
         }                                                                      \
     } while (0)
 
@@ -57,11 +79,12 @@ static void on_detected_burst(
 }
 
 typedef struct station_ctx {
-    ohf_engine_t *volatile peer;
-    volatile int connected;
-    volatile int ptt_events;
-    volatile int stream_done;
-    volatile int dgram_done;
+    ohf_mutex_t mu;
+    ohf_engine_t *peer;
+    int connected;
+    int ptt_events;
+    int stream_done;
+    int dgram_done;
     char stream_buf[256];
     size_t stream_len;
     char dgram_buf[256];
@@ -75,7 +98,9 @@ static void on_tx_audio(
     void *user_data
 ) {
     station_ctx_t *ctx = (station_ctx_t *)user_data;
+    mu_lock(&ctx->mu);
     ohf_engine_t *peer = ctx->peer;
+    mu_unlock(&ctx->mu);
     if (peer != NULL && samples != NULL && len > 0) {
         (void)ohf_engine_inject_burst_f32(
             peer, samples, len, (double)sample_rate_hz, 1500.0, OHF_MODE_AUTO
@@ -86,14 +111,18 @@ static void on_tx_audio(
 static void on_ptt(int32_t keyed, void *user_data) {
     station_ctx_t *ctx = (station_ctx_t *)user_data;
     (void)keyed;
+    mu_lock(&ctx->mu);
     ctx->ptt_events += 1;
+    mu_unlock(&ctx->mu);
 }
 
 static void on_state_change(const char *state, const char *peer, void *user_data) {
     station_ctx_t *ctx = (station_ctx_t *)user_data;
     (void)peer;
     if (state != NULL && strcmp(state, "CONNECTED") == 0) {
+        mu_lock(&ctx->mu);
         ctx->connected = 1;
+        mu_unlock(&ctx->mu);
     }
 }
 
@@ -108,6 +137,7 @@ static void on_stream_data(
     station_ctx_t *ctx = (station_ctx_t *)user_data;
     (void)stream_id;
     (void)offset;
+    mu_lock(&ctx->mu);
     if (data != NULL && len > 0 && ctx->stream_len + len < sizeof(ctx->stream_buf)) {
         memcpy(ctx->stream_buf + ctx->stream_len, data, len);
         ctx->stream_len += len;
@@ -116,6 +146,7 @@ static void on_stream_data(
     if (fin) {
         ctx->stream_done = 1;
     }
+    mu_unlock(&ctx->mu);
 }
 
 static void on_dgram_rx(
@@ -130,12 +161,14 @@ static void on_dgram_rx(
     (void)src_callsign;
     (void)stream_id;
     (void)snr_db;
+    mu_lock(&ctx->mu);
     if (data != NULL && len > 0 && len < sizeof(ctx->dgram_buf)) {
         memcpy(ctx->dgram_buf, data, len);
         ctx->dgram_len = len;
         ctx->dgram_buf[len] = '\0';
         ctx->dgram_done = 1;
     }
+    mu_unlock(&ctx->mu);
 }
 
 int main(void) {
@@ -155,15 +188,13 @@ int main(void) {
 
     const char *msg_w = "C99 LIBOHF WIDE G4 ROUNDTRIP";
     ohf_tx_burst_t burst;
-    memset(&burst, 0, sizeof(burst));
+    ohf_rx_result_t rx;
     CHECK(ohf_phy_encode_burst(
               phy, (const uint8_t *)msg_w, strlen(msg_w),
               OHF_GEAR_G4, "NT7S", 11, 0, 1500.0, -1.5, &burst) == OHF_OK,
           "encode G4 failed");
     CHECK(burst.audio != NULL && burst.audio_len > 10000, "G4 audio buffer empty");
 
-    ohf_rx_result_t rx;
-    memset(&rx, 0, sizeof(rx));
     CHECK(ohf_phy_decode_audio_f32(
               phy, burst.audio, burst.audio_len,
               48000.0, 1500.0, OHF_MODE_WIDE, 250.0, 3, &rx) == OHF_OK,
@@ -247,11 +278,17 @@ int main(void) {
     ohf_tx_burst_free(&burst);
     ohf_phy_free(phy);
 
-    /* --- Tier 3: Full Two-Station L2 ARQ QSO --- */
+    /* --- Tier 3: Full Two-Station L2 ARQ QSO (mutex-synchronized, clean teardown) --- */
+    int rc = 0;
+    ohf_engine_t *eng_a = NULL;
+    ohf_engine_t *eng_b = NULL;
+    char *status_json = NULL;
     station_ctx_t ctx_a;
     station_ctx_t ctx_b;
     memset(&ctx_a, 0, sizeof(ctx_a));
     memset(&ctx_b, 0, sizeof(ctx_b));
+    mu_init(&ctx_a.mu);
+    mu_init(&ctx_b.mu);
 
     ohf_engine_config_t cfg_a = ohf_engine_config_default("N0ALPHA");
     cfg_a.bandplan_profile = "unrestricted";
@@ -272,63 +309,99 @@ int main(void) {
     cbs.on_stream_data = on_stream_data;
     cbs.on_dgram_rx = on_dgram_rx;
 
-    ohf_engine_t *eng_a = ohf_engine_new(&cfg_a, &cbs, &ctx_a);
-    ohf_engine_t *eng_b = ohf_engine_new(&cfg_b, &cbs, &ctx_b);
-    CHECK(eng_a != NULL && eng_b != NULL, "ohf_engine_new failed");
+    eng_a = ohf_engine_new(&cfg_a, &cbs, &ctx_a);
+    eng_b = ohf_engine_new(&cfg_b, &cbs, &ctx_b);
+    CHECK_QSO(eng_a != NULL && eng_b != NULL, "ohf_engine_new failed");
 
+    mu_lock(&ctx_a.mu);
     ctx_a.peer = eng_b;
+    mu_unlock(&ctx_a.mu);
+    mu_lock(&ctx_b.mu);
     ctx_b.peer = eng_a;
+    mu_unlock(&ctx_b.mu);
 
-    CHECK(ohf_engine_start(eng_a) == OHF_OK, "start A failed");
-    CHECK(ohf_engine_start(eng_b) == OHF_OK, "start B failed");
+    CHECK_QSO(ohf_engine_start(eng_a) == OHF_OK, "start A failed");
+    CHECK_QSO(ohf_engine_start(eng_b) == OHF_OK, "start B failed");
 
     const char *dgram_text = "CQ C99 DGRAM";
     uint16_t dg_seq = 0;
-    CHECK(ohf_engine_send_dgram(
-              eng_a, "N0BRAVO", 1,
-              (const uint8_t *)dgram_text, strlen(dgram_text),
-              OHF_GEAR_G1, 0, &dg_seq) == OHF_OK,
-          "send_dgram failed");
+    CHECK_QSO(ohf_engine_send_dgram(
+                  eng_a, "N0BRAVO", 1,
+                  (const uint8_t *)dgram_text, strlen(dgram_text),
+                  OHF_GEAR_G1, 0, &dg_seq) == OHF_OK,
+              "send_dgram failed");
 
-    CHECK(ohf_engine_connect(eng_a, "N0BRAVO", OHF_GEAR_G2, 1500.0) == OHF_OK,
-          "connect A->B failed");
+    CHECK_QSO(ohf_engine_connect(eng_a, "N0BRAVO", OHF_GEAR_G2, 1500.0) == OHF_OK,
+              "connect A->B failed");
 
     const char *stream_text = "Hello from C99 over open-hf-2800 L2 ARQ!";
-    CHECK(ohf_engine_send_stream(
-              eng_a, 1,
-              (const uint8_t *)stream_text, strlen(stream_text),
-              1, 1, 1) == OHF_OK,
-          "send_stream failed");
+    CHECK_QSO(ohf_engine_send_stream(
+                  eng_a, 1,
+                  (const uint8_t *)stream_text, strlen(stream_text),
+                  1, 1, 1) == OHF_OK,
+              "send_stream failed");
 
     for (int iter = 0; iter < 400; ++iter) {
-        if (ctx_a.connected && ctx_b.dgram_done && ctx_b.stream_done) {
+        int done_a = 0;
+        int done_b = 0;
+        mu_lock(&ctx_a.mu);
+        done_a = ctx_a.connected;
+        mu_unlock(&ctx_a.mu);
+        mu_lock(&ctx_b.mu);
+        done_b = ctx_b.dgram_done && ctx_b.stream_done;
+        mu_unlock(&ctx_b.mu);
+        if (done_a && done_b) {
             break;
         }
         sleep_ms(25);
     }
 
-    /* Stop before inspecting buffers and freeing */
+    CHECK_QSO(ohf_engine_get_status_json(eng_a, &status_json) == OHF_OK, "get_status_json failed");
+    CHECK_QSO(status_json != NULL && strstr(status_json, "\"CONNECTED\"") != NULL,
+              "A status JSON should show CONNECTED");
+
+cleanup_engines:
+    if (status_json != NULL) {
+        ohf_free_string(status_json);
+    }
+    /* Clear cross-references under locks, then stop BOTH worker threads before freeing either engine. */
+    mu_lock(&ctx_a.mu);
     ctx_a.peer = NULL;
+    mu_unlock(&ctx_a.mu);
+    mu_lock(&ctx_b.mu);
     ctx_b.peer = NULL;
+    mu_unlock(&ctx_b.mu);
 
-    char *status_json = NULL;
-    CHECK(ohf_engine_get_status_json(eng_a, &status_json) == OHF_OK, "get_status_json failed");
-    CHECK(status_json != NULL && strstr(status_json, "\"CONNECTED\"") != NULL,
-          "A status JSON should show CONNECTED");
-    ohf_free_string(status_json);
-
-    CHECK(ohf_engine_stop(eng_a) == OHF_OK, "stop A failed");
-    CHECK(ohf_engine_stop(eng_b) == OHF_OK, "stop B failed");
+    if (eng_a != NULL) {
+        (void)ohf_engine_stop(eng_a);
+    }
+    if (eng_b != NULL) {
+        (void)ohf_engine_stop(eng_b);
+    }
     ohf_engine_free(eng_a);
     ohf_engine_free(eng_b);
 
-    CHECK(ctx_a.connected == 1, "A did not reach CONNECTED");
-    CHECK(ctx_a.ptt_events >= 2, "PTT callback did not fire");
-    CHECK(ctx_b.dgram_done == 1 && strcmp(ctx_b.dgram_buf, dgram_text) == 0,
-          "B did not receive exact datagram");
-    CHECK(ctx_b.stream_done == 1 && strcmp(ctx_b.stream_buf, stream_text) == 0,
-          "B did not receive exact stream payload");
+    if (rc == 0) {
+        if (ctx_a.connected != 1) {
+            fprintf(stderr, "FAIL: A did not reach CONNECTED\n");
+            rc = 1;
+        } else if (ctx_a.ptt_events < 2) {
+            fprintf(stderr, "FAIL: PTT callback did not fire\n");
+            rc = 1;
+        } else if (ctx_b.dgram_done != 1 || strcmp(ctx_b.dgram_buf, dgram_text) != 0) {
+            fprintf(stderr, "FAIL: B did not receive exact datagram\n");
+            rc = 1;
+        } else if (ctx_b.stream_done != 1 || strcmp(ctx_b.stream_buf, stream_text) != 0) {
+            fprintf(stderr, "FAIL: B did not receive exact stream payload\n");
+            rc = 1;
+        }
+    }
 
-    printf("PASS: all libohf C ABI tiers verified (PHY + Detector/BUSY + L2 ARQ QSO)\n");
-    return 0;
+    mu_destroy(&ctx_a.mu);
+    mu_destroy(&ctx_b.mu);
+
+    if (rc == 0) {
+        printf("PASS: all libohf C ABI tiers verified (PHY + Detector/BUSY + L2 ARQ QSO)\n");
+    }
+    return rc;
 }

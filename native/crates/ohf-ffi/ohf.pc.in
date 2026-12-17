@@ -7,4 +7,5 @@ Name: libohf
 Description: open-hf-2800 native HF modem PHY, streaming detector/BUSY, and Layer 2 ARQ engine C ABI
 Version: @VERSION@
 Libs: -L${libdir} -lohf
+Libs.private: @LIBS_PRIVATE@
 Cflags: -I${includedir}
