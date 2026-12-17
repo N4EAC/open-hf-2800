@@ -14,12 +14,13 @@ import unittest
 import zipfile
 
 PACKAGING_ROOT = Path(__file__).resolve().parents[1]
-for sub in ("windows", "linux", "arch"):
+for sub in ("windows", "linux", "arch", "sdk"):
     p = str(PACKAGING_ROOT / sub)
     if p not in sys.path:
         sys.path.insert(0, p)
 
 from build_arch import arch_pkgver, create_source_tarball, render_pkgbuild_for_local_tarball  # noqa: E402
+from build_sdk import msvc_link_split, parse_native_static_libs, pc_libs_private  # noqa: E402
 import build_linux  # noqa: E402
 from build_linux import (  # noqa: E402
     appimage_filename,
@@ -403,6 +404,52 @@ class LicenseExpressionTests(unittest.TestCase):
             self.assertEqual(sha256_text_file(path), expected)
             crlf = path.read_bytes().replace(b"\n", b"\r\n")
             self.assertEqual(hashlib.sha256(normalize_newlines(crlf)).hexdigest(), expected)
+
+
+class SdkHelperTests(unittest.TestCase):
+    def test_parse_native_static_libs_strips_ansi_color_escapes(self) -> None:
+        linux_out = (
+            "\x1b[1m\x1b[32mnote\x1b[0m: link against the following native artifacts\n"
+            "\x1b[1m\x1b[32mnote\x1b[0m\x1b[1m: native-static-libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc\x1b[0m\n"
+        )
+        self.assertEqual(
+            parse_native_static_libs(linux_out),
+            ["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"],
+        )
+
+        macos_out = "\x1b[1mnote: native-static-libs: -framework CoreFoundation -lSystem -lc -lm\x1b[0m\n"
+        macos_libs = parse_native_static_libs(macos_out)
+        self.assertEqual(macos_libs, ["-framework", "CoreFoundation", "-lSystem", "-lc", "-lm"])
+        self.assertEqual(pc_libs_private(macos_libs), "-framework CoreFoundation -lSystem -lc -lm")
+
+        win_out = (
+            "\x1b[1mnote: native-static-libs: kernel32.lib ntdll.lib userenv.lib ws2_32.lib "
+            "dbghelp.lib synchronization.lib /defaultlib:libcmt\x1b[0m\n"
+        )
+        win_libs = parse_native_static_libs(win_out)
+        self.assertEqual(
+            win_libs,
+            [
+                "kernel32.lib",
+                "ntdll.lib",
+                "userenv.lib",
+                "ws2_32.lib",
+                "dbghelp.lib",
+                "synchronization.lib",
+                "/defaultlib:libcmt",
+            ],
+        )
+        self.assertEqual(
+            msvc_link_split(win_libs),
+            (
+                ["kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "synchronization.lib"],
+                ["/defaultlib:libcmt"],
+            ),
+        )
+        self.assertEqual(
+            pc_libs_private(win_libs),
+            "-lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization",
+        )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -47,10 +48,13 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
 # Fallback only (used with `--skip-cargo`): the real list comes from rustc's
 # `--print native-static-libs` for the exact toolchain/target being packaged.
 FALLBACK_STATIC_LIBS = {
-    "windows": "kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:libcmt",
-    "macos": "-lSystem -lc -lm",
+    "windows": "kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib /defaultlib:libcmt",
+    "macos": "-framework CoreFoundation -lSystem -lc -lm",
     "linux": "-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc",
 }
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def fallback_static_libs(target: str) -> list[str]:
@@ -60,7 +64,8 @@ def fallback_static_libs(target: str) -> list[str]:
 
 def parse_native_static_libs(output: str) -> list[str] | None:
     """Extract the token list from rustc's `note: native-static-libs: ...` line."""
-    for line in output.splitlines():
+    clean = ANSI_ESCAPE_RE.sub("", output)
+    for line in clean.splitlines():
         marker = "native-static-libs:"
         if marker in line:
             return line.split(marker, 1)[1].split()
@@ -70,7 +75,7 @@ def parse_native_static_libs(output: str) -> list[str] | None:
 def query_native_static_libs(env: dict[str, str]) -> list[str]:
     """Ask rustc which system libraries a C program must link next to `libohf.a` / `ohf.lib`."""
     cmd = [
-        "cargo", "rustc", "--release", "--locked", "-p", "ohf-ffi", "--lib",
+        "cargo", "rustc", "--color", "never", "--release", "--locked", "-p", "ohf-ffi", "--lib",
         "--crate-type", "staticlib", "--", "--print", "native-static-libs",
     ]
     print(f"[sdk] $ {' '.join(cmd)}", flush=True)

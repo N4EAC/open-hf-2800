@@ -283,6 +283,8 @@ int main(void) {
     ohf_engine_t *eng_a = NULL;
     ohf_engine_t *eng_b = NULL;
     char *status_json = NULL;
+    const char *dgram_text = "CQ C99 DGRAM";
+    const char *stream_text = "Hello from C99 over open-hf-2800 L2 ARQ!";
     station_ctx_t ctx_a;
     station_ctx_t ctx_b;
     memset(&ctx_a, 0, sizeof(ctx_a));
@@ -331,7 +333,6 @@ int main(void) {
     CHECK_QSO(ohf_engine_start(eng_a) == OHF_OK, "start A failed");
     CHECK_QSO(ohf_engine_start(eng_b) == OHF_OK, "start B failed");
 
-    const char *dgram_text = "CQ C99 DGRAM";
     uint16_t dg_seq = 0;
     CHECK_QSO(ohf_engine_send_dgram(
                   eng_a, "N0BRAVO", 1,
@@ -342,7 +343,6 @@ int main(void) {
     CHECK_QSO(ohf_engine_connect(eng_a, "N0BRAVO", OHF_GEAR_G2, 1500.0) == OHF_OK,
               "connect A->B failed");
 
-    const char *stream_text = "Hello from C99 over open-hf-2800 L2 ARQ!";
     CHECK_QSO(ohf_engine_send_stream(
                   eng_a, 1,
                   (const uint8_t *)stream_text, strlen(stream_text),

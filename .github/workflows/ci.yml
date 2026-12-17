@@ -223,7 +223,7 @@ jobs:
           if grep -q 'libasound' /tmp/ohf_needed.txt; then
             echo "libohf.so must not depend on libasound (ohf-rig hardware feature leaked in)"; exit 1
           fi
-          cargo rustc --release --locked -p ohf-ffi --lib --crate-type staticlib \
+          cargo rustc --color never --release --locked -p ohf-ffi --lib --crate-type staticlib \
             -- --print native-static-libs 2>&1 | tee /tmp/ohf_static_libs.txt
           grep -o 'native-static-libs: .*' /tmp/ohf_static_libs.txt | sed 's/native-static-libs: //' \
             > /tmp/ohf_static_libs.flags
