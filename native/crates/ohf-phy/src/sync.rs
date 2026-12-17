@@ -78,6 +78,7 @@ type DecimLpfCache = Mutex<HashMap<DecimLpfKey, DecimLpfVal>>;
 type PreambleFftCache = Mutex<HashMap<(bool, usize), Arc<Vec<Complex32>>>>;
 type SegFftCacheVal = (Arc<Vec<Vec<Complex32>>>, Arc<Vec<f64>>);
 type SegFftCache = Mutex<HashMap<(bool, usize, usize), SegFftCacheVal>>;
+const MAX_CACHED_SYNC_FFT_LEN: usize = 1 << 18;
 
 fn cached_decim_lpf_fft(
     cutoff_key: i64,
@@ -107,11 +108,13 @@ fn cached_decim_lpf_fft(
             .map(|v| Complex32::new(v.re as f32, v.im as f32))
             .collect::<Vec<_>>(),
     );
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() > 48 {
-            guard.clear();
+    if n_fft_in <= MAX_CACHED_SYNC_FFT_LEN {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() > 48 {
+                guard.clear();
+            }
+            guard.insert(key, (Arc::clone(&h_fft_32), enbw_ratio));
         }
-        guard.insert(key, (Arc::clone(&h_fft_32), enbw_ratio));
     }
     (h_fft_32, enbw_ratio)
 }
@@ -134,11 +137,13 @@ fn cached_preamble_fft_doubled_c32(narrow_mode: bool, n_fft: usize) -> Arc<Vec<C
     let first_half = doubled.clone();
     doubled.extend_from_slice(&first_half);
     let arc = Arc::new(doubled);
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() > 32 {
-            guard.clear();
+    if n_fft <= MAX_CACHED_SYNC_FFT_LEN {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&arc));
         }
-        guard.insert(key, Arc::clone(&arc));
     }
     arc
 }
@@ -171,11 +176,13 @@ fn cached_seg_ffts_c32(narrow_mode: bool, n_fft: usize, n_segs: usize) -> SegFft
     }
     let segs_arc = Arc::new(segs_doubled);
     let e_arc = Arc::new(segs_e);
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() > 32 {
-            guard.clear();
+    if n_fft <= MAX_CACHED_SYNC_FFT_LEN {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(key, (Arc::clone(&segs_arc), Arc::clone(&e_arc)));
         }
-        guard.insert(key, (Arc::clone(&segs_arc), Arc::clone(&e_arc)));
     }
     (segs_arc, e_arc)
 }

@@ -2705,7 +2705,11 @@ mod tests {
 
     #[test]
     fn sinc_resampler_polyphase_matches_dynamic_reference() {
-        for &(fs_in, fs_out) in &[(44_100u32, 48_000u32), (48_000u32, 44_100u32)] {
+        for &(fs_in, fs_out) in &[
+            (44_100u32, 48_000u32),
+            (48_000u32, 44_100u32),
+            (96_000u32, 48_000u32),
+        ] {
             let mut fast = SincResampler::new(fs_in, fs_out);
             assert!(fast.polyphase_taps.is_some());
             let mut dynamic = SincResampler::new(fs_in, fs_out);
@@ -2721,7 +2725,7 @@ mod tests {
                 out_dyn.extend_from_slice(&dynamic.process(chunk));
             }
             assert_eq!(out_fast.len(), out_dyn.len());
-            assert!(out_fast.len() > 3500);
+            assert!(out_fast.len() > 1800);
             for (i, (&a, &b)) in out_fast.iter().zip(out_dyn.iter()).enumerate() {
                 assert!(
                     (a - b).abs() < 1e-13,
@@ -2729,5 +2733,10 @@ mod tests {
                 );
             }
         }
+        // Prime ratio exceeding n_phases=512 falls back cleanly to dynamic evaluation.
+        let mut prime = SincResampler::new(44_101, 48_000);
+        assert!(prime.polyphase_taps.is_none());
+        let out_p = prime.process(&vec![0.25_f64; 512]);
+        assert!(out_p.len() > 400);
     }
 }

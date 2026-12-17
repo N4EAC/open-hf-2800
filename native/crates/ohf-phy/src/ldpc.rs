@@ -409,12 +409,10 @@ impl QcLdpcCode {
 
             // 4. Extrinsic V2C update for next iteration
             for (be, &(bc, sh)) in plan.row_edges.iter().enumerate() {
-                ldpc_qc24_extrinsic_edge(
-                    &post_doubled[bc][sh..sh + 24],
-                    &c2v[be],
-                    &mut v2c[be],
-                    clip,
-                );
+                let post_view: &[f32; 24] = (&post_doubled[bc][sh..sh + 24])
+                    .try_into()
+                    .expect("sh < 24 guarantees 24 contiguous elements");
+                ldpc_qc24_extrinsic_edge(post_view, &c2v[be], &mut v2c[be], clip);
             }
         }
 
@@ -707,8 +705,14 @@ mod tests {
             }
         }
 
-        // Extended IR-HARQ graphs (joint1 N=864, joint2 N=1152)
-        for &rate in &[CodeRate::R1_3, CodeRate::R1_2, CodeRate::R3_4, CodeRate::R5_6] {
+        // Extended IR-HARQ graphs (joint1 N=864, joint2 N=1152) across all operational payload rates
+        for &rate in &[
+            CodeRate::R1_3,
+            CodeRate::R1_2,
+            CodeRate::R2_3,
+            CodeRate::R3_4,
+            CodeRate::R5_6,
+        ] {
             let codec = get_ir_harq_codec(rate);
             for ext_code in [&codec.joint1, &codec.joint2] {
                 assert!(

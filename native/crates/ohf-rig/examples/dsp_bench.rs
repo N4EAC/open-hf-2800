@@ -239,11 +239,11 @@ fn main() {
         });
     }
 
-    // 7. SincResampler 44.1 kHz -> 48 kHz (1 second of audio in 50 ms chunks)
+    // 7. SincResampler 44.1 kHz -> 48 kHz (1 second of steady-state streaming audio in 50 ms chunks)
     {
         let chunk_44k: Vec<f64> = (0..2205).map(|i| (i as f64 * 0.1).sin()).collect();
-        bench("SincResampler 44.1k->48k (1.0s audio)", 5, || {
-            let mut r = SincResampler::new(44_100, AUDIO_FS_HZ);
+        let mut r = SincResampler::new(44_100, AUDIO_FS_HZ);
+        bench("SincResampler 44.1k->48k (1.0s audio)", 10, || {
             for _ in 0..20 {
                 black_box(r.process(black_box(&chunk_44k)));
             }

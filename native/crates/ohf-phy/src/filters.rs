@@ -191,6 +191,7 @@ pub fn design_rrc_taps(sps: usize, alpha: f64, span_symbols: usize) -> Vec<f64> 
 
 type RrcTapCache = Mutex<HashMap<(usize, u64, usize), Arc<Vec<f64>>>>;
 type RrcFftCache = Mutex<HashMap<(usize, u64, usize, usize), Arc<Vec<Complex64>>>>;
+const MAX_CACHED_FFT_LEN: usize = 1 << 18; // 262,144 bins (>13 s @ 19.2 kHz); avoid pinning huge captures
 
 fn cached_rrc_taps(sps: usize, alpha: f64, span_symbols: usize) -> Arc<Vec<f64>> {
     static CACHE: OnceLock<RrcTapCache> = OnceLock::new();
@@ -223,11 +224,13 @@ fn cached_rrc_fft(sps: usize, alpha: f64, span_symbols: usize, n_fft: usize) -> 
     let taps = cached_rrc_taps(sps, alpha, span_symbols);
     let h_c: Vec<Complex64> = taps.iter().map(|&v| Complex64::new(v, 0.0)).collect();
     let hf = Arc::new(fft_c64(&h_c, n_fft));
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() > 64 {
-            guard.clear();
+    if n_fft <= MAX_CACHED_FFT_LEN {
+        if let Ok(mut guard) = map.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&hf));
         }
-        guard.insert(key, Arc::clone(&hf));
     }
     hf
 }
@@ -240,7 +243,7 @@ pub fn convolve_full_real_fir(x: &[Complex64], h: &[f64]) -> Vec<Complex64> {
         return Vec::new();
     }
     let out_len = nx + nh - 1;
-    if nh <= 64 || nx * nh < 200_000 {
+    if nh <= 64 || nx.saturating_mul(nh) < 200_000 {
         let mut out = vec![Complex64::new(0.0, 0.0); out_len];
         for (j, &hj) in h.iter().enumerate() {
             c64_real_axpy(hj, x, &mut out[j..j + nx]);
@@ -291,7 +294,7 @@ pub fn fast_matched_filter_bb(
     let half = (nh - 1) / 2;
     let inv_sqrt_sps = 1.0 / (sps as f64).sqrt();
 
-    let full = if nh <= 64 || nx * nh < 200_000 {
+    let full = if nh <= 64 || nx.saturating_mul(nh) < 200_000 {
         convolve_full_real_fir(rx_bb, &h)
     } else {
         let n_fft = out_len.next_power_of_two();

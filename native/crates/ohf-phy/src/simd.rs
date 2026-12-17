@@ -163,6 +163,26 @@ pub fn triple_dot_f64_scalar(w: &[f64], a: &[f64], b: &[f64], c: &[f64]) -> (f64
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+unsafe fn hsum_pd_avx2(v: std::arch::x86_64::__m256d) -> f64 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd(v, 1);
+    let lo = _mm256_castpd256_pd128(v);
+    let s2 = _mm_add_pd(lo, hi);
+    _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hmin_pd_avx2(v: std::arch::x86_64::__m256d) -> f64 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd(v, 1);
+    let lo = _mm256_castpd256_pd128(v);
+    let m2 = _mm_min_pd(lo, hi);
+    _mm_cvtsd_f64(_mm_min_sd(m2, _mm_unpackhi_pd(m2, m2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn triple_dot_f64_avx2(
     w: *const f64,
     a: *const f64,
@@ -182,15 +202,9 @@ unsafe fn triple_dot_f64_avx2(
         vc = _mm256_fmadd_pd(vw, _mm256_loadu_pd(c.add(i)), vc);
         i += 4;
     }
-    let hsum = |v: __m256d| -> f64 {
-        let hi = _mm256_extractf128_pd(v, 1);
-        let lo = _mm256_castpd256_pd128(v);
-        let s2 = _mm_add_pd(lo, hi);
-        _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)))
-    };
-    let mut sa = hsum(va);
-    let mut sb = hsum(vb);
-    let mut sc = hsum(vc);
+    let mut sa = hsum_pd_avx2(va);
+    let mut sb = hsum_pd_avx2(vb);
+    let mut sc = hsum_pd_avx2(vc);
     while i < n {
         let wi = *w.add(i);
         sa += wi * *a.add(i);
@@ -287,27 +301,20 @@ pub fn mul_c32_inplace(a: &mut [Complex32], b: &[Complex32]) {
     let n = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
     if n >= 4 && has_avx2_fma() {
-        // SAFETY: `mul_c32_avx2` reads each 4-element chunk before writing the same chunk.
+        // SAFETY: derive both pointers from a single mutable borrow (`as_mut_ptr`) to preserve
+        // provenance; `mul_c32_avx2` loads each 4-element chunk completely before storing it.
+        let a_ptr = a.as_mut_ptr() as *mut f32;
         unsafe {
-            mul_c32_avx2(
-                a.as_ptr() as *const f32,
-                b.as_ptr() as *const f32,
-                a.as_mut_ptr() as *mut f32,
-                n,
-            );
+            mul_c32_avx2(a_ptr as *const f32, b.as_ptr() as *const f32, a_ptr, n);
         }
         return;
     }
     #[cfg(target_arch = "aarch64")]
     if n >= 4 {
-        // SAFETY: `mul_c32_neon` loads before storing each chunk.
+        // SAFETY: single mutable provenance; `mul_c32_neon` loads before storing each chunk.
+        let a_ptr = a.as_mut_ptr() as *mut f32;
         unsafe {
-            mul_c32_neon(
-                a.as_ptr() as *const f32,
-                b.as_ptr() as *const f32,
-                a.as_mut_ptr() as *mut f32,
-                n,
-            );
+            mul_c32_neon(a_ptr as *const f32, b.as_ptr() as *const f32, a_ptr, n);
         }
         return;
     }
@@ -447,7 +454,7 @@ unsafe fn norm_sqr_weighted_argmax_c32_avx2(
     }
 
     let mut max_arr = [0.0f32; 8];
-    let mut idx_arr = [0i32; 8];
+    let mut idx_arr = [0u32; 8];
     _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax);
     _mm256_storeu_si256(idx_arr.as_mut_ptr() as *mut __m256i, vidx);
 
@@ -933,28 +940,32 @@ pub fn c64_dot_conj_b(a: &[Complex64], b: &[Complex64]) -> Complex64 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn c64_dot_conj_b_avx2(a: *const f64, b: *const f64, n: usize) -> Complex64 {
     use std::arch::x86_64::*;
-    // a * conj(b) = (ar*br + ai*bi) + j*(ai*br - ar*bi)
-    let mut acc_re = _mm256_setzero_pd();
-    let mut acc_im = _mm256_setzero_pd();
+    // a * conj(b) = (ar*br + ai*bi) + j*(ai*br - ar*bi).
+    // Conjugating `b` per element before `fmaddsub` cancels `ai*br - ar*bi` inside each pair
+    // rather than accumulating both signs separately across the whole vector.
+    let conj_mask = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+    let mut acc = _mm256_setzero_pd();
     let mut i = 0usize;
     while i + 2 <= n {
         let off = i * 2;
         let va = _mm256_loadu_pd(a.add(off)); // [ar0, ai0, ar1, ai1]
         let vb = _mm256_loadu_pd(b.add(off)); // [br0, bi0, br1, bi1]
-        // re contributions: [ar0*br0, ai0*bi0, ar1*br1, ai1*bi1] -> sum all 4 lanes!
-        acc_re = _mm256_fmadd_pd(va, vb, acc_re);
-        // im contributions: swap vb -> [bi0, br0, bi1, br1], sign [-1, +1, -1, +1]
-        let vb_swap = _mm256_permute_pd(vb, 0b0101);
-        acc_im = _mm256_fmadd_pd(va, vb_swap, acc_im);
+        let vb_c = _mm256_xor_pd(vb, conj_mask); // [br0, -bi0, br1, -bi1]
+        let ar = _mm256_movedup_pd(va); // [ar0, ar0, ar1, ar1]
+        let ai = _mm256_permute_pd(va, 0b1111); // [ai0, ai0, ai1, ai1]
+        let vb_c_swap = _mm256_permute_pd(vb_c, 0b0101); // [-bi0, br0, -bi1, br1]
+        let prod = _mm256_mul_pd(ai, vb_c_swap); // [-ai0*bi0, ai0*br0, ...]
+        let term = _mm256_fmaddsub_pd(ar, vb_c, prod); // [ar*br + ai*bi, ai*br - ar*bi, ...]
+        acc = _mm256_add_pd(acc, term);
         i += 2;
     }
-    let mut rbuf = [0.0f64; 4];
-    let mut ibuf = [0.0f64; 4];
-    _mm256_storeu_pd(rbuf.as_mut_ptr(), acc_re);
-    _mm256_storeu_pd(ibuf.as_mut_ptr(), acc_im);
-    let mut re = rbuf[0] + rbuf[1] + rbuf[2] + rbuf[3];
-    // ibuf = [ar0*bi0, ai0*br0, ar1*bi1, ai1*br1] -> (ai*br - ar*bi)
-    let mut im = (ibuf[1] - ibuf[0]) + (ibuf[3] - ibuf[2]);
+    let hi = _mm256_extractf128_pd(acc, 1);
+    let lo = _mm256_castpd256_pd128(acc);
+    let sum = _mm_add_pd(lo, hi);
+    let mut out = [0.0f64; 2];
+    _mm_storeu_pd(out.as_mut_ptr(), sum);
+    let mut re = out[0];
+    let mut im = out[1];
     while i < n {
         let ar = *a.add(i * 2);
         let ai = *a.add(i * 2 + 1);
@@ -996,7 +1007,8 @@ unsafe fn c64_dot_conj_b_neon(a: *const f64, b: *const f64, n: usize) -> Complex
     Complex64::new(re, im)
 }
 
-/// Fast, `< 1e-13` accuracy complex frequency shift: `out[i] = input[i] * exp(j * delta_rad * i)`.
+/// Fast, `< 1e-13` accuracy complex frequency downshift:
+/// `out[i] = input[i] * exp(-j * 2 * pi * (freq_hz / fs_hz) * i)`.
 ///
 /// Uses an exact `sin_cos` anchor every 128 samples and a vectorizable complex oscillator recurrence
 /// inside each block, eliminating >99% of transcendental `sin_cos()` calls on streaming baseband.
@@ -1160,7 +1172,7 @@ pub fn demap_symbol_max_log_scalar(
     }
 }
 
-/// Demap a slice of complex symbols to max-log bit LLRs (`m >= 2`, `order = 1 << m`).
+/// Demap a slice of complex symbols to max-log bit LLRs (`m` in `1..=8`, `order = 1 << m`).
 pub fn demap_batch_max_log(
     symbols: &[Complex64],
     noise_var: &[f64],
@@ -1170,15 +1182,23 @@ pub fn demap_batch_max_log(
     llr_clip: f64,
     out_llrs: &mut [f64],
 ) {
+    assert!((1..=8).contains(&m), "invalid constellation bit width {m}");
     let order = 1usize << m;
-    debug_assert_eq!(pts_re.len(), order);
-    debug_assert_eq!(pts_im.len(), order);
-    debug_assert_eq!(symbols.len(), noise_var.len());
-    debug_assert_eq!(out_llrs.len(), symbols.len() * m);
+    assert!(
+        pts_re.len() >= order && pts_im.len() >= order,
+        "constellation point slices must have length >= {order}"
+    );
+    assert_eq!(symbols.len(), noise_var.len());
+    assert!(
+        out_llrs.len() >= symbols.len().saturating_mul(m),
+        "out_llrs too short for {} symbols * {m} bits",
+        symbols.len()
+    );
 
     #[cfg(target_arch = "x86_64")]
     if (2..=7).contains(&m) && has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA; `order == 1 << m >= 4` is a multiple of 4.
+        // SAFETY: runtime asserts above guarantee `pts_re/pts_im` have >= `order = 1 << m`
+        // elements (multiple of 4) and `out_llrs` has >= `symbols.len() * m` elements.
         unsafe {
             demap_batch_max_log_avx2(symbols, noise_var, pts_re, pts_im, m, llr_clip, out_llrs);
         }
@@ -1186,7 +1206,7 @@ pub fn demap_batch_max_log(
     }
     #[cfg(target_arch = "aarch64")]
     if (2..=7).contains(&m) {
-        // SAFETY: NEON mandatory on aarch64; `order == 1 << m >= 4` is a multiple of 2.
+        // SAFETY: NEON mandatory on aarch64; runtime asserts above guarantee buffer bounds.
         unsafe {
             demap_batch_max_log_neon(symbols, noise_var, pts_re, pts_im, m, llr_clip, out_llrs);
         }
@@ -1226,15 +1246,6 @@ unsafe fn demap_batch_max_log_avx2(
     let pim_ptr = pts_im.as_ptr();
     let vinf = _mm256_set1_pd(f64::INFINITY);
 
-    #[inline(always)]
-    unsafe fn hmin_pd(v: __m256d) -> f64 {
-        let hi = _mm256_extractf128_pd(v, 1);
-        let lo = _mm256_castpd256_pd128(v);
-        let m2 = _mm_min_pd(lo, hi);
-        let m1 = _mm_min_sd(m2, _mm_unpackhi_pd(m2, m2));
-        _mm_cvtsd_f64(m1)
-    }
-
     for (s, (&y, &nv)) in symbols.iter().zip(noise_var.iter()).enumerate() {
         let inv_nv = 1.0 / nv.max(1e-9);
         let vy_re = _mm256_set1_pd(y.re);
@@ -1265,8 +1276,8 @@ unsafe fn demap_batch_max_log_avx2(
 
         let dst = &mut out_llrs[s * m..(s + 1) * m];
         for b in 0..hi_bits {
-            let m0 = hmin_pd(min0_hi[b]);
-            let m1 = hmin_pd(min1_hi[b]);
+            let m0 = hmin_pd_avx2(min0_hi[b]);
+            let m1 = hmin_pd_avx2(min1_hi[b]);
             let mut val = (m1 - m0) * inv_nv;
             if llr_clip > 0.0 {
                 val = val.clamp(-llr_clip, llr_clip);
@@ -1358,13 +1369,13 @@ unsafe fn demap_batch_max_log_neon(
 /// - `c2v_block`: slice of `deg` contiguous `[f32; 48]` outgoing C2V buffers (written to BOTH
 ///   `[0..24]` and `[24..48]` so rotated variable-node accumulation is a contiguous load).
 #[inline]
-pub fn ldpc_qc24_check_row(
+pub(crate) fn ldpc_qc24_check_row(
     v2c_block: &[[f32; 24]],
     c2v_block: &mut [[f32; 48]],
     alpha: f32,
     clip: f32,
 ) {
-    debug_assert_eq!(v2c_block.len(), c2v_block.len());
+    assert_eq!(v2c_block.len(), c2v_block.len());
     if v2c_block.is_empty() {
         return;
     }
@@ -1389,7 +1400,7 @@ pub fn ldpc_qc24_check_row(
 }
 
 /// Scalar reference for one `Z=24` check-node block update.
-pub fn ldpc_qc24_check_row_scalar(
+pub(crate) fn ldpc_qc24_check_row_scalar(
     v2c_block: &[[f32; 24]],
     c2v_block: &mut [[f32; 48]],
     alpha: f32,
@@ -1519,8 +1530,8 @@ unsafe fn ldpc_qc24_check_row_neon(
             idx1 = vbslq_u32(lt1, vdupq_n_u32(pos as u32), idx1);
         }
 
-        let smin1 = vminq_f32(vmulq_f32(valpha, min1), vclip);
-        let smin2 = vminq_f32(vmulq_f32(valpha, min2), vclip);
+        let smin1 = vminnmq_f32(vmulq_f32(valpha, min1), vclip);
+        let smin2 = vminnmq_f32(vmulq_f32(valpha, min2), vclip);
 
         for pos in 0..deg {
             let v = vld1q_f32(v2c_block[pos].as_ptr().add(off));
@@ -1543,7 +1554,7 @@ unsafe fn ldpc_qc24_check_row_neon(
 /// Sums `ch_blk` + `c2v[be][inv_sh..inv_sh+24]` into `post_doubled[0..24]` and `[24..48]`,
 /// returning the 24-bit hard-decision bitmask (`bit j == 1` iff `post[j] < 0.0`).
 #[inline]
-pub fn ldpc_qc24_var_col(
+pub(crate) fn ldpc_qc24_var_col(
     ch_blk: &[f32; 24],
     col_edges: &[(usize, usize)],
     c2v: &[[f32; 48]],
@@ -1551,19 +1562,19 @@ pub fn ldpc_qc24_var_col(
 ) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA; `inv_sh < 24` so `inv_sh + 24 <= 48`.
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA; each edge is bounds-checked via slice indexing.
         return unsafe { ldpc_qc24_var_col_avx2(ch_blk, col_edges, c2v, post_doubled) };
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON mandatory on aarch64.
+        // SAFETY: NEON mandatory on aarch64; each edge is bounds-checked via slice indexing.
         return unsafe { ldpc_qc24_var_col_neon(ch_blk, col_edges, c2v, post_doubled) };
     }
     #[allow(unreachable_code)]
     ldpc_qc24_var_col_scalar(ch_blk, col_edges, c2v, post_doubled)
 }
 
-pub fn ldpc_qc24_var_col_scalar(
+pub(crate) fn ldpc_qc24_var_col_scalar(
     ch_blk: &[f32; 24],
     col_edges: &[(usize, usize)],
     c2v: &[[f32; 48]],
@@ -1601,8 +1612,8 @@ unsafe fn ldpc_qc24_var_col_avx2(
     let mut s1 = _mm256_loadu_ps(ch_blk.as_ptr().add(8));
     let mut s2 = _mm256_loadu_ps(ch_blk.as_ptr().add(16));
     for &(be, inv_sh) in col_edges {
-        debug_assert!(inv_sh < 24);
-        let p = c2v.get_unchecked(be).as_ptr().add(inv_sh);
+        let src = &c2v[be][inv_sh..inv_sh + 24];
+        let p = src.as_ptr();
         s0 = _mm256_add_ps(s0, _mm256_loadu_ps(p));
         s1 = _mm256_add_ps(s1, _mm256_loadu_ps(p.add(8)));
         s2 = _mm256_add_ps(s2, _mm256_loadu_ps(p.add(16)));
@@ -1640,8 +1651,8 @@ unsafe fn ldpc_qc24_var_col_neon(
         vld1q_f32(ch_blk.as_ptr().add(20)),
     ];
     for &(be, inv_sh) in col_edges {
-        debug_assert!(inv_sh < 24);
-        let p = c2v.get_unchecked(be).as_ptr().add(inv_sh);
+        let src = &c2v[be][inv_sh..inv_sh + 24];
+        let p = src.as_ptr();
         for (k, sk) in s.iter_mut().enumerate() {
             *sk = vaddq_f32(*sk, vld1q_f32(p.add(k * 4)));
         }
@@ -1663,16 +1674,15 @@ unsafe fn ldpc_qc24_var_col_neon(
 /// Extrinsic V2C update for one `Z=24` block edge:
 /// `v2c_out[i] = clamp(post_shifted[i] - c2v_in[i], -clip, clip)` for `i in 0..24`.
 #[inline]
-pub fn ldpc_qc24_extrinsic_edge(
-    post_shifted: &[f32],
+pub(crate) fn ldpc_qc24_extrinsic_edge(
+    post_shifted: &[f32; 24],
     c2v_in: &[f32; 48],
     v2c_out: &mut [f32; 24],
     clip: f32,
 ) {
-    debug_assert!(post_shifted.len() >= 24);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA; `post_shifted.len() >= 24`.
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA; all inputs are fixed-size `>= 24` arrays.
         unsafe {
             ldpc_qc24_extrinsic_edge_avx2(
                 post_shifted.as_ptr(),
@@ -1685,7 +1695,7 @@ pub fn ldpc_qc24_extrinsic_edge(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON mandatory on aarch64.
+        // SAFETY: NEON mandatory on aarch64; all inputs are fixed-size `>= 24` arrays.
         unsafe {
             ldpc_qc24_extrinsic_edge_neon(
                 post_shifted.as_ptr(),
@@ -1716,7 +1726,8 @@ unsafe fn ldpc_qc24_extrinsic_edge_avx2(
     for chunk in 0..3 {
         let off = chunk * 8;
         let diff = _mm256_sub_ps(_mm256_loadu_ps(post_shifted.add(off)), _mm256_loadu_ps(c2v_in.add(off)));
-        let clamped = _mm256_min_ps(_mm256_max_ps(diff, vlo), vhi);
+        // Place `diff` second so x86 VMAXPS/VMINPS preserve `NaN` identically to scalar/NEON.
+        let clamped = _mm256_min_ps(vhi, _mm256_max_ps(vlo, diff));
         _mm256_storeu_ps(v2c_out.add(off), clamped);
     }
 }
@@ -1896,9 +1907,12 @@ mod tests {
                 *slot = (rng.f64_sym() * 5.0) as f32;
             }
         }
-        // Inject tricky edge cases: exact zeros, -0.0, tied magnitudes.
+        // Inject tricky edge cases: exact zeros, -0.0, deterministic tied min1 magnitudes.
         v2c[0][3] = 0.0;
         v2c[1][3] = -0.0;
+        for row in v2c.iter_mut() {
+            row[5] = 3.5;
+        }
         v2c[2][5] = 1.25;
         v2c[4][5] = -1.25;
 
@@ -1918,6 +1932,18 @@ mod tests {
             }
         }
 
+        // deg == 0 and deg == 1 (alpha == 0.0 * INF -> NaN clamped to clip)
+        let mut empty_c2v: Vec<[f32; 48]> = Vec::new();
+        ldpc_qc24_check_row(&[], &mut empty_c2v, 0.75, 20.0);
+        let one_v2c = vec![[1.5f32; 24]];
+        let mut one_simd = vec![[0.0f32; 48]];
+        let mut one_ref = vec![[0.0f32; 48]];
+        ldpc_qc24_check_row(&one_v2c, &mut one_simd, 0.0, 20.0);
+        ldpc_qc24_check_row_scalar(&one_v2c, &mut one_ref, 0.0, 20.0);
+        for i in 0..48 {
+            assert_eq!(one_simd[0][i].to_bits(), one_ref[0][i].to_bits());
+        }
+
         let mut ch = [0.0f32; 24];
         for slot in &mut ch {
             *slot = (rng.f64_sym() * 3.0) as f32;
@@ -1930,6 +1956,57 @@ mod tests {
         assert_eq!(mask_simd, mask_ref);
         for i in 0..48 {
             assert!((post_simd[i] - post_ref[i]).abs() < 1e-5);
+        }
+
+        // Direct test of ldpc_qc24_extrinsic_edge including clamping and NaN preservation
+        let mut post_edge = [0.0f32; 24];
+        for (i, slot) in post_edge.iter_mut().enumerate() {
+            *slot = (i as f32 - 12.0) * 3.5;
+        }
+        post_edge[7] = f32::NAN;
+        let mut c2v_in = [0.0f32; 48];
+        for (i, slot) in c2v_in.iter_mut().enumerate() {
+            *slot = ((i % 24) as f32 - 6.0) * 1.25;
+        }
+        let mut ext_out = [0.0f32; 24];
+        ldpc_qc24_extrinsic_edge(&post_edge, &c2v_in, &mut ext_out, 20.0);
+        assert!(ext_out[7].is_nan(), "NaN must be preserved, not turned into -clip");
+        for i in 0..24 {
+            if i == 7 {
+                continue;
+            }
+            let expected = (post_edge[i] - c2v_in[i]).clamp(-20.0, 20.0);
+            assert!((ext_out[i] - expected).abs() < 1e-6, "ext lane {i}");
+        }
+    }
+
+    #[test]
+    fn c64_dot_conj_b_avoids_imaginary_cancellation_and_mul_c64_matches_scalar() {
+        let a = [
+            Complex64::new(1e8, 1e8),
+            Complex64::new(1.0, 0.0),
+            Complex64::new(1e8, 1e8),
+            Complex64::new(0.0, 1.0),
+        ];
+        let b = [
+            Complex64::new(1e8, 1e8),
+            Complex64::new(0.0, 1.0),
+            Complex64::new(1e8, 1e8),
+            Complex64::new(0.0, 0.0),
+        ];
+        let got = c64_dot_conj_b(&a, &b);
+        let exp = c64_dot_conj_b_scalar(&a, &b);
+        assert!(
+            (got.im - exp.im).abs() < 1e-9,
+            "imaginary cancellation: got={} exp={}",
+            got.im,
+            exp.im
+        );
+
+        let mut out = vec![Complex64::new(0.0, 0.0); 3];
+        mul_c64(&a[..3], &b[..3], &mut out);
+        for i in 0..3 {
+            assert!((out[i] - a[i] * b[i]).norm() < 1e-6);
         }
     }
 }
