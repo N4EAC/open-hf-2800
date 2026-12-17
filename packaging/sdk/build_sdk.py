@@ -113,6 +113,7 @@ def render_pc_file(version: str, static_libs: list[str], prefix: str = "/usr/loc
 
 def sdk_readme(version: str, target: str, static_libs: list[str]) -> str:
     rpath = "@executable_path/lib" if target.startswith("macos") else "'$ORIGIN/lib'"
+    unix_libs = FALLBACK_STATIC_LIBS["linux"] if target.startswith("windows") else " ".join(static_libs)
     msvc_libs = " ".join(static_libs) if target.startswith("windows") else FALLBACK_STATIC_LIBS["windows"]
     return f"""# open-hf-2800 C ABI SDK (`libohf` {version} — {target})
 
@@ -140,7 +141,7 @@ The rpath is relative to the executable, so `c_smoke` finds `lib/` from any work
 ### Linux / macOS (static)
 ```sh
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude examples/c_smoke.c \\
-  lib/libohf.a {' '.join(static_libs) if not target.startswith("windows") else ''} -o c_smoke_static
+  lib/libohf.a {unix_libs} -o c_smoke_static
 ./c_smoke_static
 ```
 

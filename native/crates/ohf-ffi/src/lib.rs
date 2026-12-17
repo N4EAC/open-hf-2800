@@ -1353,6 +1353,12 @@ impl L2RigBackend for FfiRigBackend {
         let gain = *self.tx_gain.lock().unwrap();
         let f32_audio: Vec<f32> = usb_audio.iter().map(|&s| (s * gain) as f32).collect();
 
+        if self.abort_pending() {
+            self.last_tx_aborted.store(true, Ordering::Release);
+            self.last_tx_keyed.store(false, Ordering::Release);
+            drop(guard);
+            return;
+        }
         if let Some(ptt) = self.ptt_cb {
             // SAFETY: caller supplied `ptt` and valid `user_data` for engine lifetime.
             unsafe { ptt(1, self.user_data.as_ptr()) };
