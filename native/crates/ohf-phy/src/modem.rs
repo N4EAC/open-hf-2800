@@ -3,7 +3,6 @@
 //! Direct port of `modem/open_hf_l2/phy_bridge.py` and `bench/open_hf_bench/modem.py`.
 
 use std::collections::{HashMap, VecDeque};
-use std::f64::consts::PI;
 use std::time::Instant;
 
 use num_complex::Complex64;
@@ -519,14 +518,7 @@ impl HarqPhyModem {
     }
 
     fn derotate(sig: &[Complex64], freq_hz: f64, fs_hz: f64) -> Vec<Complex64> {
-        let w = -2.0 * PI * freq_hz / fs_hz;
-        sig.iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let ang = w * (i as f64);
-                v * Complex64::new(ang.cos(), ang.sin())
-            })
-            .collect()
+        crate::simd::c64_freq_shift(sig, freq_hz, fs_hz)
     }
 
     /// Blindly acquire, equalize, soft-combine across HARQ RVs, and decode a 19.2 kHz baseband capture.

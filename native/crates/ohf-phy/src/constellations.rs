@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use num_complex::Complex64;
 
+use crate::simd::{demap_batch_max_log, triple_dot_f64};
 use crate::tables::ConstellationId;
 
 /// Unit-average-energy complex constellation with Gray / 2-opt bit labeling.
@@ -19,8 +20,21 @@ pub struct Constellation {
     pub bit_labels: Vec<u8>,
     pub pi2_rotate: bool,
     /// Precomputed indices for bit `b == 0` and bit `b == 1` (`m` vectors each of length `M/2`).
+    #[allow(dead_code)]
     mask0_indices: Vec<Vec<usize>>,
+    #[allow(dead_code)]
     mask1_indices: Vec<Vec<usize>>,
+    /// Structure-of-arrays coordinates & energies for SIMD demapping and soft-symbol synthesis.
+    points_re: Vec<f64>,
+    points_im: Vec<f64>,
+    points_norm_sqr: Vec<f64>,
+}
+
+fn points_soa(points: &[Complex64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let re = points.iter().map(|p| p.re).collect();
+    let im = points.iter().map(|p| p.im).collect();
+    let n2 = points.iter().map(|p| p.norm_sqr()).collect();
+    (re, im, n2)
 }
 
 impl Constellation {
@@ -157,6 +171,7 @@ fn build_quadrant_apsk(
         *p /= norm;
     }
     let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(m, bits_per_symbol);
+    let (points_re, points_im, points_norm_sqr) = points_soa(&points);
     Constellation {
         id,
         bits_per_symbol,
@@ -165,6 +180,9 @@ fn build_quadrant_apsk(
         pi2_rotate: false,
         mask0_indices,
         mask1_indices,
+        points_re,
+        points_im,
+        points_norm_sqr,
     }
 }
 
@@ -188,6 +206,7 @@ fn build_square_qam(id: ConstellationId, bits_per_symbol: usize) -> Constellatio
         *p /= norm;
     }
     let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(m, bits_per_symbol);
+    let (points_re, points_im, points_norm_sqr) = points_soa(&points);
     Constellation {
         id,
         bits_per_symbol,
@@ -196,6 +215,9 @@ fn build_square_qam(id: ConstellationId, bits_per_symbol: usize) -> Constellatio
         pi2_rotate: false,
         mask0_indices,
         mask1_indices,
+        points_re,
+        points_im,
+        points_norm_sqr,
     }
 }
 
@@ -204,6 +226,7 @@ fn build_constellation(id: ConstellationId) -> Constellation {
         ConstellationId::Pi2Bpsk => {
             let points = vec![Complex64::new(1.0, 0.0), Complex64::new(-1.0, 0.0)];
             let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(2, 1);
+            let (points_re, points_im, points_norm_sqr) = points_soa(&points);
             Constellation {
                 id,
                 bits_per_symbol: 1,
@@ -212,6 +235,9 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 pi2_rotate: true,
                 mask0_indices,
                 mask1_indices,
+                points_re,
+                points_im,
+                points_norm_sqr,
             }
         }
         ConstellationId::Qpsk => build_square_qam(id, 2),
@@ -223,6 +249,7 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 points[gray[k]] = Complex64::new(ang.cos(), ang.sin());
             }
             let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(8, 3);
+            let (points_re, points_im, points_norm_sqr) = points_soa(&points);
             Constellation {
                 id,
                 bits_per_symbol: 3,
@@ -231,6 +258,9 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 pi2_rotate: false,
                 mask0_indices,
                 mask1_indices,
+                points_re,
+                points_im,
+                points_norm_sqr,
             }
         }
         ConstellationId::Apsk16 => build_quadrant_apsk(id, 4, &[4, 12], &[1.0, 2.85]),
@@ -342,46 +372,16 @@ pub fn demap_llr_max_log(
         return llrs;
     }
 
-    let order = c.order();
-    let mut metrics = vec![0.0f64; order];
-    for s in 0..n_sym {
-        let y = symbols[s];
-        let inv_nv = -1.0 / noise_var[s].max(1e-9);
-        for (k, &p) in c.points.iter().enumerate() {
-            let dr = y.re - p.re;
-            let di = y.im - p.im;
-            metrics[k] = (dr * dr + di * di) * inv_nv;
-        }
-        for b in 0..m {
-            let mut max0 = f64::NEG_INFINITY;
-            for &k in &c.mask0_indices[b] {
-                if metrics[k] > max0 {
-                    max0 = metrics[k];
-                }
-            }
-            let mut max1 = f64::NEG_INFINITY;
-            for &k in &c.mask1_indices[b] {
-                if metrics[k] > max1 {
-                    max1 = metrics[k];
-                }
-            }
-            let mut val = max0 - max1;
-            if llr_clip > 0.0 {
-                val = val.clamp(-llr_clip, llr_clip);
-            }
-            llrs[s * m + b] = val;
-        }
-    }
+    demap_batch_max_log(
+        symbols,
+        noise_var,
+        &c.points_re,
+        &c.points_im,
+        m,
+        llr_clip,
+        &mut llrs,
+    );
     llrs
-}
-
-#[inline]
-fn logaddexp_zero(x: f64) -> f64 {
-    if x > 0.0 {
-        x + (-x).exp().ln_1p()
-    } else {
-        x.exp().ln_1p()
-    }
 }
 
 /// Compute soft symbol mean `E[x]` and variance `Var(x)` from bit LLRs for Iterative Turbo-FDE.
@@ -411,48 +411,147 @@ pub fn soft_symbols_from_llrs(
         return (mean, var);
     }
 
+    // Because `bit_labels` indexes symbol `k` in MSB-first binary order and bit marginals are
+    // independent, `P(sym = k)` is the exact Kronecker product of `[p0[b], p1[b]]` for `b = 0..m`,
+    // reducing `2^m` `exp()` calls per symbol to `m` `exp()` calls plus a SIMD triple dot product.
     let order = c.order();
-    let mut log_p0 = [0.0f64; 8];
-    let mut log_p1 = [0.0f64; 8];
-    let mut log_ps = vec![0.0f64; order];
+    debug_assert_eq!(order, 1usize << m);
+    debug_assert!(order <= 128);
+    let mut p0 = [0.0f64; 8];
+    let mut p1 = [0.0f64; 8];
+    let mut probs = [0.0f64; 128];
 
     for s in 0..n_sym {
         for b in 0..m {
             let l = llrs[s * m + b].clamp(-20.0, 20.0);
-            log_p0[b] = -logaddexp_zero(-l);
-            log_p1[b] = -logaddexp_zero(l);
-        }
-        let mut max_lp = f64::NEG_INFINITY;
-        for (k, lp_slot) in log_ps.iter_mut().enumerate().take(order) {
-            let mut lp = 0.0f64;
-            for b in 0..m {
-                lp += if c.bit_labels[k * m + b] == 0 {
-                    log_p0[b]
-                } else {
-                    log_p1[b]
-                };
-            }
-            *lp_slot = lp;
-            if lp > max_lp {
-                max_lp = lp;
+            if l >= 0.0 {
+                let e = (-l).exp();
+                let inv = 1.0 / (1.0 + e);
+                p0[b] = inv;
+                p1[b] = e * inv;
+            } else {
+                let e = l.exp();
+                let inv = 1.0 / (1.0 + e);
+                p0[b] = e * inv;
+                p1[b] = inv;
             }
         }
-        let mut sum_p = 0.0f64;
-        let mut acc_mu = Complex64::new(0.0, 0.0);
-        let mut acc_e2 = 0.0f64;
-        for (&lp, &pt) in log_ps.iter().zip(c.points.iter()).take(order) {
-            let pk = (lp - max_lp).exp();
-            sum_p += pk;
-            acc_mu += pt * pk;
-            acc_e2 += pt.norm_sqr() * pk;
+
+        probs[0] = 1.0;
+        let mut cur_len = 1usize;
+        for b in 0..m {
+            let q0 = p0[b];
+            let q1 = p1[b];
+            for idx in (0..cur_len).rev() {
+                let p = probs[idx];
+                probs[2 * idx] = p * q0;
+                probs[2 * idx + 1] = p * q1;
+            }
+            cur_len *= 2;
         }
-        let inv_s = 1.0 / sum_p.max(1e-30);
-        let mu = acc_mu * inv_s;
-        let e2 = acc_e2 * inv_s;
+
+        let (mu_re, mu_im, e2) = triple_dot_f64(
+            &probs[..order],
+            &c.points_re,
+            &c.points_im,
+            &c.points_norm_sqr,
+        );
+        let mu = Complex64::new(mu_re, mu_im);
         let v = (e2 - mu.norm_sqr()).max(1e-6);
         mean.push(mu);
         var.push(v);
     }
 
     (mean, var)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logaddexp_zero_ref(x: f64) -> f64 {
+        if x > 0.0 {
+            x + (-x).exp().ln_1p()
+        } else {
+            x.exp().ln_1p()
+        }
+    }
+
+    fn soft_symbols_ref(llrs: &[f64], c: &Constellation) -> (Vec<Complex64>, Vec<f64>) {
+        let m = c.bits_per_symbol;
+        let n_sym = llrs.len() / m;
+        let order = c.order();
+        let mut mean = Vec::with_capacity(n_sym);
+        let mut var = Vec::with_capacity(n_sym);
+        let mut log_p0 = [0.0f64; 8];
+        let mut log_p1 = [0.0f64; 8];
+        let mut log_ps = vec![0.0f64; order];
+        for s in 0..n_sym {
+            for b in 0..m {
+                let l = llrs[s * m + b].clamp(-20.0, 20.0);
+                log_p0[b] = -logaddexp_zero_ref(-l);
+                log_p1[b] = -logaddexp_zero_ref(l);
+            }
+            let mut max_lp = f64::NEG_INFINITY;
+            for (k, slot) in log_ps.iter_mut().enumerate().take(order) {
+                let mut lp = 0.0;
+                for b in 0..m {
+                    lp += if c.bit_labels[k * m + b] == 0 { log_p0[b] } else { log_p1[b] };
+                }
+                *slot = lp;
+                if lp > max_lp {
+                    max_lp = lp;
+                }
+            }
+            let mut sum_p = 0.0;
+            let mut acc_mu = Complex64::new(0.0, 0.0);
+            let mut acc_e2 = 0.0;
+            for (&lp, &pt) in log_ps.iter().zip(c.points.iter()).take(order) {
+                let pk = (lp - max_lp).exp();
+                sum_p += pk;
+                acc_mu += pt * pk;
+                acc_e2 += pt.norm_sqr() * pk;
+            }
+            let inv_s = 1.0 / sum_p.max(1e-30);
+            let mu = acc_mu * inv_s;
+            let e2 = acc_e2 * inv_s;
+            mean.push(mu);
+            var.push((e2 - mu.norm_sqr()).max(1e-6));
+        }
+        (mean, var)
+    }
+
+    #[test]
+    fn factorized_soft_symbols_match_log_domain_reference() {
+        for &cid in &[
+            ConstellationId::Qpsk,
+            ConstellationId::Psk8,
+            ConstellationId::Apsk16,
+            ConstellationId::Apsk32,
+            ConstellationId::Apsk64,
+            ConstellationId::Apsk128,
+        ] {
+            let c = get_constellation(cid);
+            let m = c.bits_per_symbol;
+            let llrs: Vec<f64> = (0..16 * m)
+                .map(|i| (((i * 37) % 41) as f64 - 20.0) * 1.1)
+                .collect();
+            let (gm, gv) = soft_symbols_from_llrs(&llrs, c, 0);
+            let (em, ev) = soft_symbols_ref(&llrs, c);
+            for i in 0..gm.len() {
+                assert!(
+                    (gm[i] - em[i]).norm() < 1e-12,
+                    "{cid:?} mean[{i}] mismatch: got={} exp={}",
+                    gm[i],
+                    em[i]
+                );
+                assert!(
+                    (gv[i] - ev[i]).abs() < 1e-12,
+                    "{cid:?} var[{i}] mismatch: got={} exp={}",
+                    gv[i],
+                    ev[i]
+                );
+            }
+        }
+    }
 }

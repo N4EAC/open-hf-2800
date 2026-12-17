@@ -3,12 +3,16 @@
 //! Direct bit-exact port of `sim/open_hf_sim/filters.py` and `bench/open_hf_bench/audio_io.py`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use num_complex::{Complex32, Complex64};
 use ohf_proto::{AUDIO_FS_HZ, BASEBAND_FS_HZ};
 use realfft::RealFftPlanner;
-use rustfft::FftPlanner;
+use rustfft::{Fft, FftPlanner};
+
+use crate::simd::{c64_freq_shift, c64_real_axpy, mul_c64};
 
 thread_local! {
     static FFT_PLANNER_64: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
@@ -54,6 +58,11 @@ pub fn fft_c32(input: &[Complex32], n_fft: usize) -> Vec<Complex32> {
         fft.process(&mut buf);
     });
     buf
+}
+
+/// Return a cached thread-local inverse `f32` FFT plan of length `n_fft`.
+pub(crate) fn plan_ifft_c32(n_fft: usize) -> Arc<dyn Fft<f32>> {
+    FFT_PLANNER_32.with(|p| p.borrow_mut().plan_fft_inverse(n_fft))
 }
 
 /// Inverse complex FFT (`f32`, normalized by `1 / n_fft`) operating in-place on `buf`.
@@ -180,6 +189,49 @@ pub fn design_rrc_taps(sps: usize, alpha: f64, span_symbols: usize) -> Vec<f64> 
     h
 }
 
+type RrcTapCache = Mutex<HashMap<(usize, u64, usize), Arc<Vec<f64>>>>;
+type RrcFftCache = Mutex<HashMap<(usize, u64, usize, usize), Arc<Vec<Complex64>>>>;
+
+fn cached_rrc_taps(sps: usize, alpha: f64, span_symbols: usize) -> Arc<Vec<f64>> {
+    static CACHE: OnceLock<RrcTapCache> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (sps, alpha.to_bits(), span_symbols);
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let taps = Arc::new(design_rrc_taps(sps, alpha, span_symbols));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&taps));
+    }
+    taps
+}
+
+fn cached_rrc_fft(sps: usize, alpha: f64, span_symbols: usize, n_fft: usize) -> Arc<Vec<Complex64>> {
+    static CACHE: OnceLock<RrcFftCache> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (sps, alpha.to_bits(), span_symbols, n_fft);
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let taps = cached_rrc_taps(sps, alpha, span_symbols);
+    let h_c: Vec<Complex64> = taps.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let hf = Arc::new(fft_c64(&h_c, n_fft));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&hf));
+    }
+    hf
+}
+
 /// Exact linear convolution (`full`) of complex signal `x` with real FIR `h`.
 pub fn convolve_full_real_fir(x: &[Complex64], h: &[f64]) -> Vec<Complex64> {
     let nx = x.len();
@@ -190,10 +242,8 @@ pub fn convolve_full_real_fir(x: &[Complex64], h: &[f64]) -> Vec<Complex64> {
     let out_len = nx + nh - 1;
     if nh <= 64 || nx * nh < 200_000 {
         let mut out = vec![Complex64::new(0.0, 0.0); out_len];
-        for (i, &xi) in x.iter().enumerate() {
-            for (j, &hj) in h.iter().enumerate() {
-                out[i + j] += xi * hj;
-            }
+        for (j, &hj) in h.iter().enumerate() {
+            c64_real_axpy(hj, x, &mut out[j..j + nx]);
         }
         return out;
     }
@@ -201,7 +251,8 @@ pub fn convolve_full_real_fir(x: &[Complex64], h: &[f64]) -> Vec<Complex64> {
     let xf = fft_c64(x, n_fft);
     let h_c: Vec<Complex64> = h.iter().map(|&v| Complex64::new(v, 0.0)).collect();
     let hf = fft_c64(&h_c, n_fft);
-    let prod: Vec<Complex64> = xf.iter().zip(hf.iter()).map(|(&a, &b)| a * b).collect();
+    let mut prod = vec![Complex64::new(0.0, 0.0); n_fft];
+    mul_c64(&xf, &hf, &mut prod);
     let mut y = ifft_c64(&prod, n_fft);
     y.truncate(out_len);
     y
@@ -214,7 +265,7 @@ pub fn rrc_upsample_filter(
     alpha: f64,
     span_symbols: usize,
 ) -> Vec<Complex64> {
-    let h = design_rrc_taps(sps, alpha, span_symbols);
+    let h = cached_rrc_taps(sps, alpha, span_symbols);
     let scale = (sps as f64).sqrt();
     let mut up = vec![Complex64::new(0.0, 0.0); symbols.len() * sps];
     for (i, &s) in symbols.iter().enumerate() {
@@ -230,15 +281,29 @@ pub fn fast_matched_filter_bb(
     alpha: f64,
     span_symbols: usize,
 ) -> Vec<Complex64> {
-    let h = design_rrc_taps(sps, alpha, span_symbols);
     let nx = rx_bb.len();
-    let nh = h.len();
     if nx == 0 {
         return Vec::new();
     }
-    let full = convolve_full_real_fir(rx_bb, &h);
+    let h = cached_rrc_taps(sps, alpha, span_symbols);
+    let nh = h.len();
+    let out_len = nx + nh - 1;
     let half = (nh - 1) / 2;
     let inv_sqrt_sps = 1.0 / (sps as f64).sqrt();
+
+    let full = if nh <= 64 || nx * nh < 200_000 {
+        convolve_full_real_fir(rx_bb, &h)
+    } else {
+        let n_fft = out_len.next_power_of_two();
+        let xf = fft_c64(rx_bb, n_fft);
+        let hf = cached_rrc_fft(sps, alpha, span_symbols, n_fft);
+        let mut prod = vec![Complex64::new(0.0, 0.0); n_fft];
+        mul_c64(&xf, &hf, &mut prod);
+        let mut y = ifft_c64(&prod, n_fft);
+        y.truncate(out_len);
+        y
+    };
+
     full[half..half + nx]
         .iter()
         .map(|&v| v * inv_sqrt_sps)
@@ -393,15 +458,7 @@ pub fn usb_audio_to_baseband(audio: &[f64], fs_audio: f64, carrier_hz: f64) -> V
             }
         }
         let z_an = ifft_c64(&z_f, n_fft_out);
-        let w = -2.0 * PI * carrier_hz / fs_bb;
-        return z_an[..n_out]
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let ang = w * (i as f64);
-                v * Complex64::new(ang.cos(), ang.sin())
-            })
-            .collect();
+        return c64_freq_shift(&z_an[..n_out], carrier_hz, fs_bb);
     }
 
     let n_fft = (n + 512).next_power_of_two();
@@ -414,15 +471,7 @@ pub fn usb_audio_to_baseband(audio: &[f64], fs_audio: f64, carrier_hz: f64) -> V
         *v = Complex64::new(0.0, 0.0);
     }
     let z_an = ifft_c64(&a_f, n_fft);
-    let w = -2.0 * PI * carrier_hz / fs_audio;
-    let z_bb: Vec<Complex64> = z_an[..n]
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let ang = w * (i as f64);
-            v * Complex64::new(ang.cos(), ang.sin())
-        })
-        .collect();
+    let z_bb = c64_freq_shift(&z_an[..n], carrier_hz, fs_audio);
     resample_fft_arbitrary(&z_bb, fs_audio, fs_bb)
 }
 

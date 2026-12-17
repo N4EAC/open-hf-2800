@@ -8,13 +8,16 @@ use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use num_complex::{Complex32, Complex64};
-use rustfft::FftPlanner;
 
 use crate::filters::{
     fast_matched_filter_bb, fft_c32, fft_c64, ifft_c32_in_place, ifft_c64, kaiser_lpf,
-    rrc_upsample_filter,
+    plan_ifft_c32, rrc_upsample_filter,
 };
 use crate::linalg::{median_f64, thin_qr_q, uw_toeplitz_matrix};
+use crate::simd::{
+    c64_dot_conj_b, c64_freq_shift, mul_c32, mul_c32_inplace, norm_sqr_weighted_acc_c32,
+    norm_sqr_weighted_argmax_c32,
+};
 use crate::tables::{lfsr_preamble_symbols, zadoff_chu_sequence};
 
 /// Output of asynchronous preamble acquisition.
@@ -50,11 +53,8 @@ fn parabolic_peak_offset(y_m1: f64, y_0: f64, y_p1: f64) -> f64 {
 
 #[inline]
 fn vdot_c64(a: &[Complex64], b: &[Complex64]) -> Complex64 {
-    let mut acc = Complex64::new(0.0, 0.0);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += x.conj() * y;
-    }
-    acc
+    // sum(a[i].conj() * b[i]) == sum(b[i] * a[i].conj())
+    c64_dot_conj_b(b, a)
 }
 
 fn cached_preamble_2x(narrow_mode: bool) -> &'static (Vec<Complex64>, f64) {
@@ -230,9 +230,7 @@ pub fn acquire_preamble(
         .map(|v| Complex32::new(v.re as f32, v.im as f32))
         .collect();
     let mut sig_lp = fft_c32(&sig_c32, n_fft_in);
-    for (s, &h) in sig_lp.iter_mut().zip(h_lp_fft.iter()) {
-        *s *= h;
-    }
+    mul_c32_inplace(&mut sig_lp, &h_lp_fft);
     ifft_c32_in_place(&mut sig_lp);
 
     let half_lp = (n_taps_lp - 1) / 2;
@@ -279,10 +277,7 @@ pub fn acquire_preamble(
     let rx_f_c32 = fft_c32(&rx_2x_c32, n_fft);
     let pre_doubled = cached_preamble_fft_doubled_c32(narrow_mode, n_fft);
 
-    let ifft_plan = {
-        let mut planner = FftPlanner::<f32>::new();
-        planner.plan_fft_inverse(n_fft)
-    };
+    let ifft_plan = plan_ifft_c32(n_fft);
     let mut fft_scratch = vec![Complex32::new(0.0, 0.0); ifft_plan.get_inplace_scratch_len()];
     let inv_n_fft2 = 1.0f32 / ((n_fft as f32) * (n_fft as f32));
 
@@ -295,18 +290,15 @@ pub fn acquire_preamble(
     while b_sh <= max_bins {
         let start = ((n_fft as isize) - b_sh.rem_euclid(n_fft as isize)) as usize % n_fft;
         let pre_view = &pre_doubled[start..start + n_fft];
-        for i in 0..n_fft {
-            scratch[i] = pre_view[i] * rx_f_c32[i];
-        }
+        mul_c32(pre_view, &rx_f_c32, &mut scratch);
         ifft_plan.process_with_scratch(&mut scratch, &mut fft_scratch);
-        for col in 0..valid_len {
-            let c = scratch[col];
-            let z = ((c.re * c.re + c.im * c.im) * inv_n_fft2 * inv_win_energy[col]) as f64;
-            if z > best_z {
-                best_z = z;
-                best_idx_2x = col;
-                best_cfo_coarse = (b_sh as f64) * df_fft;
-            }
+        let (row_max, row_idx) =
+            norm_sqr_weighted_argmax_c32(&scratch[..valid_len], &inv_win_energy, inv_n_fft2);
+        let z = row_max as f64;
+        if z > best_z {
+            best_z = z;
+            best_idx_2x = row_idx;
+            best_cfo_coarse = (b_sh as f64) * df_fft;
         }
         b_sh += step_bins;
     }
@@ -345,16 +337,14 @@ pub fn acquire_preamble(
             let start = ((n_fft as isize) - b_sh_s.rem_euclid(n_fft as isize)) as usize % n_fft;
             for s in 0..n_segs {
                 let view = &segs_doubled[s][start..start + n_fft];
-                for i in 0..n_fft {
-                    scratch[i] = view[i] * rx_f_c32[i];
-                }
+                mul_c32(view, &rx_f_c32, &mut scratch);
                 ifft_plan.process_with_scratch(&mut scratch, &mut fft_scratch);
                 let off = s * seg_len;
-                let inv_e = &inv_seg_e[s];
-                for col in 0..valid_len {
-                    let c = scratch[off + col];
-                    z_sum[col] += (c.re * c.re + c.im * c.im) * inv_e[col];
-                }
+                norm_sqr_weighted_acc_c32(
+                    &scratch[off..off + valid_len],
+                    &inv_seg_e[s],
+                    &mut z_sum,
+                );
             }
             for (col, &z_f32) in z_sum.iter().enumerate().take(valid_len) {
                 let z = z_f32 as f64;
@@ -438,15 +428,7 @@ pub fn acquire_preamble(
     let win_lo = coarse_samp.saturating_sub(search_rad);
     let win_hi = n_in.min(coarse_samp + (n_pre + 16) * sps + search_rad);
     let local_bb = &rx_bb[win_lo..win_hi];
-    let w_loc = -2.0 * PI * cfo_refined / fs_hz;
-    let local_derot: Vec<Complex64> = local_bb
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let ang = w_loc * (i as f64);
-            v * Complex64::new(ang.cos(), ang.sin())
-        })
-        .collect();
+    let local_derot = c64_freq_shift(local_bb, cfo_refined, fs_hz);
 
     let mf_loc = fast_matched_filter_bb(&local_derot, sps, alpha, 24);
     let start_exact = if mf_loc.len() <= (n_pre - 1) * sps + 4 {

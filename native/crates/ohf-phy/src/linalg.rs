@@ -2,6 +2,7 @@
 
 use num_complex::Complex64;
 
+use crate::simd::{c64_axpy, c64_dot, c64_dot_conj_b};
 use crate::tables::zadoff_chu_sequence;
 
 /// Build ISI-free UW Toeplitz convolution matrix `U` (`n_obs x n_taps`, row-major) and `n_start`.
@@ -33,13 +34,11 @@ pub fn uw_toeplitz_matrix(
 pub fn matmul(a: &[Complex64], b: &[Complex64], m: usize, k: usize, n: usize) -> Vec<Complex64> {
     let mut c = vec![Complex64::new(0.0, 0.0); m * n];
     for i in 0..m {
+        let c_row = &mut c[i * n..(i + 1) * n];
         for p in 0..k {
             let a_ip = a[i * k + p];
             let b_row = &b[p * n..(p + 1) * n];
-            let c_row = &mut c[i * n..(i + 1) * n];
-            for j in 0..n {
-                c_row[j] += a_ip * b_row[j];
-            }
+            c64_axpy(a_ip, b_row, c_row);
         }
     }
     c
@@ -50,11 +49,7 @@ pub fn matvec(a: &[Complex64], x: &[Complex64], m: usize, n: usize) -> Vec<Compl
     let mut y = vec![Complex64::new(0.0, 0.0); m];
     for i in 0..m {
         let row = &a[i * n..(i + 1) * n];
-        let mut acc = Complex64::new(0.0, 0.0);
-        for j in 0..n {
-            acc += row[j] * x[j];
-        }
-        y[i] = acc;
+        y[i] = c64_dot(row, &x[..n]);
     }
     y
 }
@@ -75,10 +70,12 @@ pub fn cholesky_hpd(a: &[Complex64], n: usize) -> Vec<Complex64> {
     let mut l = vec![Complex64::new(0.0, 0.0); n * n];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k].conj();
-            }
+            let dot = if j > 0 {
+                c64_dot_conj_b(&l[i * n..i * n + j], &l[j * n..j * n + j])
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+            let sum = a[i * n + j] - dot;
             if i == j {
                 let diag = sum.re.max(1e-15).sqrt();
                 l[i * n + i] = Complex64::new(diag, 0.0);

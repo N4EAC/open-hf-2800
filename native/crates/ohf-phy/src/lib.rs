@@ -15,6 +15,7 @@ pub mod hum;
 pub mod ldpc;
 mod linalg;
 pub mod modem;
+pub mod simd;
 pub mod sync;
 pub mod tables;
 
