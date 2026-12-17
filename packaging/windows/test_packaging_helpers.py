@@ -20,7 +20,7 @@ for sub in ("windows", "linux", "arch", "sdk"):
         sys.path.insert(0, p)
 
 from build_arch import arch_pkgver, create_source_tarball, render_pkgbuild_for_local_tarball  # noqa: E402
-from build_sdk import msvc_link_split, parse_native_static_libs, pc_libs_private  # noqa: E402
+from build_sdk import archive_sdk, msvc_link_split, parse_native_static_libs, pc_libs_private  # noqa: E402
 import build_linux  # noqa: E402
 from build_linux import (  # noqa: E402
     appimage_filename,
@@ -450,6 +450,21 @@ class SdkHelperTests(unittest.TestCase):
             pc_libs_private(win_libs),
             "-lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization",
         )
+
+    def test_archive_sdk_zip_handles_pre_1980_crate_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            lic = stage / "licenses" / "rust" / "LICENSE-MIT"
+            lic.parent.mkdir(parents=True)
+            lic.write_text("MIT\n", encoding="utf-8")
+            # crates.io epoch-era timestamp (1973-11-29)
+            os.utime(lic, (123456789, 123456789))
+            out_dir = root / "out"
+            zpath = archive_sdk(stage, out_dir, "open-hf-2800-0.5.4-sdk-windows-x64", is_zip=True)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = zf.namelist()
+            self.assertEqual(names, ["open-hf-2800-0.5.4-sdk-windows-x64/licenses/rust/LICENSE-MIT"])
 
 
 if __name__ == "__main__":

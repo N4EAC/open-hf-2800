@@ -374,7 +374,10 @@ def archive_sdk(stage_root: Path, out_dir: Path, stem: str, is_zip: bool) -> Pat
     out_dir.mkdir(parents=True, exist_ok=True)
     if is_zip:
         archive = out_dir / f"{stem}.zip"
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # crates.io stamps many bundled crate license files at 1973-11-29; clamp to 1980-01-01.
+        with zipfile.ZipFile(
+            archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False
+        ) as zf:
             for p in sorted(stage_root.rglob("*")):
                 if p.is_file():
                     zf.write(p, arcname=f"{stem}/{p.relative_to(stage_root).as_posix()}")
