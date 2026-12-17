@@ -99,7 +99,19 @@ jobs:
         shell: pwsh
         run: python packaging/windows/build_windows.py --version "${{ steps.meta.outputs.version }}"
 
-      - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe)
+      - name: Build & smoke-test Windows x64 C ABI SDK (ohf.dll + ohf.h)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found; cannot locate MSVC toolchain" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $vsPath" }
+          $ver = "${{ steps.meta.outputs.version }}"
+          cmd /c "call `"$vcvars`" && python packaging/sdk/build_sdk.py --version $ver --target windows-x64 --out-dir dist/windows/release --append-checksums dist/windows/release/SHA256SUMS-windows-x64.txt --smoke-test"
+          if ($LASTEXITCODE -ne 0) { throw "Windows C ABI SDK build/smoke-test failed" }
+
+      - name: Verify static MSVC runtime (ohf-gui.exe, ohf-tui.exe, ohf-modemd.exe, ohf.dll)
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -109,7 +121,7 @@ jobs:
             Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
             Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath; cannot verify the static MSVC runtime" }
-          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-tui.exe", "dist\windows\stage\ohf-modemd.exe")) {
+          foreach ($bin in @("dist\windows\stage\ohf-gui.exe", "dist\windows\stage\ohf-tui.exe", "dist\windows\stage\ohf-modemd.exe", "native\target\release\ohf.dll")) {
             $deps = & $dumpbin.FullName /dependents $bin
             if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $bin" }
             $deps | Out-Host
@@ -129,6 +141,7 @@ jobs:
           path: |
             dist/windows/release/open-hf-2800-*-windows-x64-setup.exe
             dist/windows/release/open-hf-2800-*-windows-x64-portable.zip
+            dist/windows/release/open-hf-2800-*-sdk-windows-x64.zip
             dist/windows/release/SHA256SUMS-windows-x64.txt
           if-no-files-found: error
 
@@ -220,18 +233,32 @@ jobs:
             --appimage \
             --smoke-test
 
+      - name: Build & smoke-test Linux x86_64 C ABI SDK (libohf.so + ohf.h)
+        run: |
+          python3 packaging/sdk/build_sdk.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --target linux-x86_64 \
+            --out-dir dist/linux/release \
+            --append-checksums dist/linux/release/SHA256SUMS-linux-x86_64.txt \
+            --smoke-test
+
       - name: Verify glibc <= 2.35 floor and headless AppImage GUI startup
         run: |
           set -euo pipefail
           python3 -c "
           import pathlib, re, subprocess
-          for name in ('ohf-gui', 'ohf-tui', 'ohf-modemd'):
-              p = pathlib.Path('dist/linux/stage-x86_64') / name
+          bins = [
+              pathlib.Path('dist/linux/stage-x86_64/ohf-gui'),
+              pathlib.Path('dist/linux/stage-x86_64/ohf-tui'),
+              pathlib.Path('dist/linux/stage-x86_64/ohf-modemd'),
+              pathlib.Path('native/target/release/libohf.so'),
+          ]
+          for p in bins:
               out = subprocess.check_output(['objdump', '-T', str(p)], text=True)
               vers = {tuple(map(int, m)) for m in re.findall(r'GLIBC_(\d+)\.(\d+)', out)}
               max_v = max(vers) if vers else (0, 0)
-              print(f'{name}: max GLIBC = {max_v[0]}.{max_v[1]}')
-              assert max_v <= (2, 35), f'{name} requires GLIBC_{max_v[0]}.{max_v[1]} > 2.35'
+              print(f'{p.name}: max GLIBC = {max_v[0]}.{max_v[1]}')
+              assert max_v <= (2, 35), f'{p.name} requires GLIBC_{max_v[0]}.{max_v[1]} > 2.35'
           "
           APPIMAGE="$(ls dist/linux/release/Open-HF-2800-*-x86_64.AppImage)"
           test -x "$APPIMAGE"
@@ -297,6 +324,7 @@ jobs:
             dist/linux/release/open-hf-2800-*-linux-x86_64.tar.gz
             dist/linux/release/open-hf-2800-*-linux-x86_64.deb
             dist/linux/release/Open-HF-2800-*-x86_64.AppImage
+            dist/linux/release/open-hf-2800-*-sdk-linux-x86_64.tar.gz
             dist/linux/release/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
@@ -487,6 +515,15 @@ jobs:
             --deb \
             --smoke-test
 
+      - name: Build & smoke-test Linux ARM64 C ABI SDK (libohf.so + ohf.h)
+        run: |
+          python3 packaging/sdk/build_sdk.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --target linux-arm64 \
+            --out-dir dist/linux/release \
+            --append-checksums dist/linux/release/SHA256SUMS-linux-arm64.txt \
+            --smoke-test
+
       - name: Install built ARM64 .deb and verify /usr/bin/ohf-modemd
         run: |
           set -euo pipefail
@@ -511,6 +548,7 @@ jobs:
           path: |
             dist/linux/release/open-hf-2800-*-linux-arm64.tar.gz
             dist/linux/release/open-hf-2800-*-linux-arm64.deb
+            dist/linux/release/open-hf-2800-*-sdk-linux-arm64.tar.gz
             dist/linux/release/SHA256SUMS-linux-arm64.txt
           if-no-files-found: error
 
@@ -568,6 +606,15 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --smoke-test
 
+      - name: Build & smoke-test macOS ARM64 C ABI SDK (libohf.dylib + ohf.h)
+        run: |
+          python3 packaging/sdk/build_sdk.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --target macos-arm64 \
+            --out-dir dist/macos/release \
+            --append-checksums dist/macos/release/SHA256SUMS-macos-arm64.txt \
+            --smoke-test
+
       - name: Upload macOS ARM64 artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -575,6 +622,7 @@ jobs:
           path: |
             dist/macos/release/open-hf-2800-*-macos-arm64.dmg
             dist/macos/release/open-hf-2800-*-macos-arm64.tar.gz
+            dist/macos/release/open-hf-2800-*-sdk-macos-arm64.tar.gz
             dist/macos/release/SHA256SUMS-macos-arm64.txt
           if-no-files-found: error
 
@@ -641,6 +689,7 @@ jobs:
           | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, and \`ohf-modemd\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
           | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
           | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\` and \`ohf-modemd\`. |
+          | **C ABI SDK (\`libohf\` + \`ohf.h\`)** | \`open-hf-2800-${VER}-sdk-windows-x64.zip\`<br>\`open-hf-2800-${VER}-sdk-linux-x86_64.tar.gz\`<br>\`open-hf-2800-${VER}-sdk-linux-arm64.tar.gz\`<br>\`open-hf-2800-${VER}-sdk-macos-arm64.tar.gz\` | Shared & static \`libohf\`, \`include/ohf.h\`, \`ohf.pc\`, and C99 example for third-party embedding (PHY + Detector/BUSY + full L2 ARQ engine). |
 
           ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
           \`\`\`text

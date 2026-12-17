@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Cross-platform 48 kHz audio, fix11 BUSY detector, streaming ZC RX, universal CAT/PTT & TOT watchdog"
 
+[features]
+default = ["hardware"]
+hardware = ["dep:cpal", "dep:serialport", "dep:alsa", "dep:libc"]
+
 [dependencies]
 ohf-proto.workspace = true
 ohf-phy.workspace = true
@@ -15,9 +19,9 @@ rustfft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-cpal.workspace = true
-serialport.workspace = true
+cpal = { workspace = true, optional = true }
+serialport = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-alsa = "0.9"
-libc = "0.2"
+alsa = { version = "0.9", optional = true }
+libc = { version = "0.2", optional = true }

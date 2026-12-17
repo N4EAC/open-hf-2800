@@ -15,7 +15,7 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
 | **Phase 1B** | Complete sim matrix: `OTFS` Delay-Doppler receiver (NVIS/Auroral), kurtosis-gated adaptive QRN blanker, `2×2 Dual-Pol HF MIMO` | **Done** | `sim/open_hf_sim/waveforms/otfs.py`, `mimo_sc_fde.py`, `sim/results/fig5`–`6` |
 | **Phase 2** | Bench RF loopback toolchain: async ZC/chirp preamble sync, CFO/SRO tracking, 1.5 kHz USB-DATA WAV/IQ TX-RX CLI, real rig dummy-load tests | **Verified (IC-7300 → IC-705 G0–G7 10.5 kbps PASS)** | `bench/ohf_bench.py`, `bench/ic7300_tx.py`, `bench/open_hf_bench/` |
 | **Phase 3** | Live on-air prototype: cross-platform audio/PTT daemon (`sounddevice`/PipeWire + `flrig`/`rigctld`/CI-V/RTS), Type-II IR-HARQ + ACM, § 97.119 ID, L2 Link API, Profile 1 & Operator Guide | **Live Two-Rig RF Verified (IC-7300 ↔ IC-705 G6 9 kbps)** | `pyproject.toml`, `modem/`, `docs/08-operator-setup-guide.md` |
-| **Phase 4** | **Compiled Native Core, GUI/TUI Clients, Auto-Updater, Benchmark Scorecard & Packaging:** Rust core (`ohf-phy`, `ohf-l2`, `ohf-rig`, `ohf-modemd`), `ohf-bench`/`ohf-scorecard`, native GUI (`ohf-gui`) & TUI (`ohf-tui`), cross-platform one-click auto-updater, headless `systemd` service, and 5-target cross-platform releases | **In Progress (`v0.5.0`–`v0.5.3` Done; Embedding/SIMD Next)** | `native/crates/ohf-*`, `packaging/`, `.github/workflows/release.yml` |
+| **Phase 4** | **Compiled Native Core, GUI/TUI Clients, Auto-Updater, Benchmark Scorecard, SIMD & C ABI SDK:** Rust core (`ohf-phy`, `ohf-l2`, `ohf-rig`, `ohf-modemd`, `ohf-ffi`), `ohf-bench`/`ohf-scorecard`, native GUI (`ohf-gui`) & TUI (`ohf-tui`), cross-platform one-click auto-updater, headless `systemd` service, and 5-target cross-platform releases | **Done (`v0.5.0`–`v0.5.4`)** | `native/crates/ohf-*`, `packaging/`, `.github/workflows/release.yml` |
 | **Phase 5** | Public wire spec (RFC), Profile 2 (`ohf-ipd` Split-TCP PEP + ROHC/SCHC + Part 97 firewall), Profile 3 (Cleartext DTN / BPv7), WSPR-class deep-SNR beacons + APRS/telemetry gateway, adaptive ML (ACM, busy, best band), BBS-style games & on-air OTFS / 2×2 MIMO | **Planned** | RFC spec, `ohf-ipd`, DTN CL, gateways, ML, BBS apps, SDR frontier modes |
 
 ---
@@ -100,7 +100,9 @@ This document consolidates the physical-layer, simulation, RF bench validation, 
   - Opt-in native **PSKReporter IPFIX** receiver spotting (`OHF2800` / `OHF500`) in `ohf-modemd` with JSONL lifecycle logging and Setup running-modem mismatch warnings (`ohf-gui` & `ohf-tui`).
   - Reliable, idempotent **file-transfer abort** (TX & RX without dropping the QSO) gated by the zero-overhead `FLAG_STREAM_ABORT_CAP` handshake bit, with red **Abort** buttons in `ohf-gui` and `/fileabort` in `ohf-tui`.
   - RF frequency stamps on TX/RX messages in Chat & Rapid QSO feeds, editable Rapid QSO CQ message (`CQ DE {CALL} {GRID}` default), rugged `N1` narrow CQ default, debiased narrow UW CIR estimation, and slot-aware connected busy / bounded EOT teardown (#62).
-- [ ] **`v0.5.x` — Embedding & Performance:** C ABI shared library for third-party embedding and targeted SIMD optimization pass after field soak.
+- [x] **`v0.5.4` — Embedding & Performance (Phase 4 Complete):**
+  - Runtime-dispatched SIMD optimization pass (`x86_64` AVX2+FMA, `aarch64` NEON, portable scalar fallback) in `ohf-phy` and `ohf-rig`: `Z=24` QC-LDPC NMS block decoder (10–20× speedup), SoA SIMD max-log APSK demapper & Kronecker-factorized soft symbols (4–9×), SIMD preamble/FIR/TV-MMSE kernels, and exact rational polyphase `SincResampler` (~82× speedup on 44.1 kHz ↔ 48 kHz audio).
+  - Pure C99/C++11 shared & static C ABI library (`ohf-ffi`: `libohf` + `ohf.h`, `docs/20-c-abi-embedding.md`) exposing L1 PHY, streaming detector & `fix11` BUSY, and the full callback-driven Layer 2 ARQ/IR-HARQ/ACM engine with panic-safe FFI boundaries and cross-platform SDK release archives.
 
 ---
 

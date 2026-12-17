@@ -212,6 +212,42 @@ jobs:
         working-directory: native
         run: cargo build --release --locked -p ohf-gui -p ohf-modemd
 
+      # Built in its own invocation so ohf-rig's `hardware` feature is NOT unified in: this is the
+      # exact configuration build_sdk.py ships (no cpal/ALSA/serialport in libohf).
+      - name: Build release libohf (ohf-ffi, shipped feature set) and verify no ALSA dependency
+        working-directory: native
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p ohf-ffi
+          readelf -d target/release/libohf.so | tee /tmp/ohf_needed.txt
+          if grep -q 'libasound' /tmp/ohf_needed.txt; then
+            echo "libohf.so must not depend on libasound (ohf-rig hardware feature leaked in)"; exit 1
+          fi
+          cargo rustc --color never --release --locked -p ohf-ffi --lib --crate-type staticlib \
+            -- --print native-static-libs 2>&1 | tee /tmp/ohf_static_libs.txt
+          grep -o 'native-static-libs: .*' /tmp/ohf_static_libs.txt | sed 's/native-static-libs: //' \
+            > /tmp/ohf_static_libs.flags
+          test -s /tmp/ohf_static_libs.flags
+
+      - name: Compile and run C99 (shared + static) & C++17 C ABI smoke tests
+        run: |
+          set -euo pipefail
+          cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/examples/c_smoke.c \
+            -Lnative/target/release -Wl,-rpath,native/target/release -lohf \
+            -o /tmp/ohf_c_smoke_dyn
+          /tmp/ohf_c_smoke_dyn
+          cc -std=c99 -D_POSIX_C_SOURCE=200809L -pthread -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/examples/c_smoke.c \
+            native/target/release/libohf.a $(cat /tmp/ohf_static_libs.flags) \
+            -o /tmp/ohf_c_smoke_static
+          /tmp/ohf_c_smoke_static
+          c++ -std=c++17 -x c++ -fsyntax-only -Wall -Wextra -Werror \
+            -Inative/crates/ohf-ffi/include \
+            native/crates/ohf-ffi/include/ohf.h
+
       - name: Run native ohf-modemd CPU & RAM resource-budget check
         run: python3 modem/tests/test_resource_budget.py --mode daemon --daemon-exe native/target/release/ohf-modemd
 
