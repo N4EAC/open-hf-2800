@@ -23,8 +23,17 @@ for _p in (_ROOT / "sim", _ROOT / "bench", _ROOT / "modem"):
 
 from open_hf_l2.api_server import MAX_API_LINE_BYTES, L2ApiServer, _req_bool, _req_float, _req_uint
 from open_hf_l2.link_engine import OpenHFLinkEngine
-from open_hf_l2.rig_io import SimHFChannelHub, SimRigBackend
+from open_hf_l2.rig_io import HFChannelConditions, SimHFChannelHub, SimRigBackend
 from open_hf_l2.winlink_shim import MAX_TNC_CTRL_LINE_BYTES, WinlinkTncShim
+
+
+def _wait_until(pred, timeout_sec: float = 15.0, step: float = 0.03) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return False
 
 
 def _make_api() -> tuple[L2ApiServer, OpenHFLinkEngine]:
@@ -434,6 +443,431 @@ def test_set_narrow_slots_live_and_strict_validation() -> None:
     print("[PASS] SET_NARROW_SLOTS live switching and strict validation")
 
 
+def test_stream_abort_api_file_receiver_and_qso_default_profile() -> None:
+    import tempfile
+    import threading
+    from pathlib import Path
+    from open_hf_l2.file_transfer import AutoFileReceiver, pack_file_stream_payload
+    from open_hf_l2.qso_cli import QsoSessionState
+
+    # 1. AutoFileReceiver.abort() clears partial transfer and allows a subsequent file
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        evs: list[dict] = []
+        rx = AutoFileReceiver(tmp / "inbox", on_event=evs.append)
+        assert rx.abort("none", peer="K5PO") is None
+        src1 = tmp / "abort_me.bin"
+        src1.write_bytes(b"X" * 2048)
+        framed, _ = pack_file_stream_payload(src1)
+        done = rx.feed_chunk(0, framed[: len(framed) // 2], fin=False, peer="K5PO")
+        assert done is None and evs and evs[0]["phase"] == "start"
+        assert rx.partial_bytes > 0
+        ab = rx.abort("Aborted by operator", peer="K5PO")
+        assert ab is not None and ab["phase"] == "aborted" and ab["name"] == "abort_me.bin"
+        assert rx.partial_bytes == 0
+        assert rx.abort("twice", peer="K5PO") is None
+
+        src2 = tmp / "clean.txt"
+        src2.write_bytes(b"ok after abort")
+        framed2, _ = pack_file_stream_payload(src2)
+        done2 = rx.feed_chunk(0, framed2, fin=True, peer="K5PO")
+        assert done2 is not None and done2["sha_ok"] is True
+
+    # 2. STREAM_ABORT API strict validation + engine abort_stream behavior
+    srv, eng = _make_api()
+    assert _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": "2"})["ok"] is False
+    assert _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": 2, "side": "both"})["ok"] is False
+    r_idle = _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": 2, "side": "tx"})
+    assert r_idle["ok"] is True and r_idle["aborted"] is False
+
+    # 3. QsoSessionState defaults to casual profile ("CQ DE <CALL> <GRID>"), not POTA
+    qso = QsoSessionState(my_call="NT7S", my_grid="CN85kc")
+    assert qso.profile == "casual"
+    _sid, _raw, txt = qso.build_cq_payload()
+    assert txt == "CQ DE NT7S CN85kc", txt
+    print("[PASS] STREAM_ABORT API, AutoFileReceiver.abort(), and QsoSessionState casual CQ default")
+
+
+
+def test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81() -> None:
+    """PR #81 review: mirrors Rust `stream_abort_gates_on_peer_cap_carries_epoch_and_strips_mixed_burst_pr81`
+    and `file_after_tx_abort_is_delivered_whatever_the_epoch_history_pr81`."""
+    import tempfile
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.file_transfer import pack_file_stream_payload
+    from open_hf_l2.frames import FrameType, L2Frame, SubFrame
+    from open_hf_l2.link_engine import CAP_STREAM_ABORT, SubframeState
+
+    # 1. Capability gate, epoch in the abort frame, mixed DATA_BURST stripping (no radio needed)
+    eng = OpenHFLinkEngine("NT7S", SimRigBackend(SimHFChannelHub(), "NT7S"), cw_id_enabled=False)
+    # The capability is advertised by a CONNECT / CONN_ACK header bit (see the 4c5287a test).
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5PO")
+        eng.session_id = 0x1234
+        eng.peer_capabilities = ["chat", "file", "qso"]
+    try:
+        eng.abort_stream(2, "tx")
+        raise AssertionError("abort toward an older peer must be refused")
+    except RuntimeError as exc:
+        assert "older version" in str(exc)
+    assert not eng._pending_control_tx
+
+    def sub(sid: int, off: int) -> SubframeState:
+        return SubframeState(stream_id=sid, stream_offset=off, raw_data=bytes([sid]) * 8, was_fin=False, urgent=sid == 1, epoch=0)
+
+    with eng._lock:
+        eng.peer_capabilities.append(CAP_STREAM_ABORT)
+        wire_subs = [SubFrame(stream_id=1, flags=0, stream_offset=0, payload=b"\x01" * 8), SubFrame(stream_id=2, flags=0, stream_offset=4096, payload=b"\x02" * 8)]
+        burst = L2Frame(ftype=FrameType.DATA_BURST, src=eng._session_local_addr(), dst=eng.peer_addr, seq=9, stream_id=1, subframes=wire_subs)
+        eng._set_in_flight(burst, "G4", subframes=[sub(1, 0), sub(2, 4096)])
+        eng._retry_subframes = [sub(2, 8192), sub(1, 8)]
+    assert eng.abort_stream(2, "tx") is True
+    with eng._lock:
+        assert eng._in_flight is None, "burst carrying aborted file data must not be retransmitted"
+        assert [(sf.stream_id, sf.stream_offset) for sf in eng._retry_subframes] == [(1, 0), (1, 8)]
+        ctl = eng._pending_control_tx[-1].frame
+        assert ctl.ftype == FrameType.STREAM_RESUME
+        assert ctl.meta["epoch"] == eng._streams[2].tx_epoch & 1
+        st = eng.open_stream(2)
+        st.rx_epoch, st.rx_closed, st.rx_offset = 1, False, 4096
+    assert eng.abort_stream(2, "rx") is True
+    with eng._lock:
+        assert eng._streams[2].rx_closed and eng._streams[2].rx_epoch == 1
+        assert eng._pending_control_tx[-1].frame.meta["epoch"] == 0
+
+    # 2. Two stations: the file after an abort-before-data / a double abort is still delivered
+    hub = SimHFChannelHub(HFChannelConditions(channel_name="awgn", snr_db=22.0), seed=81)
+    eng_a = OpenHFLinkEngine("NT7S-1", hub.register("NT7S-1"), initial_gear="G6", cw_id_enabled=False)
+    eng_b = OpenHFLinkEngine("K5PO", hub.register("K5PO"), initial_gear="G6", cw_id_enabled=False)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        inbox_b = tdp / "inbox_b"
+        api_b = L2ApiServer(eng_b, port=0, rx_dir=inbox_b)
+        peer_aborts: list[str] = []
+        prev_cb = eng_b.on_stream_abort
+
+        def _count(sid: int, side: str, by: str) -> None:
+            if prev_cb is not None:
+                prev_cb(sid, side, by)
+            if sid == 2 and by == "peer":
+                peer_aborts.append(side)
+
+        eng_b.on_stream_abort = _count
+        api_b.start()
+        eng_a.start()
+        eng_b.start()
+
+        def send(name: str, body: bytes) -> None:
+            fp = tdp / name
+            fp.write_bytes(body)
+            framed, _ = pack_file_stream_payload(fp)
+            eng_a.send_stream_data(2, framed, fin=True, compressible=False)
+
+        def delivered(name: str, body: bytes) -> bool:
+            p = inbox_b / name
+            return _wait_until(lambda: p.exists() and p.read_bytes() == body, timeout_sec=20.0)
+
+        try:
+            eng_a.connect("K5PO", initial_gear="G6")
+            assert _wait_until(lambda: eng_a.state == "CONNECTED" and eng_b.state == "CONNECTED", timeout_sec=10.0)
+            send("one.txt", b"first file")
+            assert delivered("one.txt", b"first file")
+            assert _wait_until(lambda: eng_a.is_tx_idle(), timeout_sec=10.0)
+
+            # (a) file 2 queued on the next epoch and aborted before a byte leaves A
+            eng_a.set_tx_hold(True)
+            send("two.txt", b"\x22" * 3000)
+            eng_a.abort_stream(2, "tx")
+            eng_a.set_tx_hold(False)
+            assert _wait_until(lambda: len(peer_aborts) >= 1, timeout_sec=10.0)
+            send("three.txt", b"third file after an abort before any data")
+            assert delivered("three.txt", b"third file after an abort before any data"), "file after abort-before-data dropped"
+            assert _wait_until(lambda: eng_a.is_tx_idle(), timeout_sec=10.0)
+
+            # (b) two aborts in a row with nothing queued (A stops re-sending once they are SACKed)
+            eng_a.abort_stream(2, "tx")
+            eng_a.abort_stream(2, "tx")
+            assert _wait_until(lambda: len(peer_aborts) >= 3, timeout_sec=10.0)
+            assert _wait_until(lambda: not eng_a._unacked_aborts, timeout_sec=15.0), "aborts never SACKed"
+            send("four.txt", b"fourth file after a double abort")
+            assert delivered("four.txt", b"fourth file after a double abort"), "file after a double abort dropped"
+            assert not (inbox_b / "two.txt").exists()
+        finally:
+            eng_a.stop()
+            eng_b.stop()
+            api_b.stop()
+    print("[PASS] STREAM_ABORT cap gate, epoch handoff, mixed-burst strip, and next file after abort")
+
+
+def test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81() -> None:
+    """PR #81 independent-review regression tests (Findings #1, #2, #5, #7) in Python."""
+    import tempfile
+    import threading
+    from pathlib import Path
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.file_transfer import AutoFileReceiver, pack_file_stream_payload
+    from open_hf_l2.frames import FrameType, L2Frame
+    from open_hf_l2.link_engine import CAP_STREAM_ABORT
+    from open_hf_l2.phy_bridge import HARQRxResult
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    # Finding #1a & #1b: no double tx_epoch flip when tx_closed=True & tx_buf empty,
+    # RX abort leaves local TX untouched, and Stream #1 preserves urgent=True.
+    eng = OpenHFLinkEngine("NT7S", SimRigBackend(SimHFChannelHub(), "NT7S"), cw_id_enabled=False)
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("K5PO")
+        eng.session_id = 0x5678
+        eng.peer_capabilities = ["chat", "file", CAP_STREAM_ABORT]
+        st2 = eng.open_stream(2, name="file", compressible=False, urgent=False)
+        st2.tx_offset = 512
+        st2.tx_acked_offset = 0
+        st2.tx_closed = True
+        st2.tx_epoch = 0
+        assert len(st2.tx_buf) == 0
+        f = L2Frame(
+            ftype=FrameType.DATA,
+            src=eng._session_local_addr(),
+            dst=eng.peer_addr,
+            seq=10,
+            stream_id=2,
+            session_id=0x5678,
+            flags=0,
+            payload=b"\xaa" * 64,
+        )
+        eng._set_in_flight(f, "G4")
+        eng.open_stream(1, name="chat", compressible=True, urgent=True)
+
+    assert eng.abort_stream(2, "tx") is True
+    with eng._lock:
+        assert eng._streams[2].tx_epoch == 1, "must flip 0->1 once, not double-flip to 0"
+        assert eng._streams[2].compressible is False
+        assert eng._pending_control_tx[-1].frame.meta["epoch"] == 1
+        st2 = eng._streams[2]
+        st2.tx_offset, st2.tx_closed, st2.tx_epoch = 256, True, 1
+        st2.rx_epoch, st2.rx_offset, st2.rx_closed = 0, 1024, False
+        eng._pending_control_tx.clear()
+
+    assert eng.abort_stream(2, "rx") is True
+    with eng._lock:
+        st2 = eng._streams[2]
+        assert st2.tx_offset == 256 and st2.tx_closed is True and st2.tx_epoch == 1
+        assert st2.rx_closed is True and st2.rx_aborted is True and st2.rx_epoch == 0
+    eng.abort_stream(1, "tx")
+    assert eng._streams[1].urgent is True
+
+    # Finding #2: lost initial RX-abort frame -> incoming DATA on aborted epoch re-emits STREAM_RESUME(abort)
+    with eng._lock:
+        eng._pending_control_tx.clear()
+    from open_hf_l2.frames import pack_l2_frame
+    from open_hf_l2.phy_bridge import HARQPhyModem
+
+    tx_phy = HARQPhyModem()
+    stale = L2Frame(
+        ftype=FrameType.DATA,
+        src=CallsignAddress.parse("K5PO"),
+        dst=CallsignAddress.parse("NT7S"),
+        seq=42,
+        stream_id=2,
+        stream_offset=1024,
+        session_id=0x5678,
+        flags=0,  # tx_epoch=0 (aborted!)
+        payload=b"\xbb" * 48,
+    )
+    bb = tx_phy.encode_harq_burst(pack_l2_frame(stale), "G4", "K5PO", 42, rv=0).baseband_iq
+    eng._handle_rx_packet(RxBurstPacket(samples=bb, fs_hz=48000, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+    with eng._lock:
+        assert len(eng._pending_control_tx) == 1
+        ctl = eng._pending_control_tx[0].frame
+        assert ctl.ftype == FrameType.STREAM_RESUME, f"expected STREAM_RESUME re-emit, got {ctl.ftype}"
+        assert ctl.meta.get("abort") is True and ctl.meta.get("side") == "rx" and ctl.meta.get("epoch") == 1
+
+    # Finding #7: offset-0 replacement in AutoFileReceiver emits "aborted" for replaced file
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        evs: list[dict] = []
+        rx = AutoFileReceiver(tdp / "inbox", on_event=evs.append)
+        f1 = tdp / "lost_abort.bin"
+        f1.write_bytes(b"Z" * 2048)
+        s1, _ = pack_file_stream_payload(f1)
+        rx.feed_chunk(0, s1[: len(s1) // 2], fin=False, peer="K5PO")
+        f2 = tdp / "replacement.txt"
+        f2.write_bytes(b"new file")
+        s2, _ = pack_file_stream_payload(f2)
+        done = rx.feed_chunk(0, s2, fin=True, peer="K5PO")
+        assert done is not None and done["sha_ok"] is True
+        assert any(e.get("phase") == "aborted" and e.get("name") == "lost_abort.bin" for e in evs), evs
+
+    # Finding #5: concurrent _on_stream_data + _on_stream_abort on L2ApiServer is lock-safe
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        api = L2ApiServer(eng, port=0, rx_dir=tdp / "inbox_conc")
+        src = tdp / "conc.bin"
+        src.write_bytes(b"C" * 4096)
+        framed, _ = pack_file_stream_payload(src)
+        errs: list[BaseException] = []
+
+        def _feeder() -> None:
+            try:
+                for _ in range(40):
+                    api._on_stream_data(2, 0, framed[:512], False)
+                    api._on_stream_data(2, 512, framed[512:], True)
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _aborter() -> None:
+            try:
+                for _ in range(40):
+                    api._on_stream_abort(2, "rx", "local")
+            except BaseException as exc:
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_feeder)
+        t2 = threading.Thread(target=_aborter)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errs, f"concurrent file_receiver race raised: {errs!r}"
+    print("[PASS] PR #81 independent-review regressions (no double flip, lost RX abort, offset-0 replace, thread safety)")
+
+
+
+def test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81() -> None:
+    """Review of 4c5287a. Mirrors Rust `abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81`."""
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame, make_flags, pack_l2_frame
+    from open_hf_l2.link_engine import CAP_STREAM_ABORT, FLAG_STREAM_ABORT_CAP, _peer_caps_with_flags
+    from open_hf_l2.phy_bridge import HARQPhyModem
+    from open_hf_l2.rig_io import RxBurstPacket
+
+    def k5po(ftype: FrameType, seq: int, stream_id: int = 2, **kw) -> L2Frame:
+        return L2Frame(
+            ftype=ftype, src=CallsignAddress.parse("K5PO"), dst=CallsignAddress.parse("NT7S"),
+            seq=seq, session_id=0x4242, stream_id=stream_id, **kw,
+        )
+
+    def inject(eng: OpenHFLinkEngine, f: L2Frame) -> None:
+        bb = HARQPhyModem().encode_harq_burst(pack_l2_frame(f), "G4", "K5PO", f.seq, rv=0).baseband_iq
+        eng._handle_rx_packet(RxBurstPacket(samples=bb, fs_hz=48000, timestamp=time.monotonic(), is_baseband=True, carrier_hz=1500.0))
+
+    def abort(seq: int, side: str, epoch: int) -> L2Frame:
+        return k5po(FrameType.STREAM_RESUME, seq, meta={"rx_offset": 0, "abort": True, "side": side, "epoch": epoch})
+
+    # Capability rides on a header bit, not an extra CONNECT string.
+    hello = k5po(FrameType.CONNECT, 1, stream_id=0)
+    assert CAP_STREAM_ABORT not in _peer_caps_with_flags(hello)
+    hello.flags |= FLAG_STREAM_ABORT_CAP
+    assert CAP_STREAM_ABORT in _peer_caps_with_flags(hello)
+
+    eng = OpenHFLinkEngine("NT7S", SimRigBackend(SimHFChannelHub(), "NT7S"), cw_id_enabled=False)
+    assert CAP_STREAM_ABORT not in eng.capabilities, "the string capability must not grow CONNECT"
+    aborts: list[tuple[str, str]] = []
+    eng.on_stream_abort = lambda _sid, side, by: aborts.append((side, by))
+
+    def connect() -> None:
+        with eng._lock:
+            eng.state = "CONNECTED"
+            eng.peer_addr = CallsignAddress.parse("K5PO")
+            eng.session_id = 0x4242
+            eng.peer_capabilities = [CAP_STREAM_ABORT]
+
+    connect()
+    # 1. RX abort, link drop + reconnect: reset clears rx_aborted; FIN clears a stale flag too.
+    with eng._lock:
+        eng.open_stream(2).rx_offset = 512
+    eng.abort_stream(2, "rx")
+    with eng._lock:
+        assert eng._streams[2].rx_aborted
+        eng._reset_session_state()
+        assert not eng._streams[2].rx_aborted, "session reset must clear rx_aborted"
+        assert not eng._unacked_aborts, "session reset must drop pending abort retries"
+        eng._streams[2].rx_aborted = True
+        eng._pending_control_tx.clear()
+    connect()
+    fin = k5po(FrameType.DATA, 300, flags=make_flags(fin=True), payload=b"whole file")
+    inject(eng, fin)
+    with eng._lock:
+        assert eng._streams[2].rx_closed and not eng._streams[2].rx_aborted, "FIN must clear rx_aborted"
+        eng._pending_control_tx.clear()
+    inject(eng, k5po(FrameType.DATA, 301, flags=make_flags(fin=True), payload=b"whole file"))
+    with eng._lock:
+        assert not any(p.frame.ftype == FrameType.STREAM_RESUME for p in eng._pending_control_tx), (
+            "a completed file must never be answered with an abort"
+        )
+
+    # 2. The peer's RX abort is applied once; a re-send (same seq, our SACK lost) must not wipe the
+    #    next file queued in between.
+    with eng._lock:
+        eng._streams[2].tx_buf = bytearray(b"aborted")
+    aborts.clear()
+    inject(eng, abort(310, "rx", 1))
+    assert len(aborts) == 1, "the first copy is applied"
+    with eng._lock:
+        s2 = eng._streams[2]
+        assert not s2.tx_buf
+        s2.tx_closed, s2.tx_buf = True, bytearray(b"next file")
+        eng._pending_control_tx.clear()
+    inject(eng, abort(310, "rx", 1))
+    with eng._lock:
+        assert len(eng._streams[2].tx_buf) == 9, "re-sent RX abort must not wipe the next file"
+        assert any(p.frame.ftype == FrameType.SACK for p in eng._pending_control_tx), "re-send still SACKed"
+    assert len(aborts) == 1, "re-sent abort must not reach the UI again"
+
+    # 3. A TX abort whose "next" epoch we already receive on resets nothing AND fires no callback.
+    aborts.clear()
+    with eng._lock:
+        s2 = eng._streams[2]
+        s2.rx_closed, s2.rx_aborted, s2.rx_epoch, s2.rx_offset = False, False, 1, 2048
+    inject(eng, abort(311, "tx", 1))
+    with eng._lock:
+        assert eng._streams[2].rx_offset == 2048 and not eng._streams[2].rx_closed
+    assert not aborts, "stale TX abort must not fire on_stream_abort while receiving the next file"
+
+    # 3b. Re-emitted RX abort reuses tracked seq, and receiving data on the new epoch clears retries.
+    eng.abort_stream(2, "rx")
+    with eng._lock:
+        rx_abort_seq = next(u.seq for u in eng._unacked_aborts if u.frame.stream_id == 2 and u.frame.meta.get("side") == "rx")
+        eng._pending_control_tx.clear()
+    inject(eng, k5po(FrameType.DATA, 314, flags=make_flags(tx_epoch=1), payload=b"late burst"))
+    with eng._lock:
+        reply = next(p.frame for p in eng._pending_control_tx if p.frame.ftype == FrameType.STREAM_RESUME)
+        assert reply.seq == rx_abort_seq, "re-emitted RX abort must reuse tracked seq"
+    inject(eng, k5po(FrameType.DATA, 315, flags=make_flags(tx_epoch=0), payload=b"next epoch"))
+    with eng._lock:
+        assert not eng._unacked_aborts, "data on new epoch clears pending RX abort retries"
+
+    # 4. Our TX abort is re-sent until SACKed; a stale RX abort meanwhile re-sends ours instead of wiping.
+    eng.abort_stream(2, "tx")
+    with eng._lock:
+        seq = eng._unacked_aborts[-1].seq
+        eng._pending_control_tx.clear()
+        eng._streams[2].tx_buf = bytearray(b"queued after abort")
+    eng._service_abort_retries(1000.0)
+    eng._service_abort_retries(1009.0)
+    with eng._lock:
+        assert any(p.frame.seq == seq for p in eng._pending_control_tx), "lost abort is re-sent"
+        eng._pending_control_tx.clear()
+        next_tx = eng._streams[2].tx_epoch & 1
+    inject(eng, abort(312, "rx", next_tx ^ 1))
+    with eng._lock:
+        assert len(eng._streams[2].tx_buf) == 18, "stale RX abort must not wipe the queued file"
+        assert any(p.frame.seq == seq for p in eng._pending_control_tx), "our abort is re-sent at once"
+    inject(eng, k5po(FrameType.SACK, 313, stream_id=0, meta={"ack_seq": seq, "ok": True}))
+    with eng._lock:
+        assert not eng._unacked_aborts, "SACK stops the retries"
+        s2 = eng._streams[2]
+        s2.tx_buf.clear()
+        s2.tx_closed = False
+        epoch_before = s2.tx_epoch & 1
+    # 5. A repeat abort with nothing sent since keeps the epoch, so it duplicates the first one.
+    eng.abort_stream(2, "tx")
+    with eng._lock:
+        assert eng._streams[2].tx_epoch & 1 == epoch_before, "idle repeat abort must not flip the epoch"
+        assert eng._unacked_aborts[-1].frame.meta["epoch"] == epoch_before
+    print("[PASS] rx_aborted cleared on reset/FIN, duplicate aborts ignored, lost aborts retried")
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -444,4 +878,8 @@ if __name__ == "__main__":
     test_ssid_peer_receives_harq_nack_on_crc_fail()
     test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear()
     test_set_narrow_slots_live_and_strict_validation()
+    test_stream_abort_api_file_receiver_and_qso_default_profile()
+    test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81()
+    test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
+    test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
     print("[PASS] All M3 review hardening tests passed!")

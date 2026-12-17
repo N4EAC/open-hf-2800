@@ -1047,6 +1047,7 @@ mod tests {
             qsy_advisory: None,
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
+            pskreporter_active: None,
         });
         st
     }

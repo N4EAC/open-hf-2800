@@ -401,6 +401,9 @@ pub struct TuiApp {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub status_banner: Option<(String, bool)>,
+    /// Snapshot of `AppState.last_notice_seq` when `status_banner` was last set; newer async
+    /// daemon notices (e.g. a rejected `STREAM_ABORT`) supersede the local banner.
+    pub status_banner_notice_seq: u64,
     pub active_slot_idx: usize,
     pub heard_selected: usize,
     pub tx_pending_selected: usize,
@@ -431,6 +434,7 @@ impl TuiApp {
             history: Vec::new(),
             history_idx: None,
             status_banner: None,
+            status_banner_notice_seq: 0,
             active_slot_idx: 2, // 1500 Hz wide center
             heard_selected: 0,
             tx_pending_selected: 0,
@@ -452,6 +456,7 @@ impl TuiApp {
 
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+        self.status_banner_notice_seq = self.ctrl.state.lock().unwrap().last_notice_seq;
     }
 
     /// Process a single terminal keyboard event. Returns `true` if UI should redraw.
@@ -580,10 +585,10 @@ impl TuiApp {
                             self.history.remove(0);
                         }
                     }
-                    let outcome = execute_input_line(trimmed, &self.ctrl, self.active_slot_hz());
+                    let (outcome, seq_before) = self.run_command(trimmed);
                     match outcome {
-                        CommandOutcome::Notice(m) => self.set_notice(m, false),
-                        CommandOutcome::Error(e) => self.set_notice(e, true),
+                        CommandOutcome::Notice(m) => self.set_command_notice(m, false, seq_before),
+                        CommandOutcome::Error(e) => self.set_command_notice(e, true, seq_before),
                         CommandOutcome::SwitchTab(idx) => {
                             self.active_tab = TuiTab::from_index(idx);
                             self.input_mode = InputMode::Normal;
@@ -832,15 +837,15 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('c') => {
-                let outcome = execute_input_line("/cq", &self.ctrl, self.active_slot_hz());
-                self.show_outcome(outcome);
+                let (outcome, seq_before) = self.run_command("/cq");
+                self.show_outcome(outcome, seq_before);
                 true
             }
             KeyCode::Char('a') => {
                 let active = self.ctrl.state.lock().unwrap().auto_cq.active;
                 let cmd = if active { "/autocq stop" } else { "/autocq start" };
-                let outcome = execute_input_line(cmd, &self.ctrl, self.active_slot_hz());
-                self.show_outcome(outcome);
+                let (outcome, seq_before) = self.run_command(cmd);
+                self.show_outcome(outcome, seq_before);
                 true
             }
             KeyCode::Char('l') => {
@@ -1371,10 +1376,24 @@ impl TuiApp {
     }
 
     /// Show a command outcome in the notice bar (errors included).
-    fn show_outcome(&mut self, outcome: CommandOutcome) {
+    /// Run a command line, also returning `last_notice_seq` from *before* it was dispatched, so a
+    /// notice the command or the daemon raises meanwhile (e.g. "Cannot send file", a rejected
+    /// STREAM_ABORT) is newer than the command's own banner and wins.
+    pub(crate) fn run_command(&mut self, line: &str) -> (CommandOutcome, u64) {
+        let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
+        (execute_input_line(line, &self.ctrl, self.active_slot_hz()), seq_before)
+    }
+
+    /// Show a command's banner while letting notices raised since `seq_before` supersede it.
+    fn set_command_notice(&mut self, msg: impl Into<String>, is_error: bool, seq_before: u64) {
+        self.status_banner = Some((msg.into(), is_error));
+        self.status_banner_notice_seq = seq_before;
+    }
+
+    pub(crate) fn show_outcome(&mut self, outcome: CommandOutcome, seq_before: u64) {
         match outcome {
-            CommandOutcome::Notice(m) => self.set_notice(m, false),
-            CommandOutcome::Error(e) => self.set_notice(e, true),
+            CommandOutcome::Notice(m) => self.set_command_notice(m, false, seq_before),
+            CommandOutcome::Error(e) => self.set_command_notice(e, true, seq_before),
             _ => {}
         }
     }

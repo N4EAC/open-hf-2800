@@ -43,7 +43,7 @@ pub use engine::{
     build_calibration_waveform, busy_band_key, busy_sensitivity_settings, BeaconConfig,
     BeaconRxInfo, BusySensitivitySettings, DgramAckInfo, DgramRxMeta, EngineCallbacks,
     EngineConfig, EngineError, HeardStation, LinkState, OpenHFLinkEngine, QsyProposeError,
-    StreamState, TalkgroupRxEvent,
+    StreamState, TalkgroupRxEvent, CAP_STREAM_ABORT,
 };
 pub use mac::{
     estimate_burst_airtime_sec, nav_reservation_for_overheard, normalize_talkgroup,

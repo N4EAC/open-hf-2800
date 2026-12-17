@@ -146,6 +146,43 @@ class AutoFileReceiver:
         """True if the partial file on disk came from `peer`. An unknown sender is never resumed."""
         return self.partial_bytes > 0 and peer is not None and self.partial_peer == peer
 
+    def abort(self, reason: str = "Aborted by operator", peer: str | None = None) -> dict[str, Any] | None:
+        """Abort any in-progress incoming file transfer, discarding buffered bytes and `.part` files."""
+        had_active = self._hdr is not None or len(self._buf) > 0 or self._announced_start
+        if self._hdr is not None:
+            name, size, sha, hdr_len = self._hdr
+            safe_name = Path(name).name or "received_file.bin"
+            body_rx = min(size, max(0, len(self._buf) - hdr_len))
+            pct = round(100.0 * body_rx / max(1, size), 1)
+        else:
+            safe_name = "incoming"
+            size = None
+            sha = None
+            body_rx = len(self._buf)
+            pct = None
+        eff_peer = peer or self.partial_peer
+        self._buf.clear()
+        self._hdr = None
+        self._announced_start = False
+        self._rejected = False
+        self._set_partial_peer(None)
+        self.part_path.unlink(missing_ok=True)
+        if not had_active:
+            return None
+        ev: dict[str, Any] = {
+            "event": "FILE_RX",
+            "phase": "aborted",
+            "name": safe_name,
+            "size": size,
+            "sha256": sha,
+            "bytes_rx": body_rx,
+            "pct": pct,
+            "peer": eff_peer,
+            "error": reason,
+        }
+        self._emit(ev)
+        return ev
+
     def _set_partial_peer(self, peer: str | None) -> None:
         if peer == self.partial_peer:
             return
@@ -196,13 +233,10 @@ class AutoFileReceiver:
         peer: str | None = None,
     ) -> dict[str, Any] | None:
         """Feed an in-order Stream #2 chunk; returns completion record when `fin=True`."""
-        # If a brand-new transfer starts at offset 0 while stale partial bytes existed, start fresh cleanly
-        if offset == 0 and len(self._buf) > 0:
-            self._buf.clear()
-            self._hdr = None
-            self._announced_start = False
-            self._set_partial_peer(None)
-            self.part_path.unlink(missing_ok=True)
+        # If a brand-new transfer starts at offset 0 while stale partial bytes existed (e.g. a lost
+        # peer TX-abort frame), emit an aborted event for the replaced transfer before starting fresh.
+        if offset == 0 and (len(self._buf) > 0 or self._hdr is not None or self._announced_start):
+            self.abort("Replaced by new transfer", peer=peer)
         if offset == 0:
             self._rejected = False
         if self._rejected:

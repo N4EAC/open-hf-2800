@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use chrono::Utc;
 use ohf_app::{
-    summarize_channel_health, AppState, ConnectionState, FeatureSupport, FrontendParity,
-    HealthLevel, TransferDir, UiFeature, UpdateState, CURRENT_VERSION,
+    format_rf_freq_mhz, summarize_channel_health, AppState, ConnectionState, FeatureSupport,
+    FrontendParity, HealthLevel, TransferDir, UiFeature, UpdateState, CURRENT_VERSION,
 };
 use ohf_proto::{AdvisoryKind, LinkStatus};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -372,6 +372,12 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 format!("[{ts}] "),
                 Style::default().fg(Color::DarkGray),
             )];
+            if let Some(freq_s) = format_rf_freq_mhz(msg.rf_freq_hz) {
+                spans.push(Span::styled(
+                    format!("{freq_s} "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             let from_style = if msg.is_system {
                 Style::default().fg(Color::Yellow)
             } else if msg.is_local {
@@ -473,7 +479,7 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
             .collect();
         let files_widget = List::new(items).block(
             Block::default()
-                .title(" File Transfers (/file <path>) ")
+                .title(" File Transfers (/file <path>, /fileabort [tx|rx]) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Blue)),
         );
@@ -583,9 +589,12 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
                 } else {
                     Style::default()
                 };
+                let rf_prefix = format_rf_freq_mhz(q.rf_freq_hz)
+                    .map(|f| format!("{f} "))
+                    .unwrap_or_default();
                 ListItem::new(Line::from(Span::styled(
                     format!(
-                        "{} {:.0}Hz {} {}->{}: {}",
+                        "{} {rf_prefix}{:.0}Hz {} {}->{}: {}",
                         q.utc.format("%H:%M"),
                         q.carrier_hz,
                         snr,
@@ -847,7 +856,13 @@ fn render_queue_and_logs(
 }
 
 fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
-    let psk_warnings = st.config.pskreporter_setup_warnings();
+    let mut psk_warnings = st.config.pskreporter_setup_warnings();
+    let running_psk = matches!(st.conn_state, ConnectionState::Connected { .. })
+        .then(|| st.link_status.as_ref().and_then(|ls| ls.pskreporter_active))
+        .flatten();
+    if let Some(warning) = st.config.pskreporter_running_mismatch_warning(running_psk) {
+        psk_warnings.push(warning);
+    }
     let bottom_h = if psk_warnings.is_empty() {
         4
     } else {
@@ -1216,8 +1231,8 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  /connect <CALL> [GEAR] [HZ]   /disconnect"),
-        Line::from("  /file <PATH>                  /abort"),
-        Line::from("  /cq [MSG]                     /autocq start|stop"),
+        Line::from("  /file <PATH>                  /fileabort [tx|rx]   /abort"),
+        Line::from("  /cq [MSG]   /cqmsg [TEXT]     /autocq start|stop"),
         Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
         Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
         Line::from("  /qsy <14.145|40m|+5|-3>       /narrow on|off   /beacon   /id"),
@@ -1329,8 +1344,21 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         frame.set_cursor_position((cur_x, rows[0].y + 1));
     }
 
-    // Bottom notice / safety bar
-    let status_line = if let Some((msg, is_err)) = &app.status_banner {
+    // Bottom notice / safety bar: async daemon notices newer than the local banner win so
+    // rejections (e.g. STREAM_ABORT against an older peer) are never hidden behind a green banner.
+    let status_line = if st.last_notice_seq > app.status_banner_notice_seq {
+        if let Some(notice) = &st.last_notice {
+            Line::from(Span::styled(
+                notice.as_str(),
+                Style::default().fg(Color::Yellow),
+            ))
+        } else {
+            Line::from(Span::styled(
+                "F10/Ctrl+A Abort | F8/Ctrl+T Hold | F9 ID | F2 RF Deck | 1-6 Tabs | F1 Help | Ctrl+Q Quit",
+                Style::default().fg(Color::DarkGray),
+            ))
+        }
+    } else if let Some((msg, is_err)) = &app.status_banner {
         Line::from(Span::styled(
             msg.as_str(),
             Style::default().fg(if *is_err { Color::LightRed } else { Color::LightGreen }),
@@ -1658,6 +1686,67 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    /// Review of 4c5287a: a notice raised while a command runs (here `/file` on an oversized
+    /// file) must win over the command's own "Queued ..." banner.
+    #[test]
+    fn notice_raised_during_command_supersedes_its_banner_pr81() {
+        let mut app = seeded_app();
+        let big = std::env::temp_dir().join(format!("ohf_tui_big_{}.bin", std::process::id()));
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(ohf_proto::MAX_FILE_SIZE_BYTES as u64 + 1)
+            .unwrap();
+        let (outcome, seq_before) = app.run_command(&format!("/file {}", big.display()));
+        app.show_outcome(outcome, seq_before);
+        let screen = render_to_string(&app, 160, 30);
+        let _ = std::fs::remove_file(&big);
+        assert!(
+            screen.contains("Cannot send file"),
+            "the size-limit error must not hide behind 'Queued file transfer':\n{screen}"
+        );
+    }
+
+    #[test]
+    fn async_daemon_rejection_supersedes_local_banner_and_offline_hides_psk_mismatch() {
+        let mut app = seeded_app();
+        // Local command banner set (e.g. /fileabort)
+        app.set_notice("Requested abort of outgoing (TX) file transfer...", false);
+        let screen_before = render_to_string(&app, 120, 30);
+        assert!(screen_before.contains("Requested abort of outgoing (TX) file transfer..."));
+
+        // Async daemon rejection arrives via set_last_notice -> must supersede local green banner!
+        app.ctrl.state.lock().unwrap().set_last_notice(
+            "The connected station runs an older version that cannot abort a file transfer; disconnect to stop it.",
+        );
+        let screen_after = render_to_string(&app, 120, 30);
+        assert!(
+            screen_after.contains("older version"),
+            "async daemon rejection must supersede older local banner:\n{screen_after}"
+        );
+
+        // Next local command banner takes precedence again
+        app.set_notice("Disconnect requested.", false);
+        let screen_next = render_to_string(&app, 120, 30);
+        assert!(screen_next.contains("Disconnect requested."));
+
+        // Low #1: Setup PSKReporter mismatch warning is hidden while offline even with stale link_status
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.daemon_mode = ohf_app::DaemonMode::ManagedLocal;
+            st.config.pskreporter_enabled = true;
+            st.conn_state = ConnectionState::Disconnected;
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.pskreporter_active = Some(false);
+            }
+        }
+        app.active_tab = TuiTab::Setup;
+        let setup_offline = render_to_string(&app, 120, 30);
+        assert!(
+            !setup_offline.contains("running modem was started without"),
+            "offline Setup must not show stale running-daemon mismatch warning"
+        );
+    }
+
     fn color_name(c: Color) -> &'static str {
         match c {
             Color::Reset => "reset",
@@ -1917,6 +2006,7 @@ mod tests {
                     src: src.into(),
                     dst: dst.into(),
                     carrier_hz: slot,
+                    rf_freq_hz: Some(14_115_000.0 + slot as f64),
                     gear: gear.into(),
                     snr_db: Some(snr),
                     text: text.into(),

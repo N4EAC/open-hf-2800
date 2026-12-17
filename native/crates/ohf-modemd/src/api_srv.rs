@@ -41,9 +41,14 @@ struct ApiInner {
     cal_owner_id: Mutex<Option<u64>>,
     status_cache: Mutex<(Option<String>, Instant)>,
     busy_watch: Mutex<(Option<bool>, Instant)>,
+    pskreporter_active: AtomicBool,
 }
 
 impl ApiInner {
+    fn decorate_status(&self, mut st: LinkStatus) -> LinkStatus {
+        st.pskreporter_active = Some(self.pskreporter_active.load(Ordering::Relaxed));
+        st
+    }
     fn broadcast(&self, msg: &JsonValue) {
         let Ok(mut raw) = serde_json::to_string(msg) else {
             return;
@@ -148,7 +153,7 @@ impl ApiInner {
     }
 
     fn broadcast_status(&self, status: Option<LinkStatus>) {
-        let st = status.unwrap_or_else(|| self.engine.get_status());
+        let st = self.decorate_status(status.unwrap_or_else(|| self.engine.get_status()));
         let key = Self::status_change_fingerprint(&st);
         {
             let mut cache = self.status_cache.lock().unwrap();
@@ -222,6 +227,13 @@ impl ApiInner {
                     println!(
                         "[ohf-daemon] File RX error: {}",
                         ev.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+                "aborted" => {
+                    println!(
+                        "[ohf-daemon] File RX aborted ({}): {}",
+                        ev.name,
+                        ev.error.as_deref().unwrap_or("aborted")
                     );
                 }
                 "complete" => {
@@ -341,7 +353,7 @@ impl ApiInner {
 
         match cmd.as_str() {
             "STATUS" => {
-                let mut obj = serde_json::to_value(self.engine.get_status())
+                let mut obj = serde_json::to_value(self.decorate_status(self.engine.get_status()))
                     .ok()
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
@@ -413,6 +425,29 @@ impl ApiInner {
                 let rx_offset = req_u64!("rx_offset", 0);
                 self.engine.request_stream_resume(stream_id, rx_offset);
                 json!({"ok": true, "cmd": cmd})
+            }
+            "STREAM_ABORT" => {
+                let stream_id = req_u8!("stream_id", FILE_STREAM_ID);
+                let side = match req.get("side") {
+                    None | Some(JsonValue::Null) => "tx",
+                    Some(JsonValue::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'side' must be a string, got {other}")});
+                    }
+                };
+                match self.engine.abort_stream(stream_id, side) {
+                    Ok(aborted) => {
+                        self.broadcast_status(None);
+                        json!({
+                            "ok": true,
+                            "cmd": cmd,
+                            "stream_id": stream_id,
+                            "side": side.trim().to_ascii_lowercase(),
+                            "aborted": aborted
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
             }
             "DGRAM_TX" => {
                 let Some(b64) = req.get("data_b64").and_then(JsonValue::as_str) else {
@@ -1244,6 +1279,7 @@ impl L2ApiServer {
             cal_owner_id: Mutex::new(None),
             status_cache: Mutex::new((None, Instant::now() - Duration::from_secs(10))),
             busy_watch: Mutex::new((None, Instant::now())),
+            pskreporter_active: AtomicBool::new(false),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1256,6 +1292,7 @@ impl L2ApiServer {
             let i_state = Arc::clone(&inner);
             let i_status = Arc::clone(&inner);
             let i_resume = Arc::clone(&inner);
+            let i_abort = Arc::clone(&inner);
             let i_tg = Arc::clone(&inner);
             let i_bul = Arc::clone(&inner);
             let i_qsy = Arc::clone(&inner);
@@ -1407,6 +1444,33 @@ impl L2ApiServer {
                     }
                 }));
 
+                let prev_abort = cbs.on_stream_abort.take();
+                cbs.on_stream_abort = Some(Arc::new(move |stream_id, side, by| {
+                    if stream_id == FILE_STREAM_ID && side == "rx" {
+                        if let Some(ref fr_m) = i_abort.file_receiver {
+                            let peer = i_abort.engine.peer_callsign();
+                            let reason = if by == "peer" {
+                                "Aborted by peer"
+                            } else {
+                                "Aborted by operator"
+                            };
+                            let ev = fr_m.lock().unwrap().abort(reason, peer.as_deref());
+                            if let Some(ev) = ev {
+                                i_abort.emit_file_rx_events(vec![ev]);
+                            }
+                        }
+                    }
+                    i_abort.broadcast(&json!({
+                        "event": "STREAM_ABORT",
+                        "stream_id": stream_id,
+                        "side": side,
+                        "by": by,
+                    }));
+                    if let Some(ref p) = prev_abort {
+                        p(stream_id, side, by);
+                    }
+                }));
+
                 let prev_tg = cbs.on_talkgroup_rx.take();
                 cbs.on_talkgroup_rx = Some(Arc::new(move |ev| {
                     i_tg.broadcast(&json!({
@@ -1500,6 +1564,10 @@ impl L2ApiServer {
         self.bound_port
     }
 
+    pub fn set_pskreporter_active(&self, active: bool) {
+        self.inner.pskreporter_active.store(active, Ordering::Relaxed);
+    }
+
     fn accept_loop(listener: TcpListener, inner: Arc<ApiInner>) {
         while inner.running.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -1509,7 +1577,9 @@ impl L2ApiServer {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let cid = inner.next_client_id.fetch_add(1, Ordering::Relaxed);
                     // Push initial LINK_STATUS snapshot on connect
-                    let snap = ApiInner::status_to_event(&inner.engine.get_status());
+                    let snap = ApiInner::status_to_event(
+                        &inner.decorate_status(inner.engine.get_status()),
+                    );
                     if let Ok(mut line) = serde_json::to_string(&snap) {
                         line.push('\n');
                         let _ = stream.write_all(line.as_bytes());
@@ -1675,6 +1745,7 @@ mod tests {
             cal_owner_id: Mutex::new(None),
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
+            pskreporter_active: AtomicBool::new(false),
         };
         (api, engine)
     }
@@ -1956,6 +2027,7 @@ mod tests {
             cal_owner_id: Mutex::new(None),
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
+            pskreporter_active: AtomicBool::new(false),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(
@@ -2207,5 +2279,33 @@ mod tests {
         assert_eq!(r_off["enabled"], json!(false));
         assert_eq!(r_off["narrow_slots_hz"], json!([]));
         assert!(eng.get_status().narrow_slots_hz.is_empty());
+    }
+
+    #[test]
+    fn stream_abort_command_validates_args_and_status_reports_pskreporter_active() {
+        let (inner, _eng) = make_test_api(false);
+
+        // STATUS exposes pskreporter_active (default false, flips when set)
+        let st_off = inner.handle_cmd(r#"{"cmd":"STATUS"}"#, 1);
+        assert_eq!(st_off["ok"], json!(true));
+        assert_eq!(st_off["pskreporter_active"], json!(false));
+
+        inner.pskreporter_active.store(true, Ordering::Relaxed);
+        let st_on = inner.handle_cmd(r#"{"cmd":"STATUS"}"#, 1);
+        assert_eq!(st_on["ok"], json!(true));
+        assert_eq!(st_on["pskreporter_active"], json!(true));
+
+        // STREAM_ABORT rejects non-integer stream_id and invalid side
+        let r_bad_sid = inner.handle_cmd(r#"{"cmd":"STREAM_ABORT","stream_id":"2"}"#, 1);
+        assert_eq!(r_bad_sid["ok"], json!(false));
+        let r_bad_side = inner.handle_cmd(r#"{"cmd":"STREAM_ABORT","stream_id":2,"side":"both"}"#, 1);
+        assert_eq!(r_bad_side["ok"], json!(false));
+
+        // When IDLE, STREAM_ABORT cleanly succeeds with aborted=false
+        let r_idle = inner.handle_cmd(r#"{"cmd":"STREAM_ABORT","stream_id":2,"side":"tx"}"#, 1);
+        assert_eq!(r_idle["ok"], json!(true));
+        assert_eq!(r_idle["stream_id"], json!(2));
+        assert_eq!(r_idle["side"], json!("tx"));
+        assert_eq!(r_idle["aborted"], json!(false));
     }
 }

@@ -163,6 +163,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         qsy_advisory: None,
         qsy_auto_same_band: true,
         qsy_auto_bands: vec!["40m".into(), "20m".into()],
+        pskreporter_active: Some(true),
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());
@@ -303,9 +304,18 @@ pub fn seed_demo_state(st: &mut AppState) {
     // Seed Chat history
     st.push_chat("SYSTEM", "Link state -> CONNECTED (peer: W7AW)", false, true);
     st.push_chat("NT7S-1", "GM from Amity OR! Signal is solid +19 dB here on 20m.", true, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
     st.push_chat("W7AW", "Solid copy in Seattle! ACM stepped straight up to G4 (5400 bps).", false, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
     st.push_chat("FILE", "Received 'wx_chart_pnw.png' (SHA-256 PASS)", false, true);
     st.push_chat("NT7S-1", "Got the weather chart cleanly, sending field report now.", true, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
 
     // Seed File Transfers (1 completed RX + 1 active TX)
     st.transfers.push(FileTransferItem {
@@ -372,6 +382,7 @@ pub fn seed_demo_state(st: &mut AppState) {
             src: src.into(),
             dst: dst.into(),
             carrier_hz: slot,
+            rf_freq_hz: Some(14_145_000.0 + slot as f64),
             gear: gear.into(),
             snr_db: Some(snr),
             text: text.into(),

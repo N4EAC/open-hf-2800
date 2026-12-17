@@ -1288,6 +1288,18 @@ fn main() -> ExitCode {
         None
     };
 
+    // Report whether the daemon was *started* with PSKReporter enabled (excluding simulated UDP
+    // live-host skips, which never start a reporter on restart either), not whether a reporter is
+    // currently unpaused: a paused reporter (missing grid or invalid callsign) is not fixed by
+    // restarting, so clients must not see it as a saved-vs-running mismatch.
+    let psk_enabled_effective = cli.pskreporter
+        && !cli.no_pskreporter
+        && !udp_backend_blocks_live_reporting(
+            &cli.backend,
+            &cli.pskreporter_host,
+            cli.pskreporter_port,
+        );
+    api.set_pskreporter_active(psk_enabled_effective);
     if let Some(ref psk) = pskreporter {
         attach_pskreporter_callbacks(&engine, &backend, psk);
     }

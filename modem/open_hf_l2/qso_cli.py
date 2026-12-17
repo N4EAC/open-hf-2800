@@ -76,7 +76,7 @@ class QsoSessionState:
     def __init__(
         self,
         my_call: str,
-        profile: str = "pota",
+        profile: str = "casual",
         my_ref: str = "",
         my_exch: str = "599",
         my_grid: str = "",
@@ -207,7 +207,7 @@ class QsoSessionState:
         elif self.profile == "contest":
             txt = f"CQ TEST {self.my_call}".strip()
         else:
-            txt = f"CQ {self.my_grid}".strip()
+            txt = f"CQ DE {self.my_call} {self.my_grid}".strip()
         return int(StreamID.RAW_CQ), txt.encode("utf-8"), txt
 
     def build_reply_payload(self, caller: CallerEntry, custom_exch: str = "") -> tuple[int, bytes, str]:
@@ -292,7 +292,7 @@ def build_qso_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="open-hf-2800 Async Rapid QSO / POTA / SOTA / Contest Client")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7350)
-    p.add_argument("--profile", choices=["pota", "sota", "contest", "casual"], default="pota")
+    p.add_argument("--profile", choices=["pota", "sota", "contest", "casual"], default="casual")
     p.add_argument("--my-ref", default="", help="Park or summit ref (e.g. US-1234 or W7O/WV-001)")
     p.add_argument("--my-exch", default="599 OR", help="Default canned report/exchange (e.g. '599 OR' or '599 001')")
     p.add_argument("--my-grid", default="", help="4- or 6-char Maidenhead grid (e.g. CN85kc)")

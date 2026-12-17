@@ -7,12 +7,14 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
-    export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
-    list_qsl_templates, parse_qsy_input_for_profile, render_qsl_for_state, AppController,
-    ConnectionState, DaemonMode, DiagnosticReportInput, ExportedBundle, FeatureSupport,
-    FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
-    TransferDir, UiFeature, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
-    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    export_diagnostics_bundle, format_plain_summary, format_rapid_qso_cq, format_rf_freq_mhz,
+    sync_auto_cq_text,
+    freq_to_band, import_qsl_template, list_qsl_templates, parse_qsy_input_for_profile,
+    render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
+    ExportedBundle, FeatureSupport, FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry,
+    QsoLogEntry, ReportKind, TransferDir, UiFeature, UpdateState, AGENT_INSTRUCTIONS_FILENAME,
+    CURRENT_VERSION, DEFAULT_RAPID_QSO_CQ, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
+    GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{
     state_flags, AdvisoryKind, BandplanError, BandplanProfile, CalibrateMode, CallingMode,
@@ -53,6 +55,11 @@ pub struct OhfGuiApp {
     last_narrow_only: bool,
     chat_input: String,
     cq_input: String,
+    /// Last auto-expanded `rapid_qso_cq` value placed in `cq_input`, so updating callsign/grid in
+    /// the First-Run Wizard or Setup (or editing Tab 2 `CQ Msg:`) refreshes `cq_input` unless the
+    /// operator manually typed custom text into Tab 1.
+    cq_input_auto: String,
+    rapid_cq_dirty: bool,
     auto_cq_interval_sec: u32,
     auto_cq_timeout_min: u32,
     auto_cq_stop_on_reply: bool,
@@ -151,7 +158,6 @@ impl OhfGuiApp {
         let (
             first_run,
             freq_mhz,
-            grid,
             acq_iv,
             acq_to,
             acq_stop,
@@ -162,12 +168,12 @@ impl OhfGuiApp {
             default_tg_text,
             auto_bands_text,
             narrow_only_init,
+            cq_text_init,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
                 format!("{:.3}", st.config.manual_freq_hz / 1e6),
-                st.config.grid.clone(),
                 st.config.auto_cq_interval_sec,
                 st.config.auto_cq_timeout_min,
                 st.config.auto_cq_stop_on_reply,
@@ -178,6 +184,12 @@ impl OhfGuiApp {
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
                 st.config.narrow_only,
+                // Same expanded `rapid_qso_cq` text the TUI `/cq` and `/autocq` send by default.
+                format_rapid_qso_cq(
+                    &st.config.rapid_qso_cq,
+                    &st.config.callsign,
+                    &st.config.grid,
+                ),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -208,7 +220,9 @@ impl OhfGuiApp {
             last_wide_connect_gear: "G2".into(),
             last_narrow_only: narrow_only_init,
             chat_input: String::new(),
-            cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
+            cq_input: cq_text_init.clone(),
+            cq_input_auto: cq_text_init,
+            rapid_cq_dirty: false,
             auto_cq_interval_sec: acq_iv,
             auto_cq_timeout_min: acq_to,
             auto_cq_stop_on_reply: acq_stop,
@@ -460,9 +474,8 @@ impl OhfGuiApp {
                                 self.ctrl.set_freq_hz(hz);
                             }
                         } else {
-                            self.ctrl.state.lock().unwrap().last_notice = Some(
-                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n)."
-                                    .into(),
+                            self.ctrl.state.lock().unwrap().set_last_notice(
+                                "Invalid QSY frequency — enter MHz (14.145), kHz (14145), Hz, or band (20m, 80m n).",
                             );
                         }
                     }
@@ -1367,7 +1380,7 @@ impl OhfGuiApp {
                                         );
                                     }
                                 } else {
-                                    self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                    self.ctrl.state.lock().unwrap().set_last_notice(format!(
                                         "Could not parse QSY target {raw:?} (use e.g. +5, 14.120, or 40m)."
                                     ));
                                 }
@@ -1505,6 +1518,14 @@ impl OhfGuiApp {
                                                         .size(10.5)
                                                         .color(Color32::from_rgb(105, 120, 140)),
                                                 );
+                                                if let Some(freq_lbl) = format_rf_freq_mhz(m.rf_freq_hz) {
+                                                    ui.label(
+                                                        RichText::new(freq_lbl)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(130, 165, 200)),
+                                                    );
+                                                }
                                                 let from_col = if m.is_system {
                                                     Color32::from_rgb(240, 190, 85)
                                                 } else if m.is_local {
@@ -1690,6 +1711,28 @@ impl OhfGuiApp {
                                                     },
                                                 );
                                             }
+                                        } else {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let abort_btn = egui::Button::new(
+                                                        RichText::new("Abort")
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::from_rgb(255, 195, 195)),
+                                                    )
+                                                    .fill(Color32::from_rgb(120, 32, 36));
+                                                    if ui
+                                                        .add(abort_btn)
+                                                        .on_hover_text(
+                                                            "Abort this file transfer without disconnecting the QSO",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.ctrl.abort_file_transfer(t.dir.clone());
+                                                    }
+                                                },
+                                            );
                                         }
                                     });
                                     let frac = if t.size == 0 {
@@ -1707,7 +1750,13 @@ impl OhfGuiApp {
                                             ))
                                             .desired_height(14.0),
                                     );
-                                    if let Some(ok) = t.sha_ok {
+                                    if let Some(err) = &t.error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(245, 120, 110)),
+                                        );
+                                    } else if let Some(ok) = t.sha_ok {
                                         let col = if ok {
                                             Color32::from_rgb(115, 240, 165)
                                         } else {
@@ -1761,6 +1810,7 @@ impl OhfGuiApp {
             mycall,
             mygrid,
             dial_hz,
+            mut rapid_cq_tmpl,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
@@ -1782,6 +1832,7 @@ impl OhfGuiApp {
                     .as_ref()
                     .and_then(|s| s.dial_freq_hz)
                     .or(Some(st.config.manual_freq_hz)),
+                st.config.rapid_qso_cq.clone(),
             )
         };
 
@@ -1867,11 +1918,15 @@ impl OhfGuiApp {
                 self.qso_rst_rcvd.clear();
             }
 
-            if ui.button("CQ").clicked() {
-                let txt = format!("CQ POTA DE {mycall} {mygrid}");
+            let cq_preview = format_rapid_qso_cq(&rapid_cq_tmpl, &mycall, &mygrid);
+            if ui
+                .button("CQ")
+                .on_hover_text(format!("Transmit on {qso_gear} @{active_slot:.0} Hz: {cq_preview}"))
+                .clicked()
+            {
                 self.ctrl.send_dgram(
                     "CQ",
-                    &txt,
+                    &cq_preview,
                     StreamId::Qso as u8,
                     Some(qso_gear.into()),
                     Some(active_slot),
@@ -1923,11 +1978,30 @@ impl OhfGuiApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("CQ Msg:");
+            let cq_resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut rapid_cq_tmpl)
+                        .desired_width(240.0)
+                        .hint_text(DEFAULT_RAPID_QSO_CQ),
+                )
+                .on_hover_text(
+                    "Editable CQ text for the CQ button (saved automatically). \
+                     Use {CALL} and {GRID} for automatic substitution, or enter custom text (e.g. CQ POTA US-1234 DE {CALL} {GRID}).",
+                );
+            if cq_resp.changed() {
+                self.ctrl.state.lock().unwrap().config.rapid_qso_cq = rapid_cq_tmpl.clone();
+                self.rapid_cq_dirty = true;
+            }
+            if cq_resp.lost_focus() && self.rapid_cq_dirty {
+                self.rapid_cq_dirty = false;
+                self.ctrl.save_config();
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.qso_custom_msg)
-                    .desired_width(340.0)
-                    .hint_text("Free-text QSO / POTA exchange on active slot..."),
+                    .desired_width(240.0)
+                    .hint_text("Free-text QSO exchange on active slot..."),
             );
             if ui.button("Send QSO Burst").clicked() && !self.qso_custom_msg.trim().is_empty() {
                 let dst = if self.qso_call.trim().is_empty() {
@@ -1947,8 +2021,8 @@ impl OhfGuiApp {
             ui.label("Note:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.qso_comment)
-                    .desired_width(140.0)
-                    .hint_text("POTA US-1234"),
+                    .desired_width(120.0)
+                    .hint_text("QSO note / ref"),
             );
         });
 
@@ -2064,10 +2138,14 @@ impl OhfGuiApp {
                                 .show(ui, |ui| {
                         for item in &feed {
                             ui.horizontal_wrapped(|ui| {
+                                let freq_part = format_rf_freq_mhz(item.rf_freq_hz)
+                                    .map(|f| format!(" {f}"))
+                                    .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} @{:.0} {} {:+.0}dB",
+                                        "{}{} @{:.0} {} {:+.0}dB",
                                         item.utc.format("%H:%M:%S"),
+                                        freq_part,
                                         item.carrier_hz,
                                         item.gear,
                                         item.snr_db.unwrap_or(0.0)
@@ -2813,6 +2891,11 @@ impl OhfGuiApp {
             } else {
                 None
             };
+            let running_pskreporter_active: Option<bool> = if is_connected {
+                st.link_status.as_ref().and_then(|ls| ls.pskreporter_active)
+            } else {
+                None
+            };
             let running_narrow_locked: bool = is_connected
                 && st
                     .link_status
@@ -3002,6 +3085,15 @@ impl OhfGuiApp {
                             )
                             .on_hover_text(psk_hover);
                         });
+                        if let Some(warning) =
+                            cfg.pskreporter_running_mismatch_warning(running_pskreporter_active)
+                        {
+                            ui.label(
+                                RichText::new(warning)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
                         for warning in cfg.pskreporter_setup_warnings() {
                             ui.label(
                                 RichText::new(warning)
@@ -3805,7 +3897,7 @@ impl OhfGuiApp {
                 }
                 if save_gain_clicked {
                     self.ctrl.save_config();
-                    self.ctrl.state.lock().unwrap().last_notice = Some("Saved Digital TX Gain to config.".into());
+                    self.ctrl.state.lock().unwrap().set_last_notice("Saved Digital TX Gain to config.");
                 }
 
                 ui.add_space(4.0);
@@ -4073,8 +4165,26 @@ impl OhfGuiApp {
     }
 }
 
+impl OhfGuiApp {
+    /// Keep Tab 1's `cq_input` synchronized with `config.rapid_qso_cq`, `callsign`, and `grid`
+    /// whenever the operator hasn't typed a custom override into Tab 1 (prevents first-run
+    /// `"CQ DE N0CALL"` from sticking after the First-Run Wizard or Setup edits).
+    fn sync_auto_cq_input(&mut self) {
+        let expanded = {
+            let st = self.ctrl.state.lock().unwrap();
+            format_rapid_qso_cq(
+                &st.config.rapid_qso_cq,
+                &st.config.callsign,
+                &st.config.grid,
+            )
+        };
+        sync_auto_cq_text(&mut self.cq_input, &mut self.cq_input_auto, expanded);
+    }
+}
+
 impl eframe::App for OhfGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_auto_cq_input();
         if self.log_render_stats {
             self.stats_window_frames += 1;
             let elapsed = self.stats_window_start.elapsed().as_secs_f64();
@@ -4248,7 +4358,7 @@ impl eframe::App for OhfGuiApp {
                 if let Some(res) = slot.take() {
                     match res {
                         ProfileImportOutcome::Imported(msg) => {
-                            self.ctrl.state.lock().unwrap().last_notice = Some(msg);
+                            self.ctrl.state.lock().unwrap().set_last_notice(msg);
                         }
                         ProfileImportOutcome::ConfirmOverwrite { id, src } => {
                             self.pending_profile_overwrite = Some((id, src));
@@ -4342,6 +4452,10 @@ impl eframe::App for OhfGuiApp {
     }
 
     fn on_exit(&mut self) {
+        if self.rapid_cq_dirty {
+            self.rapid_cq_dirty = false;
+            self.ctrl.save_config();
+        }
         let cal_active = self.cal_hold_active
             || self
                 .ctrl
@@ -5368,7 +5482,7 @@ impl OhfGuiApp {
                     {
                         match self.ctrl.import_profile_file(&src, true) {
                             Ok((p, dest)) => {
-                                self.ctrl.state.lock().unwrap().last_notice = Some(format!(
+                                self.ctrl.state.lock().unwrap().set_last_notice(format!(
                                     "Overwrote custom profile {} ({}) -> {}",
                                     p.name,
                                     p.id,
@@ -5790,6 +5904,7 @@ mod pending_tx_ui_tests {
                             tx_status: None,
                             reply_callsign: None,
                             reply_carrier_hz: None,
+                            rf_freq_hz: Some(14_146_500.0),
                         });
                     }
                     if let Some(ls) = st.link_status.as_mut() {

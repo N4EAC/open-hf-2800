@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ohf_app::{
-    capture_diagnostics_snapshot, parse_qsy_input_for_profile, parse_qsy_input_hz, reports_dir,
-    write_diagnostics_bundle, AppController, DiagnosticReportInput, ExportedBundle, QsoLogEntry,
-    ReportKind, UpdateState,
+    capture_diagnostics_snapshot, format_rapid_qso_cq, parse_qsy_input_for_profile,
+    parse_qsy_input_hz, reports_dir, write_diagnostics_bundle, AppController,
+    DiagnosticReportInput, ExportedBundle, QsoLogEntry, ReportKind, TransferDir, UpdateState,
+    DEFAULT_RAPID_QSO_CQ,
 };
 
 /// Result of executing a command-line entry in `ohf-tui`.
@@ -172,16 +173,89 @@ pub fn execute_input_line(
             CommandOutcome::Notice(format!("Queued file transfer: {}", path.display()))
         }
 
+        "/fileabort" | "/abort-file" => {
+            let side_arg = rest.first().map(|s| s.to_ascii_lowercase());
+            let dir = match side_arg.as_deref() {
+                Some("tx" | "out" | "outgoing" | "send") => TransferDir::Outgoing,
+                Some("rx" | "in" | "incoming" | "recv") => TransferDir::Incoming,
+                None => {
+                    let st = ctrl.state.lock().unwrap();
+                    if st
+                        .transfers
+                        .iter()
+                        .rev()
+                        .any(|t| !t.done && t.dir == TransferDir::Outgoing)
+                    {
+                        TransferDir::Outgoing
+                    } else if st
+                        .transfers
+                        .iter()
+                        .rev()
+                        .any(|t| !t.done && t.dir == TransferDir::Incoming)
+                    {
+                        TransferDir::Incoming
+                    } else {
+                        return CommandOutcome::Notice(
+                            "No active file transfer to abort (specify /fileabort tx or /fileabort rx to force).".into(),
+                        );
+                    }
+                }
+                Some(other) => {
+                    return CommandOutcome::Error(format!(
+                        "Usage: /fileabort [tx|rx] (got '{other}')"
+                    ));
+                }
+            };
+            let label = match dir {
+                TransferDir::Outgoing => "outgoing (TX)",
+                TransferDir::Incoming => "incoming (RX)",
+            };
+            ctrl.abort_file_transfer(dir);
+            CommandOutcome::Notice(format!("Requested abort of {label} file transfer..."))
+        }
+
+        "/cqmsg" => {
+            let new_tmpl = line["/cqmsg".len()..].trim();
+            if new_tmpl.is_empty() {
+                let (tmpl, expanded) = {
+                    let st = ctrl.state.lock().unwrap();
+                    let t = st.config.rapid_qso_cq.clone();
+                    let ex = format_rapid_qso_cq(&t, &st.config.callsign, &st.config.grid);
+                    (t, ex)
+                };
+                return CommandOutcome::Notice(format!(
+                    "CQ message template: \"{tmpl}\" -> \"{expanded}\" (use /cqmsg <TEXT> or /cqmsg default)"
+                ));
+            }
+            let updated = if new_tmpl.eq_ignore_ascii_case("default")
+                || new_tmpl.eq_ignore_ascii_case("reset")
+            {
+                DEFAULT_RAPID_QSO_CQ.to_owned()
+            } else {
+                new_tmpl.to_owned()
+            };
+            let expanded = {
+                let mut st = ctrl.state.lock().unwrap();
+                st.config.rapid_qso_cq = updated.clone();
+                format_rapid_qso_cq(&st.config.rapid_qso_cq, &st.config.callsign, &st.config.grid)
+            };
+            ctrl.save_config();
+            CommandOutcome::Notice(format!(
+                "Saved CQ message template: \"{updated}\" -> \"{expanded}\""
+            ))
+        }
+
         "/cq" => {
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
             let msg_body = line["/cq".len()..].trim();
-            let (call, grid, gear) = {
+            let (call, grid, cq_tmpl, gear) = {
                 let st = ctrl.state.lock().unwrap();
                 (
                     st.config.callsign.trim().to_ascii_uppercase(),
                     st.config.grid.trim().to_owned(),
+                    st.config.rapid_qso_cq.clone(),
                     ohf_app::rapid_qso_gear(
                         st.effective_narrow_only(),
                         active_slot_hz,
@@ -190,11 +264,7 @@ pub fn execute_input_line(
                 )
             };
             let text = if msg_body.is_empty() {
-                if grid.is_empty() {
-                    format!("CQ CQ DE {call} OPEN-HF-2800")
-                } else {
-                    format!("CQ CQ DE {call} {grid} OPEN-HF-2800")
-                }
+                format_rapid_qso_cq(&cq_tmpl, &call, &grid)
             } else {
                 msg_body.to_owned()
             };
@@ -216,11 +286,12 @@ pub fn execute_input_line(
                     if let Some(err) = missing_callsign_error(ctrl) {
                         return err;
                     }
-                    let (call, grid, def_int, def_to, stop_reply, gear) = {
+                    let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear) = {
                         let st = ctrl.state.lock().unwrap();
                         (
                             st.config.callsign.trim().to_ascii_uppercase(),
                             st.config.grid.trim().to_owned(),
+                            st.config.rapid_qso_cq.clone(),
                             st.config.auto_cq_interval_sec.max(15),
                             st.config.auto_cq_timeout_min.max(1),
                             st.config.auto_cq_stop_on_reply,
@@ -248,10 +319,8 @@ pub fn execute_input_line(
                         .clamp(1, 60);
                     let custom_msg = if rest.len() > start_idx + 2 {
                         rest[start_idx + 2..].join(" ")
-                    } else if grid.is_empty() {
-                        format!("CQ CQ DE {call} OPEN-HF-2800")
                     } else {
-                        format!("CQ CQ DE {call} {grid} OPEN-HF-2800")
+                        format_rapid_qso_cq(&cq_tmpl, &call, &grid)
                     };
                     ctrl.start_auto_cq(
                         custom_msg,
@@ -1456,5 +1525,84 @@ mod tests {
             }
             other => panic!("expected Notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cq_uses_rapid_qso_cq_default_and_cqmsg_and_fileabort_commands() {
+        let prof = format!("test-tui-cqmsg-{}", std::process::id());
+        let cfg_path = ohf_app::ClientConfig::config_path_for(Some(&prof));
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let cfg = ohf_app::ClientConfig {
+            callsign: "NT7S".into(),
+            grid: "CN85kc".into(),
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::with_profile(
+            cfg,
+            Some(prof.clone()),
+            Arc::new(|| {}),
+        ));
+
+        // Default /cq uses CQ DE {CALL} {GRID} (never CQ POTA)
+        match execute_input_line("/cq", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("CQ DE NT7S CN85kc"), "got: {n}");
+                assert!(!n.contains("POTA"), "default CQ must not say POTA: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // /cqmsg updates template and /cq immediately picks it up
+        match execute_input_line("/cqmsg CQ POTA US-1234 DE {CALL} {GRID}", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("CQ POTA US-1234 DE NT7S CN85kc"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/cq", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("CQ POTA US-1234 DE NT7S CN85kc"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        // /cqmsg default restores default
+        assert!(matches!(
+            execute_input_line("/cqmsg default", &ctrl, 1500.0),
+            CommandOutcome::Notice(_)
+        ));
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.rapid_qso_cq,
+            ohf_app::DEFAULT_RAPID_QSO_CQ
+        );
+
+        // /fileabort validates args and picks active transfer direction automatically
+        assert!(matches!(
+            execute_input_line("/fileabort bogus", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        match execute_input_line("/fileabort", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("No active file transfer"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        ctrl.state.lock().unwrap().transfers.push(ohf_app::FileTransferItem {
+            id: 1,
+            dir: TransferDir::Incoming,
+            name: "in.bin".into(),
+            size: 1000,
+            bytes_done: 200,
+            peer: "K5PO".into(),
+            sha256: String::new(),
+            sha_ok: None,
+            path: None,
+            done: false,
+            error: None,
+        });
+        match execute_input_line("/fileabort", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("incoming (RX)"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

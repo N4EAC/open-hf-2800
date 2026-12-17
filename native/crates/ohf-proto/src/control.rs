@@ -72,6 +72,14 @@ pub enum ControlCmd {
         stream_id: u8,
         rx_offset: u64,
     },
+    /// Abort an in-progress outgoing (`side: "tx"`) or incoming (`side: "rx"`) stream transfer
+    /// (default `stream_id = 2` File) without disconnecting the link.
+    StreamAbort {
+        #[serde(default = "default_file_stream_id")]
+        stream_id: u8,
+        #[serde(default = "default_stream_abort_side")]
+        side: String,
+    },
     DgramTx {
         dst: String,
         data_b64: String,
@@ -294,6 +302,12 @@ fn default_true() -> bool {
 }
 fn default_pwr_dbm() -> u8 {
     37
+}
+fn default_file_stream_id() -> u8 {
+    2
+}
+fn default_stream_abort_side() -> String {
+    "tx".to_owned()
 }
 fn default_carrier_hz() -> f32 {
     1500.0
@@ -625,6 +639,10 @@ pub struct LinkStatus {
     /// Antenna/ATU band whitelist (e.g. `["40m", "20m"]`) allowed to auto-accept cross-band QSY requests.
     #[serde(default)]
     pub qsy_auto_bands: Vec<String>,
+    /// Whether the running daemon was started with PSKReporter spotting enabled (`--pskreporter`),
+    /// even if reporting is paused for a missing grid / invalid callsign (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pskreporter_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -670,6 +688,13 @@ pub enum ServerEvent {
     StreamResumeReq {
         stream_id: u8,
         rx_offset: u64,
+    },
+    StreamAbort {
+        stream_id: u8,
+        #[serde(default)]
+        side: String,
+        #[serde(default)]
+        by: String,
     },
     DgramRx {
         src: String,

@@ -248,6 +248,58 @@ impl AutoFileReceiver {
             && self.partial_peer.as_deref() == peer
     }
 
+    /// Abort any in-progress incoming file transfer, discarding buffered bytes and `.part` files.
+    /// Returns a `phase == "aborted"` event when an incoming transfer was active.
+    pub fn abort(&mut self, reason: &str, peer: Option<&str>) -> Option<FileRxEvent> {
+        let had_active = self.hdr.is_some() || !self.buf.is_empty() || self.announced_start;
+        let (name, size, sha256, bytes_rx, pct) = if let Some(h) = self.hdr.take() {
+            let body_rx = self
+                .buf
+                .len()
+                .saturating_sub(h.header_total_bytes)
+                .min(h.size) as u64;
+            let total = h.size as u64;
+            let pct = if total > 0 {
+                ((body_rx as f64 / total as f64) * 1000.0).round() as f32 / 10.0
+            } else {
+                0.0
+            };
+            (sanitize_filename(&h.name), Some(total), Some(h.sha256), Some(body_rx), Some(pct))
+        } else {
+            (
+                "incoming".to_owned(),
+                None,
+                None,
+                Some(self.buf.len() as u64),
+                None,
+            )
+        };
+        let eff_peer = peer
+            .map(ToOwned::to_owned)
+            .or_else(|| self.partial_peer.clone());
+        self.buf.clear();
+        self.announced_start = false;
+        self.rejected = false;
+        self.set_partial_peer(None);
+        let _ = fs::remove_file(&self.part_path);
+        if !had_active {
+            return None;
+        }
+        Some(FileRxEvent {
+            phase: "aborted".to_owned(),
+            name,
+            size,
+            sha256,
+            bytes_rx,
+            pct,
+            path: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: eff_peer,
+            error: Some(reason.to_owned()),
+        })
+    }
+
     fn set_partial_peer(&mut self, peer: Option<&str>) {
         if self.partial_peer.as_deref() == peer {
             return;
@@ -314,12 +366,10 @@ impl AutoFileReceiver {
     ) -> (Vec<FileRxEvent>, Option<FileRxEvent>) {
         let mut events = Vec::new();
 
-        if offset == 0 && !self.buf.is_empty() {
-            self.buf.clear();
-            self.hdr = None;
-            self.announced_start = false;
-            self.set_partial_peer(None);
-            let _ = fs::remove_file(&self.part_path);
+        if offset == 0 && (!self.buf.is_empty() || self.hdr.is_some() || self.announced_start) {
+            if let Some(ab) = self.abort("Replaced by new transfer", peer) {
+                events.push(ab);
+            }
         }
         if offset == 0 {
             self.rejected = false;
@@ -614,6 +664,60 @@ mod tests {
         let ok = dir.join("ok.bin");
         fs::File::create(&ok).unwrap().set_len(1024).unwrap();
         assert!(pack_file_stream_payload(&ok).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_clears_partial_transfer_and_allows_next_file() {
+        let dir = std::env::temp_dir().join(format!("ohf_ft_abort_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut rx = AutoFileReceiver::new(&dir).unwrap();
+
+        // Idle abort is a no-op
+        assert!(rx.abort("no active transfer", Some("K5PO")).is_none());
+
+        // Partial transfer starts and writes .part
+        let (framed, _) = pack_file_bytes_payload("report.txt", &[b'A'; 4096]);
+        let half = framed.len() / 2;
+        let (evs, done) = rx.feed_chunk(0, &framed[..half], false, Some(12.0), Some("K5PO"));
+        assert!(done.is_none());
+        assert_eq!(evs[0].phase, "start");
+        assert!(rx.partial_bytes() > 0);
+        assert!(rx.part_path.exists());
+
+        // Abort clears state, removes .part, and emits an "aborted" event with the filename
+        let aborted = rx
+            .abort("Aborted by operator", Some("K5PO"))
+            .expect("active transfer should emit aborted event");
+        assert_eq!(aborted.phase, "aborted");
+        assert_eq!(aborted.name, "report.txt");
+        assert_eq!(aborted.peer.as_deref(), Some("K5PO"));
+        assert_eq!(aborted.error.as_deref(), Some("Aborted by operator"));
+        assert_eq!(rx.partial_bytes(), 0);
+        assert!(!rx.part_path.exists());
+
+        // Second abort is a no-op
+        assert!(rx.abort("already aborted", Some("K5PO")).is_none());
+
+        // Subsequent file receives cleanly with SHA-256 verified
+        let (framed2, _) = pack_file_bytes_payload("next.txt", b"clean second file");
+        let (_, done2) = rx.feed_chunk(0, &framed2, true, Some(15.0), Some("K5PO"));
+        let d2 = done2.expect("subsequent file should complete cleanly");
+        assert_eq!(d2.sha_ok, Some(true));
+        assert_eq!(fs::read(dir.join("next.txt")).unwrap(), b"clean second file");
+
+        // Finding #7: offset-0 replacement of an active partial transfer emits "aborted" first
+        let (part_a, _) = pack_file_bytes_payload("lost_abort.bin", &[b'Z'; 4096]);
+        let (evs_a, _) = rx.feed_chunk(0, &part_a[..part_a.len() / 2], false, Some(14.0), Some("K5PO"));
+        assert_eq!(evs_a[0].phase, "start");
+        let (part_b, _) = pack_file_bytes_payload("replacement.txt", b"brand new file");
+        let (evs_b, done_b) = rx.feed_chunk(0, &part_b, true, Some(15.0), Some("K5PO"));
+        assert!(
+            evs_b.iter().any(|e| e.phase == "aborted" && e.name == "lost_abort.bin"),
+            "offset-0 replacement must emit aborted event for replaced file: {evs_b:?}"
+        );
+        assert_eq!(done_b.expect("replacement file completes").sha_ok, Some(true));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

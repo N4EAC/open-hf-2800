@@ -435,12 +435,51 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
         .unwrap_or_default();
     let band_mode = format!("{} {}", input.band_power.trim(), tx_evm).trim().to_owned();
     let summary = input.summary.trim();
+    let call_tok = state.config.callsign.trim().to_ascii_uppercase();
+    let call_prefix = if call_tok.is_empty() || call_tok == "N0CALL" {
+        String::new()
+    } else {
+        format!("{call_tok} — ")
+    };
+    let short_ver = format!("ohf-gui {}", env!("CARGO_PKG_VERSION"));
+    let summary_snip: String = summary
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    let issue_title = match input.kind {
+        ReportKind::Bug => {
+            if !summary_snip.is_empty() {
+                format!("[Bug]: {summary_snip} ({short_ver})")
+            } else {
+                format!("[Bug]: {call_prefix}{short_ver}")
+            }
+        }
+        ReportKind::Enhancement => {
+            if !summary_snip.is_empty() {
+                format!("[Enhancement]: {summary_snip}")
+            } else {
+                format!("[Enhancement]: {call_prefix}{short_ver}")
+            }
+        }
+        ReportKind::TrialReport => {
+            if !rig_label.is_empty() {
+                format!("[Field Trial]: {call_prefix}{rig_label} ({short_ver})")
+            } else {
+                format!("[Field Trial]: {call_prefix}{short_ver}")
+            }
+        }
+    };
 
     match input.kind {
         // .github/ISSUE_TEMPLATE/bug_report.yml: summary, rig, os, version, band_mode, repro
         ReportKind::Bug => format!(
-            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&version={}&rig={}&band_mode={}&summary={}",
+            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&title={}&version={}&rig={}&band_mode={}&summary={}",
             percent_encode(tmpl),
+            percent_encode(&issue_title),
             percent_encode(&ver),
             percent_encode(rig.trim()),
             percent_encode(&band_mode),
@@ -448,8 +487,9 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
         ),
         // .github/ISSUE_TEMPLATE/feature_request.yml: area, problem, proposal
         ReportKind::Enhancement => format!(
-            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&problem={}",
+            "https://github.com/NT7S/open-hf-2800/issues/new?template={}&title={}&problem={}",
             percent_encode(tmpl),
+            percent_encode(&issue_title),
             percent_encode(summary),
         ),
         // .github/ISSUE_TEMPLATE/trial_report.yml: rig, path, metrics, os, notes
@@ -466,8 +506,9 @@ pub fn build_github_issue_url(state: &AppState, input: &DiagnosticReportInput) -
                 format!("{summary}\n\n({ver})")
             };
             format!(
-                "https://github.com/NT7S/open-hf-2800/issues/new?template={}&rig={}&path={}&metrics={}&notes={}",
+                "https://github.com/NT7S/open-hf-2800/issues/new?template={}&title={}&rig={}&path={}&metrics={}&notes={}",
                 percent_encode(tmpl),
+                percent_encode(&issue_title),
                 percent_encode(&trial_rig),
                 percent_encode(input.band_power.trim()),
                 percent_encode(&tx_evm),

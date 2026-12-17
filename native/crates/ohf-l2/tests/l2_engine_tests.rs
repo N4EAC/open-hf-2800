@@ -2328,3 +2328,240 @@ fn wide_qsy_rollback_and_narrow_toggle_keep_the_narrow_carrier_slot() {
     assert!(p.eng_a.set_narrow_only(true));
     assert_eq!(p.eng_a.get_status().session_carrier_hz, 600.0);
 }
+
+/// PR #81 review: a TX abort used to flip the sender's epoch without telling the receiver, so
+/// (a) aborting the 2nd file before any of it arrived, or (b) aborting twice in a row, put the
+/// sender back on the receiver's closed `rx_epoch` and every chunk of the next file was dropped.
+#[test]
+fn file_after_tx_abort_is_delivered_whatever_the_epoch_history_pr81() {
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S-1");
+    let rig_b = hub.attach("K5PO");
+    rig_a.set_cat_freq(Some(14_145_000.0), true);
+    rig_b.set_cat_freq(Some(14_145_000.0), true);
+
+    let rx_dir_b = std::env::temp_dir().join(format!("ohf_l2_abort_epoch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rx_dir_b);
+    let file_rx_b = Arc::new(Mutex::new(AutoFileReceiver::new(&rx_dir_b).unwrap()));
+    let done_b: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let peer_aborts_b = Arc::new(Mutex::new(0usize));
+    let mut cb_b = EngineCallbacks::default();
+    {
+        let rx_b = file_rx_b.clone();
+        let done = done_b.clone();
+        cb_b.on_stream_data = Some(Arc::new(move |sid, offset, data, fin| {
+            if sid == StreamId::File as u8 {
+                let (_, comp) = rx_b
+                    .lock()
+                    .unwrap()
+                    .feed_chunk(offset as usize, &data, fin, Some(20.0), Some("NT7S-1"));
+                if let Some(ev) = comp {
+                    done.lock().unwrap().push(ev.name);
+                }
+            }
+        }));
+        let rx_b = file_rx_b.clone();
+        let n = peer_aborts_b.clone();
+        cb_b.on_stream_abort = Some(Arc::new(move |sid, side, _by| {
+            if sid == StreamId::File as u8 && side == "rx" {
+                let _ = rx_b.lock().unwrap().abort("aborted", Some("NT7S-1"));
+                *n.lock().unwrap() += 1;
+            }
+        }));
+    }
+
+    let mut cfg_a = EngineConfig::new("NT7S-1");
+    cfg_a.cw_id_enabled = false;
+    cfg_a.initial_gear = GearId::G4;
+    let mut cfg_b = EngineConfig::new("K5PO");
+    cfg_b.cw_id_enabled = false;
+    cfg_b.initial_gear = GearId::G4;
+    let eng_a = OpenHFLinkEngine::new(cfg_a, rig_a, None, None).unwrap();
+    let eng_b = OpenHFLinkEngine::new(cfg_b, rig_b, None, None).unwrap();
+    eng_b.set_callbacks(cb_b);
+    eng_a.start();
+    eng_b.start();
+    eng_a.connect("K5PO", Some(GearId::G4), None).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            eng_a.get_status().state == "CONNECTED" && eng_b.get_status().state == "CONNECTED"
+        }),
+        "A and B should connect"
+    );
+
+    let send = |name: &str, body: &[u8]| {
+        let (framed, _) = pack_file_bytes_payload(name, body);
+        eng_a
+            .send_stream_data(StreamId::File as u8, &framed, true, Some(false), Some(true))
+            .unwrap();
+    };
+    let delivered = |name: &str| {
+        let n = name.to_owned();
+        wait_until(Duration::from_secs(8), || done_b.lock().unwrap().contains(&n))
+    };
+    let wait_peer_aborts = |want: usize| {
+        wait_until(Duration::from_secs(4), || *peer_aborts_b.lock().unwrap() >= want)
+    };
+
+    // File 1 completes: B's Stream #2 is closed on epoch 0.
+    send("one.txt", b"first file");
+    assert!(delivered("one.txt"));
+
+    // (a) File 2 is queued on epoch 1 and aborted before a single byte leaves A.
+    eng_a.set_tx_hold(true);
+    send("two.txt", &[0x22; 6_000]);
+    assert!(eng_a.abort_stream(StreamId::File as u8, "tx").unwrap());
+    eng_a.set_tx_hold(false);
+    assert!(wait_peer_aborts(1), "B must see the abort");
+    send("three.txt", b"third file after an abort before any data");
+    assert!(
+        delivered("three.txt"),
+        "file after an abort-before-data must not be dropped as a stale retransmit"
+    );
+
+    // (b) Two aborts in a row with nothing queued (double-click / /fileabort twice).
+    eng_a.abort_stream(StreamId::File as u8, "tx").unwrap();
+    eng_a.abort_stream(StreamId::File as u8, "tx").unwrap();
+    assert!(wait_peer_aborts(3), "B must see both aborts");
+    send("four.txt", b"fourth file after a double abort");
+    assert!(delivered("four.txt"), "file after a double abort must be delivered");
+    assert_eq!(std::fs::read(rx_dir_b.join("four.txt")).unwrap(), b"fourth file after a double abort");
+    assert!(!done_b.lock().unwrap().iter().any(|d| d == "two.txt"));
+
+    eng_a.stop();
+    eng_b.stop();
+    let _ = std::fs::remove_dir_all(&rx_dir_b);
+}
+
+#[test]
+fn file_stream_abort_tx_and_rx_keep_session_connected_and_allow_next_file() {
+    let hub = SimChannelHub::new();
+    let rig_a = hub.attach("NT7S-1");
+    let rig_b = hub.attach("K5PO");
+    rig_a.set_cat_freq(Some(14_145_000.0), true);
+    rig_b.set_cat_freq(Some(14_145_000.0), true);
+
+    let aborts_a: Arc<Mutex<Vec<(u8, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let aborts_b: Arc<Mutex<Vec<(u8, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_dir_b = std::env::temp_dir().join(format!("ohf_l2_abort_rx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rx_dir_b);
+    let file_rx_b = Arc::new(Mutex::new(AutoFileReceiver::new(&rx_dir_b).unwrap()));
+    let completed_files_b: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut cb_a = EngineCallbacks::default();
+    {
+        let log = aborts_a.clone();
+        cb_a.on_stream_abort = Some(Arc::new(move |sid, side, by| {
+            log.lock().unwrap().push((sid, side, by));
+        }));
+    }
+    let mut cb_b = EngineCallbacks::default();
+    {
+        let log = aborts_b.clone();
+        let rx_b = file_rx_b.clone();
+        cb_b.on_stream_abort = Some(Arc::new(move |sid, side, by| {
+            log.lock().unwrap().push((sid, side.clone(), by.clone()));
+            if sid == StreamId::File as u8 && side == "rx" {
+                let _ = rx_b.lock().unwrap().abort("aborted", Some("NT7S-1"));
+            }
+        }));
+    }
+    {
+        let rx_b = file_rx_b.clone();
+        let done_b = completed_files_b.clone();
+        cb_b.on_stream_data = Some(Arc::new(move |sid, offset, data, fin| {
+            if sid == StreamId::File as u8 {
+                let (_, comp) = rx_b
+                    .lock()
+                    .unwrap()
+                    .feed_chunk(offset as usize, &data, fin, Some(20.0), Some("NT7S-1"));
+                if let Some(ev) = comp {
+                    done_b.lock().unwrap().push(ev.name);
+                }
+            }
+        }));
+    }
+
+    let mut cfg_a = EngineConfig::new("NT7S-1");
+    cfg_a.cw_id_enabled = false;
+    cfg_a.initial_gear = GearId::G4;
+    let mut cfg_b = EngineConfig::new("K5PO");
+    cfg_b.cw_id_enabled = false;
+    cfg_b.initial_gear = GearId::G4;
+
+    let eng_a = OpenHFLinkEngine::new(cfg_a, rig_a, None, None).unwrap();
+    let eng_b = OpenHFLinkEngine::new(cfg_b, rig_b, None, None).unwrap();
+    eng_a.set_callbacks(cb_a);
+    eng_b.set_callbacks(cb_b);
+    eng_a.start();
+    eng_b.start();
+
+    eng_a.connect("K5PO", Some(GearId::G4), None).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            eng_a.get_status().state == "CONNECTED" && eng_b.get_status().state == "CONNECTED"
+        }),
+        "A and B should connect"
+    );
+
+    // 1. Sender queues a multi-burst file and immediately aborts TX side
+    let (big_framed, _) = pack_file_bytes_payload("cancel_me_tx.bin", &[0x42; 12_000]);
+    eng_a
+        .send_stream_data(StreamId::File as u8, &big_framed, true, Some(false), Some(false))
+        .unwrap();
+    assert!(eng_a.get_status().tx_queue_bytes > 0);
+
+    let aborted = eng_a.abort_stream(StreamId::File as u8, "tx").unwrap();
+    assert!(aborted);
+    assert_eq!(eng_a.get_status().tx_queue_bytes, 0, "TX abort must clear pending Stream #2 bytes");
+
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            aborts_b.lock().unwrap().iter().any(|(s, side, by)| *s == 2 && side == "rx" && by == "peer")
+        }),
+        "peer B must observe incoming (RX) abort notification when sender A aborts TX"
+    );
+    assert_eq!(eng_a.get_status().state, "CONNECTED", "TX abort must not drop QSO");
+    assert_eq!(eng_b.get_status().state, "CONNECTED", "TX abort must not drop peer QSO");
+    assert!(completed_files_b.lock().unwrap().is_empty());
+
+    // 2. Sender queues another file while TX-held; receiver aborts RX side -> sender clears TX queue
+    eng_a.set_tx_hold(true);
+    let (big2, _) = pack_file_bytes_payload("cancel_me_rx.bin", &[0x77; 12_000]);
+    eng_a
+        .send_stream_data(StreamId::File as u8, &big2, true, Some(false), Some(false))
+        .unwrap();
+    assert!(eng_a.get_status().tx_queue_bytes > 0);
+
+    // Nothing of the held file has reached B yet, so B reports no local activity (`false`); the
+    // abort still makes A drop its queued file.
+    eng_b.abort_stream(StreamId::File as u8, "rx").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            aborts_a.lock().unwrap().iter().any(|(s, side, by)| *s == 2 && side == "tx" && by == "peer")
+        }),
+        "sender A must observe outgoing (TX) abort notification when receiver B aborts RX"
+    );
+    assert_eq!(eng_a.get_status().tx_queue_bytes, 0, "peer RX abort must clear sender Stream #2 queue");
+    eng_a.set_tx_hold(false);
+
+    // 3. Subsequent file transfers cleanly over the same still-CONNECTED QSO!
+    let (good, _) = pack_file_bytes_payload("after_abort.txt", b"hello after file abort");
+    eng_a
+        .send_stream_data(StreamId::File as u8, &good, true, Some(false), Some(true))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            completed_files_b.lock().unwrap().iter().any(|n| n == "after_abort.txt")
+        }),
+        "next file after abort must complete cleanly on the same session"
+    );
+    assert_eq!(
+        std::fs::read(rx_dir_b.join("after_abort.txt")).unwrap(),
+        b"hello after file abort"
+    );
+
+    eng_a.stop();
+    eng_b.stop();
+    let _ = std::fs::remove_dir_all(&rx_dir_b);
+}

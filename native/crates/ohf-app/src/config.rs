@@ -244,6 +244,9 @@ pub struct ClientConfig {
     pub pskreporter_mode: String,
     #[serde(default)]
     pub pskreporter_include_hdr_only: bool,
+    /// Editable Rapid QSO CQ template (supports `{CALL}` and `{GRID}` placeholders, or literal text).
+    #[serde(default = "default_rapid_qso_cq")]
+    pub rapid_qso_cq: String,
 }
 
 impl Default for ClientConfig {
@@ -341,6 +344,7 @@ impl Default for ClientConfig {
             pskreporter_port: default_pskreporter_port(),
             pskreporter_mode: default_pskreporter_mode(),
             pskreporter_include_hdr_only: false,
+            rapid_qso_cq: default_rapid_qso_cq(),
         }
     }
 }
@@ -367,6 +371,11 @@ fn default_bandplan_profile_id() -> String {
 pub const DEFAULT_PSKREPORTER_HOST: &str = ohf_proto::pskreporter::DEFAULT_HOST;
 pub const DEFAULT_PSKREPORTER_PORT: u16 = ohf_proto::pskreporter::DEFAULT_PORT;
 pub const DEFAULT_PSKREPORTER_MODE: &str = "";
+pub const DEFAULT_RAPID_QSO_CQ: &str = "CQ DE {CALL} {GRID}";
+
+fn default_rapid_qso_cq() -> String {
+    DEFAULT_RAPID_QSO_CQ.to_owned()
+}
 
 fn default_pskreporter_host() -> String {
     DEFAULT_PSKREPORTER_HOST.to_owned()
@@ -595,6 +604,37 @@ impl ClientConfig {
             self.ptt_kind,
             PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
         ) && !self.audio_backend.trim().eq_ignore_ascii_case("udp")
+    }
+
+    /// Warning when the saved PSKReporter toggle disagrees with how the running daemon was started
+    /// (`LinkStatus.pskreporter_active`). `None` when they agree, when the daemon does not say, or
+    /// in Remote mode, where local Setup cannot restart the daemon (see
+    /// [`Self::pskreporter_setup_warnings`]). Reporting that is enabled but skipped or paused (no
+    /// grid, bad callsign, simulated UDP backend with a live target) is not a mismatch: the setup
+    /// warnings explain those and a restart would not change them.
+    pub fn pskreporter_running_mismatch_warning(
+        &self,
+        running_enabled: Option<bool>,
+    ) -> Option<&'static str> {
+        let running = running_enabled?;
+        if self.daemon_mode == DaemonMode::Remote {
+            return None;
+        }
+        let host = self.effective_pskreporter_host();
+        let expected_running = self.pskreporter_enabled
+            && !ohf_proto::pskreporter::udp_backend_blocks_live_reporting(
+                &self.audio_backend,
+                &host,
+                self.effective_pskreporter_port(),
+            );
+        if running == expected_running {
+            return None;
+        }
+        Some(if expected_running {
+            "PSKReporter setting is ON, but the running modem was started without it \u{2014} restart the modem to start spotting."
+        } else {
+            "PSKReporter setting is OFF, but the running modem is still reporting \u{2014} restart the modem to stop spotting."
+        })
     }
 
     /// Why PSKReporter would send nothing with this config (empty when it is off or ready).
