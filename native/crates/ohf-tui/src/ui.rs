@@ -857,20 +857,11 @@ fn render_queue_and_logs(
 
 fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
     let mut psk_warnings = st.config.pskreporter_setup_warnings();
-    if let Some(active) = st
-        .link_status
-        .as_ref()
-        .and_then(|ls| ls.pskreporter_active)
-    {
-        if st.config.pskreporter_enabled && !active {
-            psk_warnings.push(
-                "Saved setting is ON, but the running daemon started WITHOUT PSKReporter. Press S (Save & Reconnect) to restart the daemon with spotting active.",
-            );
-        } else if !st.config.pskreporter_enabled && active {
-            psk_warnings.push(
-                "Saved setting is OFF, but the running daemon is still reporting to PSKReporter. Press S (Save & Reconnect) to restart without spotting.",
-            );
-        }
+    let running_psk = matches!(st.conn_state, ConnectionState::Connected { .. })
+        .then(|| st.link_status.as_ref().and_then(|ls| ls.pskreporter_active))
+        .flatten();
+    if let Some(warning) = st.config.pskreporter_running_mismatch_warning(running_psk) {
+        psk_warnings.push(warning);
     }
     let bottom_h = if psk_warnings.is_empty() {
         4
@@ -1353,8 +1344,21 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
         frame.set_cursor_position((cur_x, rows[0].y + 1));
     }
 
-    // Bottom notice / safety bar
-    let status_line = if let Some((msg, is_err)) = &app.status_banner {
+    // Bottom notice / safety bar: async daemon notices newer than the local banner win so
+    // rejections (e.g. STREAM_ABORT against an older peer) are never hidden behind a green banner.
+    let status_line = if st.last_notice_seq > app.status_banner_notice_seq {
+        if let Some(notice) = &st.last_notice {
+            Line::from(Span::styled(
+                notice.as_str(),
+                Style::default().fg(Color::Yellow),
+            ))
+        } else {
+            Line::from(Span::styled(
+                "F10/Ctrl+A Abort | F8/Ctrl+T Hold | F9 ID | F2 RF Deck | 1-6 Tabs | F1 Help | Ctrl+Q Quit",
+                Style::default().fg(Color::DarkGray),
+            ))
+        }
+    } else if let Some((msg, is_err)) = &app.status_banner {
         Line::from(Span::styled(
             msg.as_str(),
             Style::default().fg(if *is_err { Color::LightRed } else { Color::LightGreen }),
@@ -1680,6 +1684,47 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn async_daemon_rejection_supersedes_local_banner_and_offline_hides_psk_mismatch() {
+        let mut app = seeded_app();
+        // Local command banner set (e.g. /fileabort)
+        app.set_notice("Requested abort of outgoing (TX) file transfer...", false);
+        let screen_before = render_to_string(&app, 120, 30);
+        assert!(screen_before.contains("Requested abort of outgoing (TX) file transfer..."));
+
+        // Async daemon rejection arrives via set_last_notice -> must supersede local green banner!
+        app.ctrl.state.lock().unwrap().set_last_notice(
+            "The connected station runs an older version that cannot abort a file transfer; disconnect to stop it.",
+        );
+        let screen_after = render_to_string(&app, 120, 30);
+        assert!(
+            screen_after.contains("older version"),
+            "async daemon rejection must supersede older local banner:\n{screen_after}"
+        );
+
+        // Next local command banner takes precedence again
+        app.set_notice("Disconnect requested.", false);
+        let screen_next = render_to_string(&app, 120, 30);
+        assert!(screen_next.contains("Disconnect requested."));
+
+        // Low #1: Setup PSKReporter mismatch warning is hidden while offline even with stale link_status
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.daemon_mode = ohf_app::DaemonMode::ManagedLocal;
+            st.config.pskreporter_enabled = true;
+            st.conn_state = ConnectionState::Disconnected;
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.pskreporter_active = Some(false);
+            }
+        }
+        app.active_tab = TuiTab::Setup;
+        let setup_offline = render_to_string(&app, 120, 30);
+        assert!(
+            !setup_offline.contains("running modem was started without"),
+            "offline Setup must not show stale running-daemon mismatch warning"
+        );
     }
 
     fn color_name(c: Color) -> &'static str {

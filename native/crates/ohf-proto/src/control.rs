@@ -639,7 +639,8 @@ pub struct LinkStatus {
     /// Antenna/ATU band whitelist (e.g. `["40m", "20m"]`) allowed to auto-accept cross-band QSY requests.
     #[serde(default)]
     pub qsy_auto_bands: Vec<String>,
-    /// Whether the running daemon currently has PSKReporter spotting active (`None` on older daemons).
+    /// Whether the running daemon was started with PSKReporter spotting enabled (`--pskreporter`),
+    /// even if reporting is paused for a missing grid / invalid callsign (`None` on older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pskreporter_active: Option<bool>,
 }

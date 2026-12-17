@@ -1454,7 +1454,8 @@ impl L2ApiServer {
                             } else {
                                 "Aborted by operator"
                             };
-                            if let Some(ev) = fr_m.lock().unwrap().abort(reason, peer.as_deref()) {
+                            let ev = fr_m.lock().unwrap().abort(reason, peer.as_deref());
+                            if let Some(ev) = ev {
                                 i_abort.emit_file_rx_events(vec![ev]);
                             }
                         }

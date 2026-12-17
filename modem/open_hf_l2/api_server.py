@@ -124,8 +124,10 @@ class L2ApiServer:
         self._last_status_key: tuple[Any, ...] | None = None
         self._last_busy: bool | None = None
         self._last_busy_snapshot = time.monotonic()
+        self._file_rx_lock = threading.Lock()
+        self._file_rx_pending_events: list[dict[str, Any]] = []
         self.file_receiver: AutoFileReceiver | None = (
-            AutoFileReceiver(Path(rx_dir), on_event=self._broadcast) if rx_dir else None
+            AutoFileReceiver(Path(rx_dir), on_event=self._queue_file_rx_event) if rx_dir else None
         )
 
         # Chain engine callbacks (preserving any existing callbacks, e.g. WinlinkTncShim!)
@@ -234,6 +236,15 @@ class L2ApiServer:
                 except OSError:
                     pass
 
+    def _queue_file_rx_event(self, ev: dict[str, Any]) -> None:
+        """Buffer FILE_RX events while `_file_rx_lock` is held so TCP broadcast runs lock-free."""
+        self._file_rx_pending_events.append(ev)
+
+    def _drain_file_rx_events_locked(self) -> list[dict[str, Any]]:
+        events = list(self._file_rx_pending_events)
+        self._file_rx_pending_events.clear()
+        return events
+
     def _on_stream_data(self, stream_id: int, offset: int, data: bytes, fin: bool) -> None:
         self._broadcast(
             {
@@ -246,7 +257,11 @@ class L2ApiServer:
         )
         if stream_id == FILE_STREAM_ID and self.file_receiver is not None:
             peer_s = self.engine.peer_addr.format() if self.engine.peer_addr is not None else None
-            self.file_receiver.feed_chunk(offset, data, fin, snr_db=self.engine.last_rx_snr_db, peer=peer_s)
+            with self._file_rx_lock:
+                self.file_receiver.feed_chunk(offset, data, fin, snr_db=self.engine.last_rx_snr_db, peer=peer_s)
+                events = self._drain_file_rx_events_locked()
+            for ev in events:
+                self._broadcast(ev)
         if self._prev_on_stream_data is not None:
             self._prev_on_stream_data(stream_id, offset, data, fin)
 
@@ -277,12 +292,13 @@ class L2ApiServer:
     def _on_state_change(self, state: str, peer: str | None) -> None:
         self._broadcast({"event": "STATE", "state": state, "peer": peer})
         # If auto-receive inbox has a partial file on disk from THIS SAME peer when reconnecting, request STREAM_RESUME!
-        if (
-            state == "CONNECTED"
-            and self.file_receiver is not None
-            and self.file_receiver.can_resume_from(peer)
-        ):
-            self.engine.request_stream_resume(FILE_STREAM_ID, self.file_receiver.partial_bytes)
+        if state == "CONNECTED" and self.file_receiver is not None:
+            resume_off = 0
+            with self._file_rx_lock:
+                if self.file_receiver.can_resume_from(peer):
+                    resume_off = self.file_receiver.partial_bytes
+            if resume_off > 0:
+                self.engine.request_stream_resume(FILE_STREAM_ID, resume_off)
         if self._prev_on_state_change is not None:
             self._prev_on_state_change(state, peer)
 
@@ -403,7 +419,11 @@ class L2ApiServer:
         if stream_id == FILE_STREAM_ID and side == "rx" and self.file_receiver is not None:
             reason = "Aborted by peer" if by == "peer" else "Aborted by operator"
             peer = self.engine.peer_addr.format() if self.engine.peer_addr is not None else None
-            self.file_receiver.abort(reason=reason, peer=peer)
+            with self._file_rx_lock:
+                self.file_receiver.abort(reason=reason, peer=peer)
+                events = self._drain_file_rx_events_locked()
+            for ev in events:
+                self._broadcast(ev)
         self._broadcast({"event": "STREAM_ABORT", "stream_id": stream_id, "side": side, "by": by})
         if self._prev_on_stream_abort is not None:
             self._prev_on_stream_abort(stream_id, side, by)

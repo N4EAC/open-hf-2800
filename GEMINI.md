@@ -621,6 +621,43 @@ Verified on `random`: workspace tests **393 passed, 0 failed, 1 ignored**; clipp
 
 Verified on `random`: workspace tests **398 passed, 0 failed, 1 ignored**; clippy `-D warnings` clean (no rustfmt on random, so formatting is unchecked). Python: `test_wave3_l1_v2`, `test_qso_beacon_aprs`, `test_header_consistency`, `test_m3_review_hardening`, `test_phase3` pass. Undo-check: dropping the off-center-slot rule, the blank-host fallback, the `ohf-qso` N1 default, or the Python narrow EB branch each makes its new test fail.
 
+## PR #81 — File-transfer abort, message RF frequency, editable Rapid QSO CQ (`feat/v0.5.3-ux-polish-and-file-abort`)
+
+### Claude's review fixes (2026-12-17)
+
+1. **Abort carries the next epoch.** STREAM_RESUME abort meta is now `{rx_offset: 0, abort: true, side, epoch}`, where `epoch` is the stream epoch the *next* transfer uses. On a peer TX abort the receiver sets `rx_epoch = epoch ^ 1` with `rx_closed = true`, and on a peer RX abort the sender sets `tx_epoch = epoch`. Before this, the sender flipped its epoch without telling the receiver. Two cases then put the next file on the receiver's closed epoch, and every chunk of it was dropped: aborting the 2nd+ file before any data arrived, and aborting twice in a row.
+2. **Local RX abort closes the stream** (`rx_closed = true`, epoch kept, peer told `rx_epoch ^ 1`). Late bursts of the aborted file are dropped instead of being spliced into the next one.
+3. **Receiver adopts a new epoch on an open stream.** `deliver_stream_data` (Rust) and the Python mirror reopen when `ep != rx_epoch` even if not closed. A sender only flips after a fully ACKed transfer or an abort, so this recovers a lost abort frame.
+4. **Mixed bursts:** `purge_stream_tx_locked` / `_purge_stream_tx_locked` drop the aborted stream's subframes from an in-flight DATA_BURST and re-queue the other streams' subframes. Previously only an all-file burst was dropped, so chat+file bursts kept retransmitting stale file bytes.
+5. **Older peers:** new CONNECT/CONN_ACK capability `stream_abort` (`CAP_STREAM_ABORT`, always advertised). While connected, an abort toward a peer that lacks it is refused with an error the GUI/TUI shows; older peers read the frame as a resume request and clear the wrong side.
+6. **Transfer cards:** STREAM_ABORT marks *every* unfinished card in that direction, because the daemon drops the whole Stream #2 queue. The old handler marked only the newest card, leaving the file on the air "sending" forever.
+7. **CQ parity and placeholders:** GUI `cq_input` (main CQ / Auto-CQ) now starts from `format_rapid_qso_cq`, the same text the TUI `/cq` and `/autocq` send. `{CALL}` / `{GRID}` now match in any case.
+8. **PSKReporter mismatch:**
+   - `LinkStatus.pskreporter_active` now means "daemon started with `--pskreporter`" (paused reporting is not a mismatch, because a restart does not fix it).
+   - The shared wording lives in `ClientConfig::pskreporter_running_mismatch_warning`, used by both GUI and TUI.
+   - The warning is skipped in Remote mode.
+
+Tests:
+- Rust:
+  - `stream_abort_gates_on_peer_cap_carries_epoch_and_strips_mixed_burst_pr81` (engine.rs)
+  - `file_after_tx_abort_is_delivered_whatever_the_epoch_history_pr81` (l2_engine_tests.rs)
+  - `stream_abort_marks_every_queued_card_and_cq_placeholders_ignore_case_pr81` and `pskreporter_mismatch_warning_only_when_restart_helps_pr81` (ohf-app lib.rs)
+- Python: `test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81` (two-station, mirrors both Rust engine tests).
+- The existing `file_stream_abort_tx_and_rx_keep_session_connected_and_allow_next_file` no longer asserts `true` from B's RX abort. Nothing had arrived, and a stream that is merely closed no longer counts as activity.
+
+Verified on `random`:
+- Clippy `-D warnings` is clean.
+- Workspace tests: 410 passed, 0 failed, 1 ignored.
+- Python ground-rule suites pass; the only other Python failures are the four known local-environment ones.
+- Undo-check: reverting the receiver epoch handoff, the mixed-burst strip, the all-cards loop, or the Python equivalents makes the matching new test fail.
+
+**NVIS bench gate is now a multi-seed mean** (`weak_signal_overdriven_pa_and_moderate_fading_acm_regressions`, `qso_efficiency_tests.rs`).
+- The old gate was a single seeded run of `nvis_40m_3hz_20db` that had to reach ≥ 2000 bps.
+- Adding the `stream_abort` capability makes CONNECT/CONN_ACK 13 bytes longer, which reshuffled that one fading run from 2393 to 1616 bps.
+- Seed sweep 1007–1018: before the capability, mean 1774 bps with 1/12 seeds ≥ 2000; after, mean 1732 bps with 2/12 ≥ 2000. Both land on the same discrete rate levels, so the old gate passed on a lucky seed.
+- The new gate runs seeds 1007–1014. Every run must complete with a good SHA-256 and stay under the Genie-L2 bound, and the mean must be ≥ 1650 bps (before 1806, after 1853 for those 8 seeds).
+- Any change to frame bytes reshuffles single-seed results. Recalibrate this gate from a seed sweep, never from one run.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

@@ -366,12 +366,10 @@ impl AutoFileReceiver {
     ) -> (Vec<FileRxEvent>, Option<FileRxEvent>) {
         let mut events = Vec::new();
 
-        if offset == 0 && !self.buf.is_empty() {
-            self.buf.clear();
-            self.hdr = None;
-            self.announced_start = false;
-            self.set_partial_peer(None);
-            let _ = fs::remove_file(&self.part_path);
+        if offset == 0 && (!self.buf.is_empty() || self.hdr.is_some() || self.announced_start) {
+            if let Some(ab) = self.abort("Replaced by new transfer", peer) {
+                events.push(ab);
+            }
         }
         if offset == 0 {
             self.rejected = false;
@@ -707,6 +705,18 @@ mod tests {
         let d2 = done2.expect("subsequent file should complete cleanly");
         assert_eq!(d2.sha_ok, Some(true));
         assert_eq!(fs::read(dir.join("next.txt")).unwrap(), b"clean second file");
+
+        // Finding #7: offset-0 replacement of an active partial transfer emits "aborted" first
+        let (part_a, _) = pack_file_bytes_payload("lost_abort.bin", &[b'Z'; 4096]);
+        let (evs_a, _) = rx.feed_chunk(0, &part_a[..part_a.len() / 2], false, Some(14.0), Some("K5PO"));
+        assert_eq!(evs_a[0].phase, "start");
+        let (part_b, _) = pack_file_bytes_payload("replacement.txt", b"brand new file");
+        let (evs_b, done_b) = rx.feed_chunk(0, &part_b, true, Some(15.0), Some("K5PO"));
+        assert!(
+            evs_b.iter().any(|e| e.phase == "aborted" && e.name == "lost_abort.bin"),
+            "offset-0 replacement must emit aborted event for replaced file: {evs_b:?}"
+        );
+        assert_eq!(done_b.expect("replacement file completes").sha_ok, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
     }

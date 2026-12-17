@@ -54,6 +54,11 @@ pub struct OhfGuiApp {
     last_narrow_only: bool,
     chat_input: String,
     cq_input: String,
+    /// Last auto-expanded `rapid_qso_cq` value placed in `cq_input`, so updating callsign/grid in
+    /// the First-Run Wizard or Setup (or editing Tab 2 `CQ Msg:`) refreshes `cq_input` unless the
+    /// operator manually typed custom text into Tab 1.
+    cq_input_auto: String,
+    rapid_cq_dirty: bool,
     auto_cq_interval_sec: u32,
     auto_cq_timeout_min: u32,
     auto_cq_stop_on_reply: bool,
@@ -152,7 +157,6 @@ impl OhfGuiApp {
         let (
             first_run,
             freq_mhz,
-            grid,
             acq_iv,
             acq_to,
             acq_stop,
@@ -163,12 +167,12 @@ impl OhfGuiApp {
             default_tg_text,
             auto_bands_text,
             narrow_only_init,
+            cq_text_init,
         ) = {
             let st = ctrl.state.lock().unwrap();
             (
                 !st.config.first_run_complete,
                 format!("{:.3}", st.config.manual_freq_hz / 1e6),
-                st.config.grid.clone(),
                 st.config.auto_cq_interval_sec,
                 st.config.auto_cq_timeout_min,
                 st.config.auto_cq_stop_on_reply,
@@ -179,6 +183,12 @@ impl OhfGuiApp {
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
                 st.config.narrow_only,
+                // Same expanded `rapid_qso_cq` text the TUI `/cq` and `/autocq` send by default.
+                format_rapid_qso_cq(
+                    &st.config.rapid_qso_cq,
+                    &st.config.callsign,
+                    &st.config.grid,
+                ),
             )
         };
         let _ = ensure_qsl_templates_seeded(&qsl_dir);
@@ -209,7 +219,9 @@ impl OhfGuiApp {
             last_wide_connect_gear: "G2".into(),
             last_narrow_only: narrow_only_init,
             chat_input: String::new(),
-            cq_input: format!("CQ CQ OPEN-HF-2800 {}", grid).trim().to_owned(),
+            cq_input: cq_text_init.clone(),
+            cq_input_auto: cq_text_init,
+            rapid_cq_dirty: false,
             auto_cq_interval_sec: acq_iv,
             auto_cq_timeout_min: acq_to,
             auto_cq_stop_on_reply: acq_stop,
@@ -1980,8 +1992,10 @@ impl OhfGuiApp {
                 );
             if cq_resp.changed() {
                 self.ctrl.state.lock().unwrap().config.rapid_qso_cq = rapid_cq_tmpl.clone();
+                self.rapid_cq_dirty = true;
             }
-            if cq_resp.lost_focus() {
+            if cq_resp.lost_focus() && self.rapid_cq_dirty {
+                self.rapid_cq_dirty = false;
                 self.ctrl.save_config();
             }
             ui.add(
@@ -3071,18 +3085,14 @@ impl OhfGuiApp {
                             )
                             .on_hover_text(psk_hover);
                         });
-                        if let Some(active) = running_pskreporter_active {
-                            if active != cfg.pskreporter_enabled {
-                                ui.label(
-                                    RichText::new(if active {
-                                        "Running modem still has PSKReporter ON — click 'Save & Start / Restart Modem' to disable."
-                                    } else {
-                                        "Running modem currently has PSKReporter OFF — click 'Save & Start / Restart Modem' to apply."
-                                    })
+                        if let Some(warning) =
+                            cfg.pskreporter_running_mismatch_warning(running_pskreporter_active)
+                        {
+                            ui.label(
+                                RichText::new(warning)
                                     .size(11.0)
                                     .color(Color32::from_rgb(245, 200, 100)),
-                                );
-                            }
+                            );
                         }
                         for warning in cfg.pskreporter_setup_warnings() {
                             ui.label(
@@ -4155,8 +4165,35 @@ impl OhfGuiApp {
     }
 }
 
+fn sync_auto_cq_text(cq_input: &mut String, cq_input_auto: &mut String, expanded: String) {
+    if expanded != *cq_input_auto {
+        if cq_input.trim().is_empty() || *cq_input == *cq_input_auto {
+            *cq_input = expanded.clone();
+        }
+        *cq_input_auto = expanded;
+    }
+}
+
+impl OhfGuiApp {
+    /// Keep Tab 1's `cq_input` synchronized with `config.rapid_qso_cq`, `callsign`, and `grid`
+    /// whenever the operator hasn't typed a custom override into Tab 1 (prevents first-run
+    /// `"CQ DE N0CALL"` from sticking after the First-Run Wizard or Setup edits).
+    fn sync_auto_cq_input(&mut self) {
+        let expanded = {
+            let st = self.ctrl.state.lock().unwrap();
+            format_rapid_qso_cq(
+                &st.config.rapid_qso_cq,
+                &st.config.callsign,
+                &st.config.grid,
+            )
+        };
+        sync_auto_cq_text(&mut self.cq_input, &mut self.cq_input_auto, expanded);
+    }
+}
+
 impl eframe::App for OhfGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_auto_cq_input();
         if self.log_render_stats {
             self.stats_window_frames += 1;
             let elapsed = self.stats_window_start.elapsed().as_secs_f64();
@@ -4424,6 +4461,10 @@ impl eframe::App for OhfGuiApp {
     }
 
     fn on_exit(&mut self) {
+        if self.rapid_cq_dirty {
+            self.rapid_cq_dirty = false;
+            self.ctrl.save_config();
+        }
         let cal_active = self.cal_hold_active
             || self
                 .ctrl
@@ -6027,6 +6068,29 @@ mod cat_ui_tests {
             g = step_tx_gain(g, 1);
         }
         assert_eq!(g, 1.00);
+    }
+
+    #[test]
+    fn sync_auto_cq_text_updates_after_wizard_and_preserves_manual_edits() {
+        let mut cq_input = "CQ DE N0CALL".to_owned();
+        let mut cq_auto = cq_input.clone();
+
+        // Completing First-Run Wizard replaces "CQ DE N0CALL" with real callsign & grid
+        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85kc".into());
+        assert_eq!(cq_input, "CQ DE W7XYZ CN85kc");
+
+        // Editing Tab 2 CQ Msg template updates Tab 1 automatically while untouched
+        sync_auto_cq_text(
+            &mut cq_input,
+            &mut cq_auto,
+            "CQ POTA US-1234 DE W7XYZ CN85kc".into(),
+        );
+        assert_eq!(cq_input, "CQ POTA US-1234 DE W7XYZ CN85kc");
+
+        // Manual edit in Tab 1 is preserved across later config changes
+        cq_input = "CQ DX W7XYZ".into();
+        sync_auto_cq_text(&mut cq_input, &mut cq_auto, "CQ DE W7XYZ CN85".into());
+        assert_eq!(cq_input, "CQ DX W7XYZ");
     }
 
     #[test]

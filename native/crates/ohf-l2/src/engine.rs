@@ -574,6 +574,12 @@ struct SubframeState {
     epoch: u8,
 }
 
+/// CONNECT / CONN_ACK capability advertising that this station understands the
+/// `StreamResume {abort: true, side, epoch}` file-transfer abort signal. Aborts are only sent to
+/// peers that advertise it: older peers read the frame as a plain resume request and would clear
+/// the wrong side of the stream.
+pub const CAP_STREAM_ABORT: &str = "stream_abort";
+
 #[derive(Debug, Clone)]
 struct InFlightFrame {
     seq: u16,
@@ -606,6 +612,10 @@ pub struct StreamState {
     pub tx_acked_offset: u64,
     pub rx_offset: u64,
     pub rx_closed: bool,
+    /// True when `rx_closed` came from an abort (local RX abort or peer TX abort), so any further
+    /// bursts arriving on `rx_epoch` re-emit `StreamResume {abort: true, side: "rx"}` instead of
+    /// silently SACKing them into `/dev/null`.
+    pub rx_aborted: bool,
     pub rx_fin_offset: Option<u64>,
     pub rx_epoch: u8,
     pub tx_closed: bool,
@@ -631,6 +641,7 @@ impl StreamState {
             tx_acked_offset: resume_offset,
             rx_offset: resume_offset,
             rx_closed: false,
+            rx_aborted: false,
             rx_fin_offset: None,
             rx_epoch: 0,
             tx_closed: false,
@@ -915,6 +926,65 @@ impl EngineState {
         } else {
             None
         }
+    }
+
+    /// Return the existing [`StreamState`] for `stream_id` without mutating its TX offsets,
+    /// epoch, or `urgent`/`compressible` flags — or insert a fresh default state if absent.
+    ///
+    /// Unlike [`Self::open_stream_locked`], this is safe to call from `abort_stream` and
+    /// `handle_stream_resume`: calling `open_stream_locked` on an existing stream whose `tx_buf`
+    /// is drained into `in_flight` (`tx_closed && tx_buf.is_empty()`) would prematurely flip
+    /// `tx_epoch` and wipe active TX state.
+    fn get_or_create_stream_locked(&mut self, stream_id: u8) -> &mut StreamState {
+        let urgent = stream_id == StreamId::Chat as u8;
+        self.streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamState::new(stream_id, String::new(), true, urgent, 0))
+    }
+
+    /// Queue a `StreamResume {rx_offset: 0, abort: true, side: "rx", epoch: next_epoch}` control
+    /// frame unless an identical abort for `stream_id` is already queued.
+    fn queue_rx_abort_reply_locked(
+        &mut self,
+        stream_id: u8,
+        next_epoch: u8,
+        dial_hz: Option<f64>,
+    ) {
+        if self.link_state != LinkState::Connected {
+            return;
+        }
+        let Some(peer) = self.peer_addr.clone() else {
+            return;
+        };
+        if !self.peer_capabilities.iter().any(|c| c == CAP_STREAM_ABORT) {
+            return;
+        }
+        let already_queued = self.pending_control_tx.iter().any(|p| {
+            p.frame.ftype == FrameType::StreamResume
+                && p.frame.stream_id == stream_id
+                && p.frame.meta_get("abort").and_then(cbor_as_bool).unwrap_or(false)
+                && p.frame
+                    .meta_get("side")
+                    .and_then(cbor_as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("rx"))
+        });
+        if already_queued {
+            return;
+        }
+        let seq = self.alloc_seq();
+        let mut frame = L2Frame::new(FrameType::StreamResume, self.session_local_addr(), peer);
+        frame.seq = seq;
+        frame.stream_id = stream_id;
+        frame.session_id = self.session_id;
+        frame.meta = vec![
+            cbor_kv("rx_offset", CborValue::Integer(0.into())),
+            cbor_kv("abort", CborValue::Bool(true)),
+            cbor_kv("side", CborValue::Text("rx".to_owned())),
+            cbor_kv("epoch", CborValue::Integer(i64::from(next_epoch & 1).into())),
+        ];
+        let ctrl_g = self.control_gear;
+        let c_hz = self.session_carrier_hz;
+        self.queue_control_tx_locked(frame, ctrl_g, c_hz, true, dial_hz);
     }
 
     fn open_stream_locked(
@@ -1598,6 +1668,35 @@ impl EngineState {
         Some((frame, gear.gear_id, chosen))
     }
 
+    /// Remove every pending (in-flight or retry) piece of `stream_id` from the TX path after an
+    /// abort. A DATA frame on the stream is dropped; a mixed DATA_BURST keeps its other streams'
+    /// subframes by moving them to the front of `retry_subframes` so they are re-packed without
+    /// the aborted data. Returns whether anything was removed.
+    fn purge_stream_tx_locked(&mut self, stream_id: u8) -> bool {
+        let before_retries = self.retry_subframes.len();
+        self.retry_subframes.retain(|sf| sf.stream_id != stream_id);
+        let mut removed = self.retry_subframes.len() != before_retries;
+        let hit = self.in_flight.as_ref().is_some_and(|inf| match inf.frame.ftype {
+            FrameType::Data => inf.frame.stream_id == stream_id,
+            FrameType::DataBurst => inf.subframes.iter().any(|sf| sf.stream_id == stream_id),
+            _ => false,
+        });
+        if hit {
+            let inf = self.in_flight.take().expect("in_flight checked above");
+            let mut keep: Vec<SubframeState> = inf
+                .subframes
+                .into_iter()
+                .filter(|sf| sf.stream_id != stream_id)
+                .collect();
+            if !keep.is_empty() {
+                keep.append(&mut self.retry_subframes);
+                self.retry_subframes = keep;
+            }
+            removed = true;
+        }
+        removed
+    }
+
     fn rechunk_in_flight_for_current_gear_locked(&mut self) -> bool {
         let Some(inf) = self.in_flight.clone() else {
             return false;
@@ -1697,12 +1796,16 @@ impl EngineState {
         let st = self.streams.get_mut(&stream_id).unwrap();
         let mut off = stream_offset;
         let ep = tx_epoch & 1;
-        if st.rx_closed {
-            if ep == st.rx_epoch {
+        // A different epoch on an open stream means the sender aborted the transfer and restarted
+        // (and its abort frame was lost): the sender only flips its epoch after the previous
+        // transfer was fully acknowledged (we are then closed) or after an abort.
+        if st.rx_closed || ep != st.rx_epoch {
+            if st.rx_closed && ep == st.rx_epoch {
                 return Vec::new();
             }
             st.rx_offset = 0;
             st.rx_closed = false;
+            st.rx_aborted = false;
             st.rx_fin_offset = None;
             st.rx_ooo.clear();
             st.rx_epoch = ep;
@@ -2101,7 +2204,13 @@ impl OpenHFLinkEngine {
             local_addr,
             local_aliases: Vec::new(),
             active_called_addr: None,
-            capabilities: config.capabilities,
+            capabilities: {
+                let mut caps = config.capabilities;
+                if !caps.iter().any(|c| c == CAP_STREAM_ABORT) {
+                    caps.push(CAP_STREAM_ABORT.to_owned());
+                }
+                caps
+            },
             peer_capabilities: Vec::new(),
             peer_wide_n1_bridge: false,
             narrow_only,
@@ -3028,10 +3137,14 @@ impl OpenHFLinkEngine {
     /// Abort an in-progress outgoing (`side == "tx"`) or incoming (`side == "rx"`) stream transfer
     /// without dropping the active L2 connection.
     ///
-    /// Wire compatibility: signals the peer via `FrameType::StreamResume` (`0x05`) carrying
-    /// `{"rx_offset": 0, "abort": true, "side": "tx"|"rx"}`. Older peers that ignore the unknown
-    /// `"abort"` key still clear their TX queue and retry subframes on RX abort, while updated
-    /// peers cleanly reset both sides and notify their UI.
+    /// Wire format: `FrameType::StreamResume` (`0x05`) carrying
+    /// `{"rx_offset": 0, "abort": true, "side": "tx"|"rx", "epoch": <next transfer epoch>}`.
+    /// `epoch` is the stream epoch the *next* transfer will use, so the receiver accepts only
+    /// that epoch and drops late data of the aborted one, however many aborts happened before.
+    ///
+    /// Older peers read this frame as a plain resume request (and would clear their own TX
+    /// queue), so while connected the abort is refused unless the peer advertised
+    /// [`CAP_STREAM_ABORT`].
     pub fn abort_stream(&self, stream_id: u8, side: &str) -> Result<bool, String> {
         let side_norm = side.trim().to_ascii_lowercase();
         if side_norm != "tx" && side_norm != "rx" {
@@ -3040,9 +3153,24 @@ impl OpenHFLinkEngine {
         let dial_hz = self.core.backend.cached_dial_freq_hz();
         let (had_activity, trace_msg) = {
             let mut st = self.core.state.lock().unwrap();
+            let connected_peer = if st.link_state == LinkState::Connected {
+                st.peer_addr.clone()
+            } else {
+                None
+            };
+            if connected_peer.is_some()
+                && !st.peer_capabilities.iter().any(|c| c == CAP_STREAM_ABORT)
+            {
+                return Err(
+                    "The connected station runs an older version that cannot abort a file \
+                     transfer; disconnect to stop it."
+                        .to_owned(),
+                );
+            }
             let mut active = false;
+            let next_epoch;
             if side_norm == "tx" {
-                let s = st.open_stream_locked(stream_id, "", true, false, 0);
+                let s = st.get_or_create_stream_locked(stream_id);
                 if !s.tx_buf.is_empty() || s.tx_closed || s.tx_offset > 0 || s.tx_acked_offset > 0 {
                     active = true;
                 }
@@ -3051,52 +3179,41 @@ impl OpenHFLinkEngine {
                 s.tx_acked_offset = 0;
                 s.tx_closed = false;
                 s.tx_epoch ^= 1;
-
-                let before_retries = st.retry_subframes.len();
-                st.retry_subframes.retain(|sf| sf.stream_id != stream_id);
-                if st.retry_subframes.len() != before_retries {
-                    active = true;
-                }
-
-                let drop_inflight = st.in_flight.as_ref().is_some_and(|inf| {
-                    (inf.frame.ftype == FrameType::Data && inf.frame.stream_id == stream_id)
-                        || (inf.frame.ftype == FrameType::DataBurst
-                            && !inf.subframes.is_empty()
-                            && inf.subframes.iter().all(|sf| sf.stream_id == stream_id))
-                });
-                if drop_inflight {
-                    st.in_flight = None;
+                next_epoch = s.tx_epoch & 1;
+                if st.purge_stream_tx_locked(stream_id) {
                     active = true;
                 }
             } else {
-                let s = st.open_stream_locked(stream_id, "", true, false, 0);
-                if s.rx_offset > 0 || !s.rx_ooo.is_empty() || s.rx_fin_offset.is_some() || s.rx_closed {
+                let s = st.get_or_create_stream_locked(stream_id);
+                if s.rx_offset > 0 || !s.rx_ooo.is_empty() || s.rx_fin_offset.is_some() {
                     active = true;
                 }
                 s.rx_offset = 0;
                 s.rx_fin_offset = None;
                 s.rx_ooo.clear();
-                // Keep `rx_closed = false` on local RX abort so even an older peer that resets
-                // `tx_offset = 0` without flipping `tx_epoch` can start a subsequent file cleanly.
-                s.rx_closed = false;
+                // Close the stream on the aborted epoch so late bursts of the aborted file (on
+                // air before the peer saw the abort) are dropped instead of being spliced into
+                // the next file; the peer restarts at `rx_epoch ^ 1`.
+                s.rx_closed = true;
+                s.rx_aborted = true;
+                next_epoch = (s.rx_epoch & 1) ^ 1;
             }
 
-            if st.link_state == LinkState::Connected {
-                if let Some(peer) = st.peer_addr.clone() {
-                    let seq = st.alloc_seq();
-                    let mut frame = L2Frame::new(FrameType::StreamResume, st.session_local_addr(), peer);
-                    frame.seq = seq;
-                    frame.stream_id = stream_id;
-                    frame.session_id = st.session_id;
-                    frame.meta = vec![
-                        cbor_kv("rx_offset", CborValue::Integer(0.into())),
-                        cbor_kv("abort", CborValue::Bool(true)),
-                        cbor_kv("side", CborValue::Text(side_norm.clone())),
-                    ];
-                    let ctrl_g = st.control_gear;
-                    let c_hz = st.session_carrier_hz;
-                    st.queue_control_tx_locked(frame, ctrl_g, c_hz, true, dial_hz);
-                }
+            if let Some(peer) = connected_peer {
+                let seq = st.alloc_seq();
+                let mut frame = L2Frame::new(FrameType::StreamResume, st.session_local_addr(), peer);
+                frame.seq = seq;
+                frame.stream_id = stream_id;
+                frame.session_id = st.session_id;
+                frame.meta = vec![
+                    cbor_kv("rx_offset", CborValue::Integer(0.into())),
+                    cbor_kv("abort", CborValue::Bool(true)),
+                    cbor_kv("side", CborValue::Text(side_norm.clone())),
+                    cbor_kv("epoch", CborValue::Integer(i64::from(next_epoch).into())),
+                ];
+                let ctrl_g = st.control_gear;
+                let c_hz = st.session_carrier_hz;
+                st.queue_control_tx_locked(frame, ctrl_g, c_hz, true, dial_hz);
             }
             let dir_lbl = if side_norm == "tx" { "outgoing" } else { "incoming" };
             (
@@ -9941,6 +10058,10 @@ impl EngineCore {
             .and_then(cbor_as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
+        let peer_epoch = frame
+            .meta_get("epoch")
+            .and_then(cbor_as_i64)
+            .map(|e| (e & 1) as u8);
         let (ok, reply_slot, sess_id, abort_local_side) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
@@ -9950,35 +10071,36 @@ impl EngineCore {
             {
                 (false, USB_CARRIER_HZ as f64, 0, None)
             } else if is_abort && peer_side == "tx" {
-                // Peer aborted its outgoing transfer -> reset our RX stream and ignore stale
-                // retransmits from the aborted epoch until a new file starts with flipped tx_epoch.
-                let s = st.open_stream_locked(frame.stream_id, "", true, false, 0);
+                // Peer aborted its outgoing transfer -> reset our RX stream and accept only the
+                // peer's next epoch, so late bursts of the aborted file are dropped and the next
+                // file is never mistaken for one (whatever our `rx_epoch` happened to be).
+                let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.rx_offset = 0;
                 s.rx_fin_offset = None;
                 s.rx_ooo.clear();
                 s.rx_closed = true;
+                s.rx_aborted = true;
+                s.rx_epoch = match peer_epoch {
+                    Some(next) => next ^ 1,
+                    None => s.rx_epoch,
+                };
                 (true, st.session_carrier_hz, st.session_id, Some("rx"))
             } else {
-                let s = st.open_stream_locked(frame.stream_id, "", true, false, 0);
+                let s = st.get_or_create_stream_locked(frame.stream_id);
                 s.tx_offset = rx_off;
                 s.tx_acked_offset = rx_off;
                 s.tx_buf.clear();
                 if is_abort {
+                    // Peer aborted its incoming transfer: restart on the epoch it now accepts.
                     s.tx_closed = false;
-                    s.tx_epoch ^= 1;
-                }
-                st.retry_subframes
-                    .retain(|sf| sf.stream_id != frame.stream_id);
-                if is_abort {
-                    let drop_inflight = st.in_flight.as_ref().is_some_and(|inf| {
-                        (inf.frame.ftype == FrameType::Data && inf.frame.stream_id == frame.stream_id)
-                            || (inf.frame.ftype == FrameType::DataBurst
-                                && !inf.subframes.is_empty()
-                                && inf.subframes.iter().all(|sf| sf.stream_id == frame.stream_id))
-                    });
-                    if drop_inflight {
-                        st.in_flight = None;
-                    }
+                    s.tx_epoch = match peer_epoch {
+                        Some(next) => next,
+                        None => (s.tx_epoch & 1) ^ 1,
+                    };
+                    st.purge_stream_tx_locked(frame.stream_id);
+                } else {
+                    st.retry_subframes
+                        .retain(|sf| sf.stream_id != frame.stream_id);
                 }
                 (
                     true,
@@ -10268,6 +10390,19 @@ impl EngineCore {
                     let cg = st.control_gear;
                     st.acm.set_gear(cg);
                 }
+                // If this DATA belongs to an aborted RX epoch (our initial abort frame was lost or
+                // collided), re-emit STREAM_RESUME(abort) instead of SACKing ok=true into /dev/null.
+                let aborted_next = st.streams.get(&frame.stream_id).and_then(|s| {
+                    (s.rx_closed
+                        && s.rx_aborted
+                        && (frame.tx_epoch() & 1) == (s.rx_epoch & 1))
+                        .then_some((s.rx_epoch & 1) ^ 1)
+                });
+                if let Some(next_ep) = aborted_next {
+                    st.sack_yield_until = None;
+                    st.queue_rx_abort_reply_locked(frame.stream_id, next_ep, cached_dial);
+                    return;
+                }
                 st.last_data_ack_seq = Some(frame.seq);
                 (true, st.session_carrier_hz, st.session_id, None, is_dup)
             }
@@ -10319,7 +10454,7 @@ impl EngineCore {
 
     fn handle_data_burst(&self, frame: &L2Frame, rx: &HarqRxResult, pkt: &RxBurstPacket) {
         let cached_dial = self.backend.cached_dial_freq_hz();
-        let (ok, reply_slot, sess_id, stale_trace, force_robust) = {
+        let (ok, reply_slot, sess_id, stale_trace, force_robust, has_aborted_sub) = {
             let mut st = self.state.lock().unwrap();
             let sess_ok = st.session_id == 0 || frame.session_id == st.session_id;
             if st.link_state != LinkState::Connected
@@ -10327,8 +10462,38 @@ impl EngineCore {
                 || !sess_ok
             {
                 let tr = Self::maybe_reply_stale_disconnect_locked(&mut st, self.clock.now(), frame, rx, pkt, cached_dial);
-                (false, USB_CARRIER_HZ as f64, 0, tr, false)
+                (false, USB_CARRIER_HZ as f64, 0, tr, false, false)
             } else {
+                let mut aborted_streams: Vec<(u8, u8)> = Vec::new();
+                let mut non_aborted_count = 0usize;
+                for sf in &frame.subframes {
+                    let ab = st.streams.get(&sf.stream_id).and_then(|s| {
+                        (s.rx_closed
+                            && s.rx_aborted
+                            && (sf.tx_epoch() & 1) == (s.rx_epoch & 1))
+                            .then_some((s.rx_epoch & 1) ^ 1)
+                    });
+                    if let Some(next_ep) = ab {
+                        if !aborted_streams.iter().any(|(sid, _)| *sid == sf.stream_id) {
+                            aborted_streams.push((sf.stream_id, next_ep));
+                        }
+                    } else {
+                        non_aborted_count += 1;
+                    }
+                }
+                if !aborted_streams.is_empty() && non_aborted_count == 0 {
+                    // Pure aborted-stream burst: re-emit STREAM_RESUME(abort) instead of SACKing
+                    // ok=true so the sender halts within one burst even after fade/collision.
+                    st.sack_yield_until = None;
+                    for (sid, next_ep) in aborted_streams {
+                        st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
+                    }
+                    return;
+                }
+                let had_aborted = !aborted_streams.is_empty();
+                for (sid, next_ep) in aborted_streams {
+                    st.queue_rx_abort_reply_locked(sid, next_ep, cached_dial);
+                }
                 let is_dup = st.last_data_ack_seq == Some(frame.seq);
                 if is_dup
                     && st.last_sent_sack.as_ref().is_some_and(|ls| ls.gear_id == GearId::G2)
@@ -10338,7 +10503,7 @@ impl EngineCore {
                     st.acm.set_gear(cg);
                 }
                 st.last_data_ack_seq = Some(frame.seq);
-                (true, st.session_carrier_hz, st.session_id, None, is_dup)
+                (true, st.session_carrier_hz, st.session_id, None, is_dup, had_aborted)
             }
         };
         if let Some(m) = stale_trace {
@@ -10366,9 +10531,9 @@ impl EngineCore {
             Some(full_bm),
             n_subs as u8,
             force_robust,
-            !any_fin,
+            !any_fin && !has_aborted_sub,
         );
-        if any_fin {
+        if any_fin || has_aborted_sub {
             self.state.lock().unwrap().sack_yield_until = None;
         }
         let mut delivered_b = Vec::new();
@@ -10647,6 +10812,175 @@ mod tests {
         cfg.cw_id_enabled = false;
         let eng = OpenHFLinkEngine::new(cfg, rig.clone(), None, None).unwrap();
         (eng, rig)
+    }
+
+    #[test]
+    fn stream_abort_gates_on_peer_cap_carries_epoch_and_strips_mixed_burst_pr81() {
+        let (eng, _rig) = make_engine("NT7S", false);
+        assert!(
+            eng.get_status().capabilities.iter().any(|c| c == CAP_STREAM_ABORT),
+            "we must advertise the abort capability on CONNECT / CONN_ACK"
+        );
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5PO").unwrap());
+            st.session_id = 0x1234;
+            st.peer_capabilities = vec!["chat".into(), "file".into(), "qso".into()];
+        }
+        // An older peer reads the abort as a resume request: refuse instead of desyncing it.
+        let err = eng.abort_stream(2, "tx").unwrap_err();
+        assert!(err.contains("older version"), "{err}");
+        assert!(eng.core.state.lock().unwrap().pending_control_tx.is_empty());
+
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.peer_capabilities.push(CAP_STREAM_ABORT.to_owned());
+            // A mixed chat + file DATA_BURST is in flight when the file is aborted.
+            let sub = |sid: u8, off: u64| SubframeState {
+                stream_id: sid,
+                stream_offset: off,
+                raw_data: vec![sid; 8],
+                was_fin: false,
+                urgent: sid == 1,
+                epoch: 0,
+            };
+            let local = st.session_local_addr();
+            let peer = st.peer_addr.clone().unwrap();
+            let mut frame = L2Frame::new(FrameType::DataBurst, local, peer);
+            frame.stream_id = 1;
+            st.set_in_flight_locked(frame, GearId::G4, 0, Vec::new(), false, Some(vec![sub(1, 0), sub(2, 4096)]));
+            st.retry_subframes = vec![sub(2, 8192), sub(1, 8)];
+        }
+        assert!(eng.abort_stream(2, "tx").unwrap());
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(st.in_flight.is_none(), "the burst carrying aborted file data must not be retransmitted");
+            let left: Vec<(u8, u64)> = st.retry_subframes.iter().map(|sf| (sf.stream_id, sf.stream_offset)).collect();
+            assert_eq!(left, vec![(1, 0), (1, 8)], "chat subframes survive, file subframes are gone");
+            let ctl = st.pending_control_tx.last().expect("abort frame queued");
+            assert_eq!(ctl.frame.ftype, FrameType::StreamResume);
+            let ep = ctl.frame.meta_get("epoch").and_then(cbor_as_i64);
+            assert_eq!(ep, Some(i64::from(st.streams[&2].tx_epoch)), "abort carries the next TX epoch");
+        }
+
+        // Local RX abort: close on the aborted epoch and tell the peer to restart on the other one.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let s = st.open_stream_locked(2, "", true, false, 0);
+            s.rx_epoch = 1;
+            s.rx_closed = false;
+            s.rx_offset = 4096;
+        }
+        assert!(eng.abort_stream(2, "rx").unwrap());
+        let st = eng.core.state.lock().unwrap();
+        assert!(st.streams[&2].rx_closed, "late bursts of the aborted file must be dropped");
+        assert_eq!(st.streams[&2].rx_epoch, 1);
+        let ep = st.pending_control_tx.last().unwrap().frame.meta_get("epoch").and_then(cbor_as_i64);
+        assert_eq!(ep, Some(0));
+    }
+
+    #[test]
+    fn stream_abort_no_double_flip_preserves_flags_and_reemits_on_lost_rx_abort_pr81() {
+        let (eng, _rig) = make_engine("NT7S", false);
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("K5PO").unwrap());
+            st.session_id = 0x5678;
+            st.peer_capabilities = vec!["chat".into(), "file".into(), CAP_STREAM_ABORT.into()];
+
+            // 1. Final-burst / 1-burst file already drained from tx_buf into in_flight:
+            //    `tx_closed == true && tx_buf.is_empty()` with `tx_epoch == 0`.
+            let s2 = st.open_stream_locked(2, "file", false, false, 0);
+            s2.tx_offset = 512;
+            s2.tx_acked_offset = 0;
+            s2.tx_closed = true;
+            s2.tx_epoch = 0;
+            assert!(s2.tx_buf.is_empty());
+            let mut f = L2Frame::new(FrameType::Data, st.session_local_addr(), st.peer_addr.clone().unwrap());
+            f.stream_id = 2;
+            f.flags = 0; // tx_epoch = 0
+            st.set_in_flight_locked(f, GearId::G4, 512, vec![0xAA; 512], true, None);
+
+            // Stream #1 (Chat) has urgent=true
+            st.open_stream_locked(1, "chat", true, true, 0);
+        }
+
+        // Finding #1a: TX abort must flip tx_epoch ONCE (0 -> 1), NOT double-flip back to 0,
+        // and preserve `compressible = false` on Stream #2.
+        assert!(eng.abort_stream(2, "tx").unwrap());
+        {
+            let st = eng.core.state.lock().unwrap();
+            let s2 = &st.streams[&2];
+            assert_eq!(s2.tx_epoch, 1, "single epoch flip 0->1, never double-flipped back to 0");
+            assert!(!s2.compressible, "abort must not overwrite stream compressible flag");
+            let ctl = st.pending_control_tx.last().expect("TX abort queued");
+            assert_eq!(ctl.frame.meta_get("epoch").and_then(cbor_as_i64), Some(1));
+        }
+
+        // Finding #1b: RX abort on Stream #2 while a new local TX burst is finishing must NOT touch
+        // local TX state, and aborting Stream #1 must preserve `urgent = true`.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            let s2 = st.streams.get_mut(&2).unwrap();
+            s2.tx_offset = 256;
+            s2.tx_acked_offset = 0;
+            s2.tx_closed = true;
+            s2.tx_epoch = 1;
+            s2.rx_epoch = 0;
+            s2.rx_offset = 1024;
+            s2.rx_closed = false;
+            st.pending_control_tx.clear();
+        }
+        assert!(eng.abort_stream(2, "rx").unwrap());
+        {
+            let st = eng.core.state.lock().unwrap();
+            let s2 = &st.streams[&2];
+            assert_eq!(s2.tx_offset, 256, "RX abort must not wipe local TX offset");
+            assert!(s2.tx_closed, "RX abort must not clear local tx_closed");
+            assert_eq!(s2.tx_epoch, 1, "RX abort must not flip local tx_epoch");
+            assert!(s2.rx_closed && s2.rx_aborted && s2.rx_epoch == 0);
+        }
+        eng.abort_stream(1, "tx").unwrap();
+        assert!(
+            eng.core.state.lock().unwrap().streams[&1].urgent,
+            "aborting Stream #1 must preserve urgent=true"
+        );
+
+        // Finding #2: Simulate lost initial RX abort frame; when peer keeps transmitting DATA on
+        // the aborted epoch (0), engine re-emits STREAM_RESUME(abort) instead of SACKing ok=true!
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.pending_control_tx.clear();
+        }
+        let mut stale_data = L2Frame::new(
+            FrameType::Data,
+            CallsignAddress::parse("K5PO").unwrap(),
+            CallsignAddress::parse("NT7S").unwrap(),
+        );
+        stale_data.seq = 42;
+        stale_data.session_id = 0x5678;
+        stale_data.stream_id = 2;
+        stale_data.stream_offset = 1024;
+        stale_data.flags = 0; // tx_epoch = 0 (aborted epoch!)
+        stale_data.payload = vec![0xBB; 64];
+        let tx_phy = HarqPhyModem::new(8);
+        let wire = pack_l2_frame(&stale_data).unwrap();
+        let tx = tx_phy
+            .encode_harq_burst(&wire, GearId::G4, "K5PO", 42, 0, 1500.0, DEFAULT_PEAK_DBFS)
+            .unwrap();
+        let pkt = RxBurstPacket::from_baseband(tx.baseband_iq, 1500.0, ohf_phy::DecodeMode::Wide);
+        eng.core.handle_rx_packet(pkt);
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.pending_control_tx.len(), 1);
+            let f = &st.pending_control_tx[0].frame;
+            assert_eq!(f.ftype, FrameType::StreamResume, "must re-emit STREAM_RESUME, not SACK ok=true");
+            assert_eq!(f.meta_get("abort").and_then(cbor_as_bool), Some(true));
+            assert_eq!(f.meta_get("side").and_then(cbor_as_str), Some("rx"));
+            assert_eq!(f.meta_get("epoch").and_then(cbor_as_i64), Some(1));
+        }
     }
 
     #[test]

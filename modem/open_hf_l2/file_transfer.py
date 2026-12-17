@@ -233,13 +233,10 @@ class AutoFileReceiver:
         peer: str | None = None,
     ) -> dict[str, Any] | None:
         """Feed an in-order Stream #2 chunk; returns completion record when `fin=True`."""
-        # If a brand-new transfer starts at offset 0 while stale partial bytes existed, start fresh cleanly
-        if offset == 0 and len(self._buf) > 0:
-            self._buf.clear()
-            self._hdr = None
-            self._announced_start = False
-            self._set_partial_peer(None)
-            self.part_path.unlink(missing_ok=True)
+        # If a brand-new transfer starts at offset 0 while stale partial bytes existed (e.g. a lost
+        # peer TX-abort frame), emit an aborted event for the replaced transfer before starting fresh.
+        if offset == 0 and (len(self._buf) > 0 or self._hdr is not None or self._announced_start):
+            self.abort("Replaced by new transfer", peer=peer)
         if offset == 0:
             self._rejected = False
         if self._rejected:

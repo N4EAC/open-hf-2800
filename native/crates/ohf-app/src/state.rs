@@ -329,12 +329,26 @@ pub fn format_rapid_qso_cq(template: &str, callsign: &str, grid: &str) -> String
     } else {
         grid_raw.to_owned()
     };
-    let expanded = tmpl
-        .replace("{CALL}", &call)
-        .replace("{call}", &call)
-        .replace("{GRID}", &grid_clean)
-        .replace("{grid}", &grid_clean);
+    let with_call = replace_placeholder_ci(tmpl, "{CALL}", &call);
+    let expanded = replace_placeholder_ci(&with_call, "{GRID}", &grid_clean);
     expanded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Replace every ASCII-case-insensitive occurrence of `placeholder` (e.g. `{Call}`) in `text`.
+fn replace_placeholder_ci(text: &str, placeholder: &str, value: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.char_indices().map(|(i, _)| i).find(|&i| {
+        rest.as_bytes()
+            .get(i..i + placeholder.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(placeholder.as_bytes()))
+    }) {
+        out.push_str(&rest[..pos]);
+        out.push_str(value);
+        rest = &rest[pos + placeholder.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Live state for periodic Auto-CQ calling with an operator safety timeout.
@@ -402,6 +416,10 @@ pub struct AppState {
     pub devices_probing: bool,
     pub device_probe_error: Option<String>,
     pub last_notice: Option<String>,
+    /// Monotonic counter bumped whenever an asynchronous daemon/controller notice is recorded via
+    /// [`Self::set_last_notice`], so frontends with their own local status banner (like `ohf-tui`)
+    /// can let newer daemon errors supersede an older local command banner.
+    pub last_notice_seq: u64,
     pub winlink_connected: bool,
     pub winlink_buffer_bytes: u64,
     pub auto_cq: AutoCqStatus,
@@ -490,6 +508,7 @@ impl AppState {
             devices_probing: false,
             device_probe_error: None,
             last_notice: None,
+            last_notice_seq: 0,
             winlink_connected: false,
             winlink_buffer_bytes: 0,
             auto_cq: AutoCqStatus::default(),
@@ -558,6 +577,12 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Record an async daemon/controller notice and bump `last_notice_seq` so UI banners surface it.
+    pub fn set_last_notice(&mut self, msg: impl Into<String>) {
+        self.last_notice = Some(msg.into());
+        self.last_notice_seq = self.last_notice_seq.wrapping_add(1);
     }
 
     pub fn push_chat(&mut self, from: impl Into<String>, text: impl Into<String>, is_local: bool, is_system: bool) -> u64 {
@@ -1093,6 +1118,17 @@ impl AppState {
                 let fname = name.unwrap_or_else(|| "incoming.bin".into());
                 let pstr = peer.unwrap_or_else(|| "PEER".into());
                 if phase == "start" {
+                    // Defense-in-depth if a prior incoming transfer was replaced without an
+                    // explicit abort event (e.g. older daemon after a lost peer TX-abort frame).
+                    for prev in self
+                        .transfers
+                        .iter_mut()
+                        .filter(|t| t.dir == TransferDir::Incoming && !t.done)
+                    {
+                        prev.done = true;
+                        prev.sha_ok = None;
+                        prev.error = Some("Replaced by new transfer".into());
+                    }
                     let id = self.next_transfer_id;
                     self.next_transfer_id += 1;
                     self.transfers.push(FileTransferItem {
@@ -1168,7 +1204,7 @@ impl AppState {
                 self.winlink_buffer_bytes = buffer_bytes;
             }
             ServerEvent::DaemonAlert { level, message, .. } => {
-                self.last_notice = Some(format!("[{level}] {message}"));
+                self.set_last_notice(format!("[{level}] {message}"));
                 self.push_chat("ALERT", message, false, true);
             }
             ServerEvent::StreamResumeReq { stream_id, rx_offset } => {
@@ -1195,21 +1231,26 @@ impl AppState {
                     } else {
                         "Aborted by operator"
                     };
-                    if let Some(item) = self
+                    // The daemon drops the whole Stream #2 queue in that direction, so every
+                    // unfinished card is aborted, not just one. (An incoming abort normally
+                    // arrives first as `FILE_RX phase="aborted"`, leaving nothing to mark here.)
+                    let mut names = Vec::new();
+                    for item in self
                         .transfers
                         .iter_mut()
-                        .rev()
-                        .find(|t| t.dir == target_dir && !t.done)
+                        .filter(|t| t.dir == target_dir && !t.done)
                     {
-                        let name = item.name.clone();
                         item.done = true;
                         item.sha_ok = None;
                         item.error = Some(reason.to_owned());
-                        let dir_lbl = if target_dir == TransferDir::Outgoing {
-                            "outgoing"
-                        } else {
-                            "incoming"
-                        };
+                        names.push(item.name.clone());
+                    }
+                    let dir_lbl = if target_dir == TransferDir::Outgoing {
+                        "outgoing"
+                    } else {
+                        "incoming"
+                    };
+                    for name in names {
                         self.push_chat(
                             "FILE",
                             format!("Aborted {dir_lbl} file '{name}' ({reason})"),
@@ -2013,9 +2054,8 @@ impl AppController {
         thread::spawn(move || {
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
-                    s.last_notice = Some(
-                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first."
-                            .into(),
+                    s.set_last_notice(
+                        "Modem is offline — click 'Save & Start / Restart Modem' in Setup first.",
                     );
                 }
                 wake();
@@ -2025,7 +2065,7 @@ impl AppController {
             match c.send_cmd(&cmd) {
                 Ok(resp) if !resp.ok => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(
+                        s.set_last_notice(
                             resp.error
                                 .unwrap_or_else(|| "Daemon rejected command".into()),
                         );
@@ -2034,13 +2074,13 @@ impl AppController {
                 }
                 Ok(_) if is_ptt_test => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some("PTT test OK — transceiver keyed and released.".into());
+                        s.set_last_notice("PTT test OK — transceiver keyed and released.");
                     }
                     wake();
                 }
                 Err(e) => {
                     if let Ok(mut s) = st_c.lock() {
-                        s.last_notice = Some(e.to_string());
+                        s.set_last_notice(e.to_string());
                     }
                     wake();
                 }
@@ -2301,11 +2341,22 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             let mc = st.config.callsign.clone();
             let epoch = st.conn_epoch;
-            let eff_carrier = carrier_hz.unwrap_or_else(|| {
-                st.link_status
-                    .as_ref()
-                    .map_or(1500.0, |s| s.session_carrier_hz)
-            });
+            // Match `engine.rs` send_datagram carrier selection: narrow gears honor explicit
+            // `carrier_hz` (falling back to 1500 Hz); wide gears always transmit at 1500 Hz.
+            let is_narrow_gear = gear
+                .as_deref()
+                .and_then(ohf_proto::GearId::from_str_id)
+                .map(ohf_proto::GearId::is_narrow)
+                .unwrap_or_else(|| {
+                    st.link_status
+                        .as_ref()
+                        .map(|s| s.narrow_only)
+                        .unwrap_or(false)
+                });
+            let eff_carrier = match (is_narrow_gear, carrier_hz) {
+                (true, Some(hz)) => hz,
+                _ => 1500.0,
+            };
             let tx_rf_hz = st.link_status.as_ref().and_then(|s| {
                 s.dial_freq_hz
                     .filter(|d| d.is_finite() && *d >= 100_000.0)

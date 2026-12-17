@@ -401,6 +401,9 @@ pub struct TuiApp {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub status_banner: Option<(String, bool)>,
+    /// Snapshot of `AppState.last_notice_seq` when `status_banner` was last set; newer async
+    /// daemon notices (e.g. a rejected `STREAM_ABORT`) supersede the local banner.
+    pub status_banner_notice_seq: u64,
     pub active_slot_idx: usize,
     pub heard_selected: usize,
     pub tx_pending_selected: usize,
@@ -431,6 +434,7 @@ impl TuiApp {
             history: Vec::new(),
             history_idx: None,
             status_banner: None,
+            status_banner_notice_seq: 0,
             active_slot_idx: 2, // 1500 Hz wide center
             heard_selected: 0,
             tx_pending_selected: 0,
@@ -452,6 +456,7 @@ impl TuiApp {
 
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+        self.status_banner_notice_seq = self.ctrl.state.lock().unwrap().last_notice_seq;
     }
 
     /// Process a single terminal keyboard event. Returns `true` if UI should redraw.

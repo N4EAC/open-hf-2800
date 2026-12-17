@@ -304,9 +304,18 @@ pub fn seed_demo_state(st: &mut AppState) {
     // Seed Chat history
     st.push_chat("SYSTEM", "Link state -> CONNECTED (peer: W7AW)", false, true);
     st.push_chat("NT7S-1", "GM from Amity OR! Signal is solid +19 dB here on 20m.", true, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
     st.push_chat("W7AW", "Solid copy in Seattle! ACM stepped straight up to G4 (5400 bps).", false, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
     st.push_chat("FILE", "Received 'wx_chart_pnw.png' (SHA-256 PASS)", false, true);
     st.push_chat("NT7S-1", "Got the weather chart cleanly, sending field report now.", true, false);
+    if let Some(m) = st.chat.back_mut() {
+        m.rf_freq_hz = Some(14_116_500.0);
+    }
 
     // Seed File Transfers (1 completed RX + 1 active TX)
     st.transfers.push(FileTransferItem {

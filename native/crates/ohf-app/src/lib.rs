@@ -1684,6 +1684,68 @@ winlink_enabled = true
     }
 
     #[test]
+    fn stream_abort_marks_every_queued_card_and_cq_placeholders_ignore_case_pr81() {
+        use ohf_proto::ServerEvent;
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        for (id, name) in [(1, "a.zip"), (2, "b.zip")] {
+            st.transfers.push(FileTransferItem {
+                id,
+                dir: TransferDir::Outgoing,
+                name: name.into(),
+                size: 10_000,
+                bytes_done: if id == 1 { 4_000 } else { 0 },
+                peer: "K5PO".into(),
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+            });
+        }
+        // The daemon drops the whole Stream #2 queue, so the file on the air (a.zip, the OLDEST
+        // card) must not be left "sending" forever.
+        st.apply_event(ServerEvent::StreamAbort {
+            stream_id: 2,
+            side: "tx".into(),
+            by: "local".into(),
+        });
+        assert!(st.transfers.iter().all(|t| t.done && t.error.is_some()));
+
+        assert_eq!(
+            format_rapid_qso_cq("CQ DE {Call} {Grid}", "nt7s", "CN85kc"),
+            "CQ DE NT7S CN85kc"
+        );
+        assert_eq!(format_rapid_qso_cq("{cAlL}{CALL}", "nt7s", ""), "NT7SNT7S");
+    }
+
+    #[test]
+    fn pskreporter_mismatch_warning_only_when_restart_helps_pr81() {
+        let mut cfg = ClientConfig {
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        assert!(cfg.pskreporter_running_mismatch_warning(None).is_none(), "older daemon: unknown");
+        assert!(cfg.pskreporter_running_mismatch_warning(Some(true)).is_none());
+        assert!(cfg
+            .pskreporter_running_mismatch_warning(Some(false))
+            .is_some_and(|w| w.contains("restart")));
+        cfg.pskreporter_enabled = false;
+        assert!(cfg.pskreporter_running_mismatch_warning(Some(true)).is_some());
+        // Local Setup cannot restart a remote daemon.
+        cfg.daemon_mode = DaemonMode::Remote;
+        assert!(cfg.pskreporter_running_mismatch_warning(Some(true)).is_none());
+        // Simulated UDP backend with the default live host intentionally omits `--pskreporter`,
+        // so `running=false` is expected and must not prompt a futile restart.
+        cfg.daemon_mode = DaemonMode::ManagedLocal;
+        cfg.audio_backend = "udp".into();
+        cfg.pskreporter_enabled = true;
+        assert!(cfg.pskreporter_running_mismatch_warning(Some(false)).is_none());
+        cfg.pskreporter_host = "127.0.0.1".into();
+        assert!(cfg.pskreporter_running_mismatch_warning(Some(false)).is_some());
+    }
+
+    #[test]
     fn github_issue_url_prefills_title_with_current_version() {
         let mut st = AppState::new(ClientConfig::default(), None);
         st.config.callsign = "NT7S".into();
@@ -1701,5 +1763,107 @@ winlink_enabled = true
             "expected current version in title: {url}"
         );
         assert!(!url.contains("0.4.0-beta.1"));
+    }
+
+    #[test]
+    fn dgram_rf_freq_matches_engine_carrier_rules_and_start_closes_replaced_incoming_pr81() {
+        use std::sync::Arc;
+        use ohf_proto::{LinkStatus, ServerEvent};
+
+        let ctrl = AppController::new(ClientConfig::default(), Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let ls: LinkStatus = serde_json::from_value(serde_json::json!({
+                "callsign": "NT7S",
+                "state": "CONNECTED",
+                "peer": "K5PO",
+                "session_id": 1,
+                "tx_gear": "N1",
+                "tx_bps": 240,
+                "narrow_only": false,
+                "narrow_locked": false,
+                "unattended": false,
+                "regulatory_blocks": 0,
+                "channel_busy": false,
+                "ignore_busy": false,
+                "session_carrier_hz": 600.0,
+                "narrow_slots_hz": [],
+                "monitor_dgrams": false,
+                "dial_freq_hz": 14_145_000.0,
+                "rx_snr_db": null,
+                "rx_evm_db": null,
+                "tx_check": { "state": "none", "reports": 0 },
+                "rx_cfo_hz": 0.0,
+                "hum_freq_hz": 0.0,
+                "delay_spread_ms": 0.0,
+                "doppler_coherence": 1.0,
+                "tx_queue_bytes": 0,
+                "pending_dgrams": 0,
+                "pending_beacons": 0,
+                "heard_count": 0,
+                "in_flight_seq": null,
+                "in_flight_rv": null,
+                "frames_tx": 0,
+                "frames_rx": 0,
+                "harq_repairs_tx": 0,
+                "harq_repairs_rx": 0,
+                "bytes_tx_app": 0,
+                "bytes_rx_app": 0,
+                "bytes_tx_wire": 0,
+                "id_due_in_sec": 600.0
+            }))
+            .unwrap();
+            st.link_status = Some(ls);
+        }
+
+        // Wide gear G2 always transmits at 1500 Hz even if carrier_hz=Some(600.0) or session_carrier=600 Hz
+        ctrl.send_dgram("CQ", "CQ WIDE", 0, Some("G2".into()), Some(600.0));
+        // Narrow gear N1 with explicit slot 600 Hz stamps dial + 600 Hz
+        ctrl.send_dgram("CQ", "CQ NARROW", 0, Some("N1".into()), Some(600.0));
+        // Narrow gear N1 with carrier_hz=None stamps dial + 1500 Hz (matches engine.rs)
+        ctrl.send_dgram("CQ", "CQ NARROW DEFAULT", 0, Some("N1".into()), None);
+
+        let mut st = ctrl.state.lock().unwrap();
+        let freqs: Vec<Option<f64>> = st.chat.iter().map(|m| m.rf_freq_hz).collect();
+        assert_eq!(
+            freqs,
+            vec![
+                Some(14_146_500.0),
+                Some(14_145_600.0),
+                Some(14_146_500.0),
+            ]
+        );
+
+        // Finding #7 defense-in-depth: a new incoming `start` closes any stale unfinished incoming card
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("first.bin".into()),
+            size: Some(4096),
+            bytes_rx: Some(0),
+            pct: Some(0.0),
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("K5PO".into()),
+            error: None,
+        });
+        assert!(!st.transfers[0].done);
+        st.apply_event(ServerEvent::FileRx {
+            phase: "start".into(),
+            name: Some("second.bin".into()),
+            size: Some(1024),
+            bytes_rx: Some(0),
+            pct: Some(0.0),
+            path: None,
+            sha256: None,
+            sha_ok: None,
+            snr_db: None,
+            peer: Some("K5PO".into()),
+            error: None,
+        });
+        assert_eq!(st.transfers.len(), 2);
+        assert!(st.transfers[0].done && st.transfers[0].error.is_some());
+        assert!(!st.transfers[1].done);
     }
 }

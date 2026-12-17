@@ -211,7 +211,7 @@ pub fn execute_input_line(
                 TransferDir::Incoming => "incoming (RX)",
             };
             ctrl.abort_file_transfer(dir);
-            CommandOutcome::Notice(format!("Aborted {label} file transfer."))
+            CommandOutcome::Notice(format!("Requested abort of {label} file transfer..."))
         }
 
         "/cqmsg" => {

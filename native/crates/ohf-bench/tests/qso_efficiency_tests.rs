@@ -243,17 +243,33 @@ fn weak_signal_overdriven_pa_and_moderate_fading_acm_regressions() {
         r_asym.scorecard.actual_goodput_bps
     );
 
-    let r_nvis = run_qso_scenario(&scenario_by_name("nvis_40m_3hz_20db").unwrap());
-    assert!(r_nvis.scorecard.completed && r_nvis.scorecard.sha256_ok);
+    // Fast-Doppler NVIS goodput swings between a few discrete rate levels (~1.4 to ~2.4 kbps)
+    // from one channel realization to the next, and any change to frame bytes (e.g. a new
+    // CONNECT capability) reshuffles the draw. A single seeded run therefore passed or failed on
+    // luck, so gate on the mean over 8 seeds instead (PR #81 review: 1806 bps before the
+    // `stream_abort` capability, 1853 bps after). Every run must still complete with a good SHA
+    // and stay under the Genie-L2 bound.
+    let nvis_base = scenario_by_name("nvis_40m_3hz_20db").unwrap();
+    let mut nvis_bps = Vec::new();
+    for seed in nvis_base.seed..nvis_base.seed + 8 {
+        let mut sc = nvis_base.clone();
+        sc.seed = seed;
+        let r = run_qso_scenario(&sc);
+        assert!(
+            r.scorecard.completed && r.scorecard.sha256_ok,
+            "nvis_40m_3hz_20db seed {seed} did not complete with a good SHA-256"
+        );
+        assert!(
+            r.scorecard.eta_genie_l2 <= 1.02,
+            "Genie-L2 bound exceeded on NVIS seed {seed}: {:.1}%",
+            r.scorecard.eta_genie_l2 * 100.0
+        );
+        nvis_bps.push(r.scorecard.actual_goodput_bps);
+    }
+    let nvis_mean = nvis_bps.iter().sum::<f64>() / nvis_bps.len() as f64;
     assert!(
-        r_nvis.scorecard.actual_goodput_bps >= 2_000.0,
-        "nvis_40m_3hz_20db regressed: {:.0} bps",
-        r_nvis.scorecard.actual_goodput_bps
-    );
-    assert!(
-        r_nvis.scorecard.eta_genie_l2 <= 1.02,
-        "Genie-L2 bound exceeded on NVIS: {:.1}%",
-        r_nvis.scorecard.eta_genie_l2 * 100.0
+        nvis_mean >= 1_650.0,
+        "nvis_40m_3hz_20db regressed: mean {nvis_mean:.0} bps over 8 seeds ({nvis_bps:.0?})"
     );
 
     // 5. In-band CW QRM notcher regression: >= 900 bps PASS through 18 WPM CW interferer
