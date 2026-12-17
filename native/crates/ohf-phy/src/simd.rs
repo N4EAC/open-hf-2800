@@ -4,6 +4,7 @@
 //! current CPU and falls back cleanly to an identical scalar reference implementation.
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use num_complex::{Complex32, Complex64};
 
@@ -20,24 +21,59 @@ pub enum SimdBackend {
 pub fn active_backend() -> SimdBackend {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if has_avx2_fma() {
             return SimdBackend::Avx2Fma;
         }
     }
     #[cfg(target_arch = "aarch64")]
-    {
+    if simd_enabled() {
         return SimdBackend::Neon;
     }
     #[allow(unreachable_code)]
     SimdBackend::Scalar
 }
 
+/// `0` = not read yet, `1` = SIMD allowed, `2` = scalar forced.
+static SIMD_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Force every kernel onto its portable scalar reference (`true`) or back to runtime dispatch.
+///
+/// SIMD kernels use fused multiply-add, which rounds differently from the scalar reference, so
+/// DSP output differs in the last bits between AVX2, NEON and scalar CPUs. Forcing scalar gives
+/// bit-identical results on every platform (seeded benches, cross-language interop checks).
+/// The `OHF_SIMD=scalar` (or `off` / `0`) environment variable sets the same thing at start-up.
+pub fn set_force_scalar(force: bool) {
+    SIMD_MODE.store(if force { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// `false` when scalar kernels are forced by [`set_force_scalar`] or `OHF_SIMD`.
+#[inline]
+pub fn simd_enabled() -> bool {
+    match SIMD_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let force = std::env::var("OHF_SIMD").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "scalar" | "off" | "0" | "false")
+            });
+            // Only the first reader decides; a concurrent `set_force_scalar` call wins.
+            let _ = SIMD_MODE.compare_exchange(
+                0,
+                if force { 2 } else { 1 },
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            SIMD_MODE.load(Ordering::Relaxed) == 1
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx2_fma() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    simd_enabled()
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
 }
 
 // ============================================================================
@@ -65,7 +101,7 @@ pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
         return unsafe { dot_f64_avx2(a.as_ptr(), b.as_ptr(), n) };
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 {
+    if n >= 4 && simd_enabled() {
         // SAFETY: NEON is mandatory on aarch64; slices have length >= `n`.
         return unsafe { dot_f64_neon(a.as_ptr(), b.as_ptr(), n) };
     }
@@ -139,7 +175,7 @@ pub fn triple_dot_f64(w: &[f64], a: &[f64], b: &[f64], c: &[f64]) -> (f64, f64, 
         return unsafe { triple_dot_f64_avx2(w.as_ptr(), a.as_ptr(), b.as_ptr(), c.as_ptr(), n) };
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON is mandatory on aarch64; all slices have length >= `n`.
         return unsafe { triple_dot_f64_neon(w.as_ptr(), a.as_ptr(), b.as_ptr(), c.as_ptr(), n) };
     }
@@ -280,7 +316,7 @@ pub fn mul_c32(a: &[Complex32], b: &[Complex32], out: &mut [Complex32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 {
+    if n >= 4 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64; `Complex32` is 2 contiguous `f32`.
         unsafe {
             mul_c32_neon(
@@ -310,7 +346,7 @@ pub fn mul_c32_inplace(a: &mut [Complex32], b: &[Complex32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 {
+    if n >= 4 && simd_enabled() {
         // SAFETY: single mutable provenance; `mul_c32_neon` loads before storing each chunk.
         let a_ptr = a.as_mut_ptr() as *mut f32;
         unsafe {
@@ -409,7 +445,7 @@ pub fn norm_sqr_weighted_argmax_c32(x: &[Complex32], w: &[f32], scale: f32) -> (
         };
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 {
+    if n >= 4 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         return unsafe {
             norm_sqr_weighted_argmax_c32_neon(x.as_ptr() as *const f32, w.as_ptr(), scale, n)
@@ -564,7 +600,7 @@ pub fn norm_sqr_weighted_acc_c32(x: &[Complex32], w: &[f32], acc: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 {
+    if n >= 4 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         unsafe {
             norm_sqr_weighted_acc_c32_neon(
@@ -652,7 +688,9 @@ pub fn c64_real_axpy_scalar(scale: f64, x: &[Complex64], y: &mut [Complex64]) {
 #[inline]
 pub fn c64_real_axpy(scale: f64, x: &[Complex64], y: &mut [Complex64]) {
     let n = x.len().min(y.len());
-    if scale == 0.0 || n == 0 {
+    // No zero-`scale` shortcut: `0 * Inf` and `0 * NaN` must still poison `y` exactly like the
+    // scalar loops this replaces (NaN parity).
+    if n == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -664,7 +702,7 @@ pub fn c64_real_axpy(scale: f64, x: &[Complex64], y: &mut [Complex64]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         unsafe {
             c64_real_axpy_neon(scale, x.as_ptr() as *const f64, y.as_mut_ptr() as *mut f64, n * 2);
@@ -738,7 +776,8 @@ pub fn c64_axpy_scalar(a: Complex64, x: &[Complex64], y: &mut [Complex64]) {
 #[inline]
 pub fn c64_axpy(a: Complex64, x: &[Complex64], y: &mut [Complex64]) {
     let n = x.len().min(y.len());
-    if (a.re == 0.0 && a.im == 0.0) || n == 0 {
+    // No zero-`a` shortcut (NaN parity with the scalar loop, see `c64_real_axpy`).
+    if n == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -750,7 +789,7 @@ pub fn c64_axpy(a: Complex64, x: &[Complex64], y: &mut [Complex64]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         unsafe {
             c64_axpy_neon(a, x.as_ptr() as *const f64, y.as_mut_ptr() as *mut f64, n);
@@ -832,7 +871,7 @@ pub fn c64_dot(a: &[Complex64], b: &[Complex64]) -> Complex64 {
         return unsafe { c64_dot_avx2(a.as_ptr() as *const f64, b.as_ptr() as *const f64, n) };
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         return unsafe { c64_dot_neon(a.as_ptr() as *const f64, b.as_ptr() as *const f64, n) };
     }
@@ -927,7 +966,7 @@ pub fn c64_dot_conj_b(a: &[Complex64], b: &[Complex64]) -> Complex64 {
         };
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         return unsafe {
             c64_dot_conj_b_neon(a.as_ptr() as *const f64, b.as_ptr() as *const f64, n)
@@ -1061,7 +1100,7 @@ pub fn mul_c64(a: &[Complex64], b: &[Complex64], out: &mut [Complex64]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 2 {
+    if n >= 2 && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64.
         unsafe {
             mul_c64_neon(
@@ -1205,7 +1244,7 @@ pub fn demap_batch_max_log(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if (2..=7).contains(&m) {
+    if (2..=7).contains(&m) && simd_enabled() {
         // SAFETY: NEON mandatory on aarch64; runtime asserts above guarantee buffer bounds.
         unsafe {
             demap_batch_max_log_neon(symbols, noise_var, pts_re, pts_im, m, llr_clip, out_llrs);
@@ -1388,7 +1427,7 @@ pub(crate) fn ldpc_qc24_check_row(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    {
+    if simd_enabled() {
         // SAFETY: NEON mandatory on aarch64; `[f32; 24]` = 6 x 4 `f32`.
         unsafe {
             ldpc_qc24_check_row_neon(v2c_block, c2v_block, alpha, clip);
@@ -1566,7 +1605,7 @@ pub(crate) fn ldpc_qc24_var_col(
         return unsafe { ldpc_qc24_var_col_avx2(ch_blk, col_edges, c2v, post_doubled) };
     }
     #[cfg(target_arch = "aarch64")]
-    {
+    if simd_enabled() {
         // SAFETY: NEON mandatory on aarch64; each edge is bounds-checked via slice indexing.
         return unsafe { ldpc_qc24_var_col_neon(ch_blk, col_edges, c2v, post_doubled) };
     }
@@ -1694,7 +1733,7 @@ pub(crate) fn ldpc_qc24_extrinsic_edge(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    {
+    if simd_enabled() {
         // SAFETY: NEON mandatory on aarch64; all inputs are fixed-size `>= 24` arrays.
         unsafe {
             ldpc_qc24_extrinsic_edge_neon(
@@ -1816,7 +1855,17 @@ mod tests {
 
             let (mv, mi) = norm_sqr_weighted_argmax_c32(&a, &w, 0.37);
             let (ev, ei) = norm_sqr_weighted_argmax_c32_scalar(&a, &w, 0.37);
-            assert!((mv - ev).abs() < 1e-5 && mi == ei, "argmax n={n}: got=({mv},{mi}) exp=({ev},{ei})");
+            assert!((mv - ev).abs() < 1e-5, "argmax n={n}: got=({mv},{mi}) exp=({ev},{ei})");
+            // NEON forms |x|^2 with FMA, so a near-tie may resolve to another index whose scalar
+            // value is equal within rounding; anything else is a real mismatch.
+            if mi != ei {
+                let c = a[mi];
+                let z_mi = (c.re * c.re + c.im * c.im) * 0.37 * w[mi];
+                assert!(
+                    (z_mi - ev).abs() <= 1e-6 * ev.abs().max(1.0),
+                    "argmax n={n}: index {mi} (scalar value {z_mi}) is not a tie with {ei} ({ev})"
+                );
+            }
 
             let mut acc_s = vec![0.25f32; n];
             let mut acc_r = vec![0.25f32; n];
@@ -1825,6 +1874,50 @@ mod tests {
             for i in 0..n {
                 assert!((acc_s[i] - acc_r[i]).abs() < 1e-5, "acc n={n} i={i}");
             }
+        }
+    }
+
+    /// A zero scale must not skip non-finite inputs (`0 * Inf = NaN`), on every backend.
+    #[test]
+    fn axpy_zero_scale_keeps_nan_parity() {
+        for &n in &[1usize, 2, 5, 9] {
+            let mut x = vec![Complex64::new(1.0, -1.0); n];
+            x[n - 1] = Complex64::new(f64::INFINITY, f64::NAN);
+            let mut y_real = vec![Complex64::new(0.5, 0.5); n];
+            c64_real_axpy(0.0, &x, &mut y_real);
+            assert!(y_real[n - 1].re.is_nan() && y_real[n - 1].im.is_nan(), "c64_real_axpy n={n}");
+            if n > 1 {
+                assert_eq!(y_real[0], Complex64::new(0.5, 0.5), "finite entries are unchanged");
+            }
+            let mut y_cplx = vec![Complex64::new(0.5, 0.5); n];
+            c64_axpy(Complex64::new(0.0, 0.0), &x, &mut y_cplx);
+            assert!(y_cplx[n - 1].re.is_nan() && y_cplx[n - 1].im.is_nan(), "c64_axpy n={n}");
+        }
+    }
+
+    /// `OHF_SIMD=scalar` / `set_force_scalar(true)` must make every dispatcher bit-identical to
+    /// its scalar reference (the switch reproducible benches rely on).
+    #[test]
+    fn force_scalar_is_bit_identical_to_reference() {
+        let mut rng = Lcg(0x005e_ed0f_5ca1);
+        let a: Vec<f64> = (0..37).map(|_| rng.f64_sym()).collect();
+        let b: Vec<f64> = (0..37).map(|_| rng.f64_sym()).collect();
+        let ca: Vec<Complex64> = a.iter().zip(&b).map(|(&r, &i)| Complex64::new(r, i)).collect();
+        let cb: Vec<Complex64> = b.iter().zip(&a).map(|(&r, &i)| Complex64::new(r, -i)).collect();
+        let was_enabled = simd_enabled();
+        set_force_scalar(true);
+        assert_eq!(active_backend(), SimdBackend::Scalar);
+        let dot = dot_f64(&a, &b);
+        let cdot = c64_dot(&ca, &cb);
+        let cconj = c64_dot_conj_b(&ca, &cb);
+        let mut prod = vec![Complex64::new(0.0, 0.0); ca.len()];
+        mul_c64(&ca, &cb, &mut prod);
+        set_force_scalar(!was_enabled);
+        assert_eq!(dot.to_bits(), dot_f64_scalar(&a, &b).to_bits());
+        assert_eq!(cdot, c64_dot_scalar(&ca, &cb));
+        assert_eq!(cconj, c64_dot_conj_b_scalar(&ca, &cb));
+        for i in 0..ca.len() {
+            assert_eq!(prod[i], ca[i] * cb[i]);
         }
     }
 

@@ -19,11 +19,6 @@ pub struct Constellation {
     /// Flat row-major `[M * m]` bit labels in `{0, 1}`.
     pub bit_labels: Vec<u8>,
     pub pi2_rotate: bool,
-    /// Precomputed indices for bit `b == 0` and bit `b == 1` (`m` vectors each of length `M/2`).
-    #[allow(dead_code)]
-    mask0_indices: Vec<Vec<usize>>,
-    #[allow(dead_code)]
-    mask1_indices: Vec<Vec<usize>>,
     /// Structure-of-arrays coordinates & energies for SIMD demapping and soft-symbol synthesis.
     points_re: Vec<f64>,
     points_im: Vec<f64>,
@@ -47,22 +42,16 @@ fn gray_code(n: usize) -> Vec<usize> {
     (0..n).map(|i| i ^ (i >> 1)).collect()
 }
 
-fn build_bit_labels(order: usize, width: usize) -> (Vec<u8>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+/// MSB-first binary labels: symbol `k` carries bit `b` = `(k >> (width - 1 - b)) & 1`. The SIMD
+/// demapper and `soft_symbols_from_llrs` rely on exactly this ordering.
+fn build_bit_labels(order: usize, width: usize) -> Vec<u8> {
     let mut labels = Vec::with_capacity(order * width);
-    let mut m0 = vec![Vec::with_capacity(order / 2); width];
-    let mut m1 = vec![Vec::with_capacity(order / 2); width];
     for sym in 0..order {
         for b in 0..width {
-            let bit = ((sym >> (width - 1 - b)) & 1) as u8;
-            labels.push(bit);
-            if bit == 0 {
-                m0[b].push(sym);
-            } else {
-                m1[b].push(sym);
-            }
+            labels.push(((sym >> (width - 1 - b)) & 1) as u8);
         }
     }
-    (labels, m0, m1)
+    labels
 }
 
 fn optimize_quadrant_labels(pts_q0: &[Complex64], n_bits: usize) -> Vec<usize> {
@@ -170,7 +159,7 @@ fn build_quadrant_apsk(
     for p in &mut points {
         *p /= norm;
     }
-    let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(m, bits_per_symbol);
+    let bit_labels = build_bit_labels(m, bits_per_symbol);
     let (points_re, points_im, points_norm_sqr) = points_soa(&points);
     Constellation {
         id,
@@ -178,8 +167,6 @@ fn build_quadrant_apsk(
         points,
         bit_labels,
         pi2_rotate: false,
-        mask0_indices,
-        mask1_indices,
         points_re,
         points_im,
         points_norm_sqr,
@@ -205,7 +192,7 @@ fn build_square_qam(id: ConstellationId, bits_per_symbol: usize) -> Constellatio
     for p in &mut points {
         *p /= norm;
     }
-    let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(m, bits_per_symbol);
+    let bit_labels = build_bit_labels(m, bits_per_symbol);
     let (points_re, points_im, points_norm_sqr) = points_soa(&points);
     Constellation {
         id,
@@ -213,8 +200,6 @@ fn build_square_qam(id: ConstellationId, bits_per_symbol: usize) -> Constellatio
         points,
         bit_labels,
         pi2_rotate: false,
-        mask0_indices,
-        mask1_indices,
         points_re,
         points_im,
         points_norm_sqr,
@@ -225,7 +210,7 @@ fn build_constellation(id: ConstellationId) -> Constellation {
     match id {
         ConstellationId::Pi2Bpsk => {
             let points = vec![Complex64::new(1.0, 0.0), Complex64::new(-1.0, 0.0)];
-            let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(2, 1);
+            let bit_labels = build_bit_labels(2, 1);
             let (points_re, points_im, points_norm_sqr) = points_soa(&points);
             Constellation {
                 id,
@@ -233,8 +218,6 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 points,
                 bit_labels,
                 pi2_rotate: true,
-                mask0_indices,
-                mask1_indices,
                 points_re,
                 points_im,
                 points_norm_sqr,
@@ -248,7 +231,7 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 let ang = 2.0 * PI * (k as f64) / 8.0 + PI / 8.0;
                 points[gray[k]] = Complex64::new(ang.cos(), ang.sin());
             }
-            let (bit_labels, mask0_indices, mask1_indices) = build_bit_labels(8, 3);
+            let bit_labels = build_bit_labels(8, 3);
             let (points_re, points_im, points_norm_sqr) = points_soa(&points);
             Constellation {
                 id,
@@ -256,8 +239,6 @@ fn build_constellation(id: ConstellationId) -> Constellation {
                 points,
                 bit_labels,
                 pi2_rotate: false,
-                mask0_indices,
-                mask1_indices,
                 points_re,
                 points_im,
                 points_norm_sqr,
@@ -415,8 +396,12 @@ pub fn soft_symbols_from_llrs(
     // independent, `P(sym = k)` is the exact Kronecker product of `[p0[b], p1[b]]` for `b = 0..m`,
     // reducing `2^m` `exp()` calls per symbol to `m` `exp()` calls plus a SIMD triple dot product.
     let order = c.order();
-    debug_assert_eq!(order, 1usize << m);
-    debug_assert!(order <= 128);
+    // The fixed `p0` / `p1` / `probs` buffers below hold at most 7 bits (128 points); fail with a
+    // clear message in release builds too instead of an out-of-bounds panic mid-equalizer.
+    assert!(
+        m <= 7 && order == 1usize << m,
+        "soft_symbols_from_llrs supports up to 128-point constellations (got {order} points, {m} bits)"
+    );
     let mut p0 = [0.0f64; 8];
     let mut p1 = [0.0f64; 8];
     let mut probs = [0.0f64; 128];
@@ -519,6 +504,22 @@ mod tests {
             var.push((e2 - mu.norm_sqr()).max(1e-6));
         }
         (mean, var)
+    }
+
+    /// A 256-point (8-bit) constellation must be refused with a clear message in release builds
+    /// too, not overrun the fixed 128-entry probability buffer.
+    #[test]
+    #[should_panic(expected = "supports up to 128-point constellations")]
+    fn soft_symbols_refuse_more_than_128_points() {
+        let mut c = get_constellation(ConstellationId::Apsk128).clone();
+        c.points = (0..256).map(|k| Complex64::from_polar(1.0, k as f64 * 0.0245)).collect();
+        c.bits_per_symbol = 8;
+        c.bit_labels = build_bit_labels(256, 8);
+        let (re, im, n2) = points_soa(&c.points);
+        c.points_re = re;
+        c.points_im = im;
+        c.points_norm_sqr = n2;
+        let _ = soft_symbols_from_llrs(&[0.5; 16], &c, 0);
     }
 
     #[test]

@@ -120,6 +120,50 @@ jobs:
       - name: Run Python ohf-daemon CPU & RAM resource-budget check
         run: python modem/tests/test_resource_budget.py --mode daemon
 
+  test-linux-arm64-rust:
+    # The ohf-phy SIMD kernels have a separate NEON path on aarch64 (Raspberry Pi, Apple Silicon)
+    # with its own FMA rounding; compile, lint and test it on every PR, not only at release time.
+    name: Linux ARM64 (NEON) Rust Tests & Clippy
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux ARM64 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libegl1 \
+            libgles2
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: native
+
+      - name: Run workspace clippy on aarch64 (zero warnings)
+        working-directory: native
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests on aarch64 (release, NEON kernels)
+        working-directory: native
+        run: cargo test --locked --workspace --release
+
   test-linux-rust:
     name: Linux Native Rust Tests, Clippy, Interop & Resource Budgets
     runs-on: ubuntu-24.04
