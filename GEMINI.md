@@ -694,6 +694,31 @@ Tests:
 - `test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81` now also waits for A's aborts to be SACKed, and no longer asserts that our own capabilities contain the string.
 - Undo-check: reverting any one of these makes the new Python test fail: FIN clear, reset clear, seq dedupe, the receiver epoch guard, the crossed-abort re-send, the retry, SACK clearing, or the no-flip-on-idle rule.
 
+## v0.5.4 SIMD DSP kernels (`feat/v0.5.4-simd-perf`)
+
+### Claude's review fixes (2026-12-17)
+
+**Results are CPU-dependent, so there is a scalar switch.**
+- The AVX2+FMA and NEON kernels round differently from the scalar f64 reference. Before this branch, DSP output was bit-identical on every platform. Now it differs in the last bits between x86 with AVX2, aarch64 and scalar-only CPUs.
+- Seeded benches (the NVIS 8-seed gate in `qso_efficiency_tests.rs` and the other goodput floors) draw different numbers on each.
+- `ohf_phy::simd::set_force_scalar(bool)` and the `OHF_SIMD=scalar` (or `off` / `0` / `false`) env var force every dispatcher, x86 and aarch64, onto the scalar reference.
+- Use the switch for reproducible bench and interop runs. Calibrate gates with SIMD on, because that is what ships.
+- Every new SIMD dispatch site must go through `has_avx2_fma()` (x86) or `simd_enabled()` (aarch64), never `is_x86_feature_detected!` directly.
+
+**ARM64 CI.**
+- The new `test-linux-arm64-rust` job in `ci.yml` runs clippy and `cargo test --workspace --release` on `ubuntu-24.04-arm` for every PR.
+- Before this, the NEON code was first compiled and tested in the release jobs at tag time.
+- The argmax kernel test accepts a different index only when it is a genuine tie within rounding, since NEON forms |x|² with FMA.
+
+**Other fixes.**
+- **NaN parity:** `c64_real_axpy` and `c64_axpy` no longer skip a zero scale. `0 * Inf` / `0 * NaN` must still poison the output, as in the scalar loops they replaced.
+- **Size bound:** `soft_symbols_from_llrs` checks the 128-point limit with a real `assert!`; it was `debug_assert!` before, so a release build would overrun the buffer.
+- **Dead code:** the unused `mask0_indices` / `mask1_indices` tables are gone. `build_bit_labels` documents the MSB-first binary ordering that the demapper and soft-symbol code rely on.
+
+Tests (ohf-phy):
+- `axpy_zero_scale_keeps_nan_parity` and `force_scalar_is_bit_identical_to_reference` in `simd.rs`.
+- `soft_symbols_refuse_more_than_128_points` in `constellations.rs`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

@@ -26,6 +26,7 @@ use ohf_l2::{
     ContinuousTxResult, L2RigBackend, RxBurstPacket, RxHealthSnapshot,
 };
 use ohf_phy::filters::{bessel_i0, sinc_norm};
+use ohf_phy::simd::dot_f64;
 use ohf_proto::{AudioDeviceInfo, AUDIO_FS_HZ, USB_CARRIER_HZ};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
@@ -365,15 +366,28 @@ fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, 
     Ok((default_cfg.config(), fmt))
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
 /// Streaming Kaiser-windowed sinc resampler for non-48 kHz devices (e.g. 44.1 kHz <-> 48 kHz).
 pub struct SincResampler {
     fs_in: u64,
     fs_out: u64,
+    gcd_fs: u64,
     ratio_in_per_out: f64,
     cutoff: f64,
     half_taps: usize,
     beta: f64,
     inv_i0_beta: f64,
+    /// Optional precomputed normalized polyphase FIR table (`n_phases * (2*half_taps + 2)`) for
+    /// exact rational ratios with `fs_out / gcd <= 512` (covers 44.1k <-> 48k, 22.05k, 96k, etc.).
+    polyphase_taps: Option<Vec<f64>>,
     hist: Vec<f64>,
     /// Exact rational input position: `hist_idx + phase_num / fs_out`, preventing float phase drift
     /// across chunk drains and long sessions.
@@ -385,17 +399,55 @@ impl SincResampler {
     pub fn new(fs_in: u32, fs_out: u32) -> Self {
         let fs_in_u = (fs_in.max(1)) as u64;
         let fs_out_u = (fs_out.max(1)) as u64;
+        let gcd_fs = gcd_u64(fs_in_u, fs_out_u);
         let ratio = (fs_in_u as f64) / (fs_out_u as f64);
         let cutoff = if ratio > 1.0 { 0.92 / ratio } else { 0.92 };
+        let half_taps = 16usize;
         let beta = 6.5;
+        let inv_i0_beta = 1.0 / bessel_i0(beta);
+
+        let n_phases = fs_out_u / gcd_fs;
+        let n_taps = 2 * half_taps + 2;
+        let polyphase_taps = if fs_in_u != fs_out_u && n_phases <= 512 {
+            let mut tbl = vec![0.0_f64; (n_phases as usize) * n_taps];
+            let ht = half_taps as isize;
+            for p in 0..(n_phases as usize) {
+                let frac = (p as f64) / (n_phases as f64);
+                let row = &mut tbl[p * n_taps..(p + 1) * n_taps];
+                let mut wsum = 0.0_f64;
+                for (ti, k) in (-ht..=(ht + 1)).enumerate() {
+                    let x = (k as f64) - frac;
+                    let u = x / (half_taps as f64);
+                    if u.abs() <= 1.0 {
+                        let win =
+                            bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) * inv_i0_beta;
+                        let h = cutoff * sinc_norm(cutoff * x) * win;
+                        row[ti] = h;
+                        wsum += h;
+                    }
+                }
+                if wsum.abs() > 1e-9 {
+                    let inv_w = 1.0 / wsum;
+                    for v in row.iter_mut() {
+                        *v *= inv_w;
+                    }
+                }
+            }
+            Some(tbl)
+        } else {
+            None
+        };
+
         Self {
             fs_in: fs_in_u,
             fs_out: fs_out_u,
+            gcd_fs,
             ratio_in_per_out: ratio,
             cutoff,
-            half_taps: 16,
+            half_taps,
             beta,
-            inv_i0_beta: 1.0 / bessel_i0(beta),
+            inv_i0_beta,
+            polyphase_taps,
             hist: Vec::new(),
             hist_idx: 0,
             phase_num: 0,
@@ -411,7 +463,9 @@ impl SincResampler {
         }
         self.hist.extend_from_slice(input);
         let ht = self.half_taps as isize;
-        let limit = (self.hist.len() as isize) - ht - 2;
+        let n_taps = 2 * self.half_taps + 2;
+        let hist_len = self.hist.len() as isize;
+        let limit = hist_len - ht - 2;
         if limit <= 0 {
             return Vec::new();
         }
@@ -420,6 +474,18 @@ impl SincResampler {
         let mut out = Vec::with_capacity(est_out);
         while (self.hist_idx as isize) < limit {
             let center = self.hist_idx as isize;
+            if let Some(ref tbl) = self.polyphase_taps {
+                if center >= ht && (center + ht + 1) < hist_len {
+                    let phase_idx = (self.phase_num / self.gcd_fs) as usize;
+                    let taps = &tbl[phase_idx * n_taps..(phase_idx + 1) * n_taps];
+                    let start = (center - ht) as usize;
+                    out.push(dot_f64(&self.hist[start..start + n_taps], taps));
+                    self.phase_num += self.fs_in;
+                    self.hist_idx += (self.phase_num / self.fs_out) as usize;
+                    self.phase_num %= self.fs_out;
+                    continue;
+                }
+            }
             let frac = (self.phase_num as f64) / (self.fs_out as f64);
             let mut acc = 0.0_f64;
             let mut wsum = 0.0_f64;
@@ -2635,5 +2701,42 @@ mod tests {
         assert_eq!(expired, vec![0.0; 4]);
         assert!(timed_out2.load(Ordering::SeqCst));
         assert!(!tx.active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sinc_resampler_polyphase_matches_dynamic_reference() {
+        for &(fs_in, fs_out) in &[
+            (44_100u32, 48_000u32),
+            (48_000u32, 44_100u32),
+            (96_000u32, 48_000u32),
+        ] {
+            let mut fast = SincResampler::new(fs_in, fs_out);
+            assert!(fast.polyphase_taps.is_some());
+            let mut dynamic = SincResampler::new(fs_in, fs_out);
+            dynamic.polyphase_taps = None;
+
+            let input: Vec<f64> = (0..4096)
+                .map(|i| (0.17 * (i as f64)).sin() + 0.4 * (0.63 * (i as f64)).cos())
+                .collect();
+            let mut out_fast = Vec::new();
+            let mut out_dyn = Vec::new();
+            for chunk in input.chunks(513) {
+                out_fast.extend_from_slice(&fast.process(chunk));
+                out_dyn.extend_from_slice(&dynamic.process(chunk));
+            }
+            assert_eq!(out_fast.len(), out_dyn.len());
+            assert!(out_fast.len() > 1800);
+            for (i, (&a, &b)) in out_fast.iter().zip(out_dyn.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "{fs_in}->{fs_out} sample {i} mismatch: fast={a} dyn={b}"
+                );
+            }
+        }
+        // Prime ratio exceeding n_phases=512 falls back cleanly to dynamic evaluation.
+        let mut prime = SincResampler::new(44_101, 48_000);
+        assert!(prime.polyphase_taps.is_none());
+        let out_p = prime.process(&vec![0.25_f64; 512]);
+        assert!(out_p.len() > 400);
     }
 }

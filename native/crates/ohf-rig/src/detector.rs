@@ -4,12 +4,11 @@
 //! `modem/open_hf_l2/rig_io.py`, driven by `ohf_phy` preamble acquisition + early header decode
 //! so bursts are framed to their exact symbol length with zero mid-burst cutoff or hang latency.
 
-use std::f64::consts::PI;
-
 use num_complex::Complex64;
 use ohf_l2::{BusySensitivitySettings, RxBurstPacket};
 use ohf_phy::equalizer::equalize_and_decode_blocks;
 use ohf_phy::filters::{fast_matched_filter_bb, usb_audio_to_baseband};
+use ohf_phy::simd::c64_freq_shift;
 use ohf_phy::{
     acquire_preamble, bits_to_bytes, mode_geom, refine_earliest_path_from_uws,
     sample_symbols_fractional, track_fine_cfo_and_sro_from_uws, unpack_header, CodeRate,
@@ -199,15 +198,7 @@ impl StreamingBurstDetector {
         let mut pay_rel_bb = (pay_rel_audio as f64) * (fs_bb / self.fs_audio);
 
         let decode_header = |bb_ref: &[Complex64], pay_start_bb: f64, coarse_cfo: f64| {
-            let bb_c1: Vec<Complex64> = bb_ref
-                .iter()
-                .enumerate()
-                .map(|(i, &s)| {
-                    let ang = -2.0 * PI * coarse_cfo * (i as f64) / fs_bb;
-                    let (si, co) = ang.sin_cos();
-                    s * Complex64::new(co, si)
-                })
-                .collect();
+            let bb_c1 = c64_freq_shift(bb_ref, coarse_cfo, fs_bb);
             let mut mf = fast_matched_filter_bb(&bb_c1, geom.sps, geom.alpha, RRC_SPAN_SYM);
             let start_bb = refine_earliest_path_from_uws(
                 &mf,
@@ -232,15 +223,7 @@ impl StreamingBurstDetector {
                 ZC_ROOT,
             );
             if trk.uw_coherence >= 0.70 || trk.fine_cfo_hz.abs() < 1.2 {
-                let bb_c2: Vec<Complex64> = bb_c1
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &s)| {
-                        let ang = -2.0 * PI * trk.fine_cfo_hz * (i as f64) / fs_bb;
-                        let (si, co) = ang.sin_cos();
-                        s * Complex64::new(co, si)
-                    })
-                    .collect();
+                let bb_c2 = c64_freq_shift(&bb_c1, trk.fine_cfo_hz, fs_bb);
                 mf = fast_matched_filter_bb(&bb_c2, geom.sps, geom.alpha, RRC_SPAN_SYM);
             }
             let hdr_syms =
@@ -394,15 +377,7 @@ impl StreamingBurstDetector {
                 let bb_vec = if shift_hz.abs() < 1e-6 {
                     bb_src.to_vec()
                 } else {
-                    bb_src
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &s)| {
-                            let ang = -2.0 * PI * shift_hz * (i as f64) / fs_bb;
-                            let (si, co) = ang.sin_cos();
-                            s * Complex64::new(co, si)
-                        })
-                        .collect()
+                    c64_freq_shift(bb_src, shift_hz, fs_bb)
                 };
                 let seg_len = ((bb_vec.len() as f64) * (self.fs_audio / fs_bb)).round() as usize;
                 let start_abs = (self.buf_start_abs + self.buf.len()).saturating_sub(seg_len);
