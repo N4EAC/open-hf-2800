@@ -163,6 +163,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         qsy_advisory: None,
         qsy_auto_same_band: true,
         qsy_auto_bands: vec!["40m".into(), "20m".into()],
+        pskreporter_active: Some(true),
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());
@@ -372,6 +373,7 @@ pub fn seed_demo_state(st: &mut AppState) {
             src: src.into(),
             dst: dst.into(),
             carrier_hz: slot,
+            rf_freq_hz: Some(14_145_000.0 + slot as f64),
             gear: gear.into(),
             snr_db: Some(snr),
             text: text.into(),

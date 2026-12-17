@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use chrono::Utc;
 use ohf_app::{
-    summarize_channel_health, AppState, ConnectionState, FeatureSupport, FrontendParity,
-    HealthLevel, TransferDir, UiFeature, UpdateState, CURRENT_VERSION,
+    format_rf_freq_mhz, summarize_channel_health, AppState, ConnectionState, FeatureSupport,
+    FrontendParity, HealthLevel, TransferDir, UiFeature, UpdateState, CURRENT_VERSION,
 };
 use ohf_proto::{AdvisoryKind, LinkStatus};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -372,6 +372,12 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
                 format!("[{ts}] "),
                 Style::default().fg(Color::DarkGray),
             )];
+            if let Some(freq_s) = format_rf_freq_mhz(msg.rf_freq_hz) {
+                spans.push(Span::styled(
+                    format!("{freq_s} "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             let from_style = if msg.is_system {
                 Style::default().fg(Color::Yellow)
             } else if msg.is_local {
@@ -473,7 +479,7 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
             .collect();
         let files_widget = List::new(items).block(
             Block::default()
-                .title(" File Transfers (/file <path>) ")
+                .title(" File Transfers (/file <path>, /fileabort [tx|rx]) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Blue)),
         );
@@ -583,9 +589,12 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
                 } else {
                     Style::default()
                 };
+                let rf_prefix = format_rf_freq_mhz(q.rf_freq_hz)
+                    .map(|f| format!("{f} "))
+                    .unwrap_or_default();
                 ListItem::new(Line::from(Span::styled(
                     format!(
-                        "{} {:.0}Hz {} {}->{}: {}",
+                        "{} {rf_prefix}{:.0}Hz {} {}->{}: {}",
                         q.utc.format("%H:%M"),
                         q.carrier_hz,
                         snr,
@@ -847,7 +856,22 @@ fn render_queue_and_logs(
 }
 
 fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
-    let psk_warnings = st.config.pskreporter_setup_warnings();
+    let mut psk_warnings = st.config.pskreporter_setup_warnings();
+    if let Some(active) = st
+        .link_status
+        .as_ref()
+        .and_then(|ls| ls.pskreporter_active)
+    {
+        if st.config.pskreporter_enabled && !active {
+            psk_warnings.push(
+                "Saved setting is ON, but the running daemon started WITHOUT PSKReporter. Press S (Save & Reconnect) to restart the daemon with spotting active.",
+            );
+        } else if !st.config.pskreporter_enabled && active {
+            psk_warnings.push(
+                "Saved setting is OFF, but the running daemon is still reporting to PSKReporter. Press S (Save & Reconnect) to restart without spotting.",
+            );
+        }
+    }
     let bottom_h = if psk_warnings.is_empty() {
         4
     } else {
@@ -1216,8 +1240,8 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  /connect <CALL> [GEAR] [HZ]   /disconnect"),
-        Line::from("  /file <PATH>                  /abort"),
-        Line::from("  /cq [MSG]                     /autocq start|stop"),
+        Line::from("  /file <PATH>                  /fileabort [tx|rx]   /abort"),
+        Line::from("  /cq [MSG]   /cqmsg [TEXT]     /autocq start|stop"),
         Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
         Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
         Line::from("  /qsy <14.145|40m|+5|-3>       /narrow on|off   /beacon   /id"),
@@ -1917,6 +1941,7 @@ mod tests {
                     src: src.into(),
                     dst: dst.into(),
                     carrier_hz: slot,
+                    rf_freq_hz: Some(14_115_000.0 + slot as f64),
                     gear: gear.into(),
                     snr_db: Some(snr),
                     text: text.into(),

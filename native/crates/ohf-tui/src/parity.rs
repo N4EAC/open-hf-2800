@@ -23,10 +23,10 @@ impl FrontendParity for TuiParity {
                 FeatureSupport::Supported("Tab 1 interactive chat + Stream #1 / DGRAM badges")
             }
             UiFeature::FileTransfer => {
-                FeatureSupport::Supported("Tab 1 /file <PATH> + Stream #2 TX/RX progress bars")
+                FeatureSupport::Supported("Tab 1 /file <PATH>, /fileabort [tx|rx] + Stream #2 TX/RX progress bars")
             }
             UiFeature::RapidQsoAndAutoCq => {
-                FeatureSupport::Supported("Tab 2 4-slot feed, /cq, /autocq start|stop, hotkeys c/a/s")
+                FeatureSupport::Supported("Tab 2 4-slot feed, /cq, /cqmsg, /autocq start|stop, hotkeys c/a/s")
             }
             UiFeature::HeardListAndSpots => {
                 FeatureSupport::Supported("Tab 2 selectable Heard table (Enter=Connect, C=Clear)")

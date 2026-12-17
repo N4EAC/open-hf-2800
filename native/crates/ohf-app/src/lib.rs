@@ -31,7 +31,7 @@ pub use coaching::{
     CoachingMonitor, CoachingSnapshot, HealthLevel, IfFilterDetector, IfRolloffShape,
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
-pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind};
+pub use config::{ClientConfig, ColormapKind, DaemonMode, PttKind, DEFAULT_RAPID_QSO_CQ};
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
@@ -45,10 +45,12 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, pack_file_stream_payload, rapid_qso_gear, read_bulletin_file,
-    telemetry_wake_interval, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage,
-    ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt, QsoFeedItem,
-    TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR, SOFTWARE_RENDERER_MAX_WAKE_FPS,
+    dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz,
+    pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
+    AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
+    ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt,
+    QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
+    SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
@@ -426,6 +428,7 @@ winlink_enabled = true
             qsy_advisory: None,
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
+            pskreporter_active: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -572,6 +575,7 @@ winlink_enabled = true
                 qsy_advisory: None,
                 qsy_auto_same_band: true,
                 qsy_auto_bands: vec![],
+                pskreporter_active: None,
             }
         }
 
@@ -934,6 +938,7 @@ winlink_enabled = true
             qsy_advisory: None,
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
+            pskreporter_active: None,
         };
         st.link_status = Some(ls);
 
@@ -988,17 +993,17 @@ winlink_enabled = true
             (
                 ReportKind::Bug,
                 "summary",
-                &["template", "version", "rig", "band_mode", "summary"][..],
+                &["template", "title", "version", "rig", "band_mode", "summary"][..],
             ),
             (
                 ReportKind::Enhancement,
                 "problem",
-                &["template", "problem"][..],
+                &["template", "title", "problem"][..],
             ),
             (
                 ReportKind::TrialReport,
                 "notes",
-                &["template", "rig", "path", "metrics", "notes"][..],
+                &["template", "title", "rig", "path", "metrics", "notes"][..],
             ),
         ] {
             let input = DiagnosticReportInput {
@@ -1058,7 +1063,7 @@ winlink_enabled = true
                     .map(str::trim)
                     .collect();
                 for key in params.keys() {
-                    if key == "template" {
+                    if key == "template" || key == "title" {
                         continue;
                     }
                     assert!(
@@ -1446,6 +1451,7 @@ winlink_enabled = true
             qsy_advisory: None,
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
+            pskreporter_active: None,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
@@ -1504,5 +1510,196 @@ winlink_enabled = true
         assert!(disk.narrow_only);
 
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn rapid_qso_cq_defaults_to_cq_de_call_grid_and_supports_custom_templates() {
+        let cfg = ClientConfig::default();
+        assert_eq!(cfg.rapid_qso_cq, DEFAULT_RAPID_QSO_CQ);
+        assert!(!cfg.rapid_qso_cq.to_ascii_uppercase().contains("POTA"));
+
+        assert_eq!(
+            format_rapid_qso_cq(&cfg.rapid_qso_cq, "nt7s", "cn85kc"),
+            "CQ DE NT7S CN85kc"
+        );
+        assert_eq!(
+            format_rapid_qso_cq(&cfg.rapid_qso_cq, "NT7S", ""),
+            "CQ DE NT7S"
+        );
+        assert_eq!(
+            format_rapid_qso_cq("CQ POTA US-1234 DE {call} {grid}", "nt7s", "CN85"),
+            "CQ POTA US-1234 DE NT7S CN85"
+        );
+        assert_eq!(
+            format_rapid_qso_cq("CQ DX DE NT7S", "NT7S", "CN85"),
+            "CQ DX DE NT7S"
+        );
+        // Empty template safely falls back to the default template
+        assert_eq!(format_rapid_qso_cq("   ", "NT7S", "CN85"), "CQ DE NT7S CN85");
+
+        // TOML round-trip preserves custom rapid_qso_cq and omits default fallback cleanly
+        let custom = ClientConfig {
+            rapid_qso_cq: "CQ SOTA DE {CALL} {GRID}".into(),
+            ..Default::default()
+        };
+        let toml_s = toml::to_string_pretty(&custom).unwrap();
+        let parsed: ClientConfig = toml::from_str(&toml_s).unwrap();
+        assert_eq!(parsed.rapid_qso_cq, "CQ SOTA DE {CALL} {GRID}");
+    }
+
+    #[test]
+    fn chat_and_qso_feed_stamp_rf_freq_across_band_changes() {
+        use ohf_proto::ServerEvent;
+
+        assert_eq!(format_rf_freq_mhz(Some(14_146_500.0)).as_deref(), Some("14.1465 MHz"));
+        assert_eq!(format_rf_freq_mhz(Some(0.0)), None);
+        assert_eq!(format_rf_freq_mhz(None), None);
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        // 20m incoming DGRAM
+        st.apply_event(ServerEvent::DgramRx {
+            src: "K5PO".into(),
+            dst: "CQ".into(),
+            addressed_to_us: true,
+            stream_id: 0,
+            seq: 1,
+            gear: "N2".into(),
+            snr_db: Some(8.5),
+            evm_db: Some(-14.0),
+            cfo_hz: None,
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: Some(14_146_500.0),
+            delay_spread_ms: None,
+            coherence: None,
+            data_b64: "Q1EgREUgSzVQTw==".into(),
+        });
+        // Later switch to 40m
+        st.apply_event(ServerEvent::DgramRx {
+            src: "W7AW".into(),
+            dst: "CQ".into(),
+            addressed_to_us: true,
+            stream_id: 0,
+            seq: 2,
+            gear: "G2".into(),
+            snr_db: Some(12.0),
+            evm_db: Some(-19.0),
+            cfo_hz: None,
+            carrier_hz: Some(1500.0),
+            rf_freq_hz: Some(7_089_500.0),
+            delay_spread_ms: None,
+            coherence: None,
+            data_b64: "Q1EgREUgVzdBVw==".into(),
+        });
+
+        assert_eq!(st.chat.len(), 2);
+        assert_eq!(st.chat[0].rf_freq_hz, Some(14_146_500.0));
+        assert_eq!(st.chat[1].rf_freq_hz, Some(7_089_500.0));
+        assert_eq!(st.qso_feed.len(), 2);
+        assert_eq!(st.qso_feed[0].rf_freq_hz, Some(14_146_500.0));
+        assert_eq!(st.qso_feed[1].rf_freq_hz, Some(7_089_500.0));
+    }
+
+    #[test]
+    fn file_abort_events_update_transfer_cards_and_controller_sends_stream_abort() {
+        use std::sync::Arc;
+        use crate::testkit::FakeDaemon;
+        use ohf_proto::ServerEvent;
+
+        let ctrl = AppController::new(ClientConfig::default(), Arc::new(|| {}));
+        let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
+            "STREAM_ABORT" => serde_json::json!({
+                "ok": true,
+                "cmd": "STREAM_ABORT",
+                "stream_id": cmd["stream_id"],
+                "side": cmd["side"],
+                "aborted": true
+            }),
+            _ => serde_json::json!({"ok": true}),
+        });
+        ctrl.attach_connection_for_test(conn);
+
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.transfers.push(FileTransferItem {
+                id: 1,
+                dir: TransferDir::Outgoing,
+                name: "big.zip".into(),
+                size: 100_000,
+                bytes_done: 20_000,
+                peer: "K5PO".into(),
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+            });
+            st.transfers.push(FileTransferItem {
+                id: 2,
+                dir: TransferDir::Incoming,
+                name: "photo.jpg".into(),
+                size: 50_000,
+                bytes_done: 10_000,
+                peer: "K5PO".into(),
+                sha256: String::new(),
+                sha_ok: None,
+                path: None,
+                done: false,
+                error: None,
+            });
+        }
+
+        ctrl.abort_file_transfer(TransferDir::Outgoing);
+        let cmd = FakeDaemon::wait_for_cmd(&log, "STREAM_ABORT").expect("STREAM_ABORT sent");
+        assert_eq!(cmd["stream_id"], serde_json::json!(2));
+        assert_eq!(cmd["side"], serde_json::json!("tx"));
+
+        // Local StreamAbort event marks the outgoing card done with an abort message
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ServerEvent::StreamAbort {
+                stream_id: 2,
+                side: "tx".into(),
+                by: "local".into(),
+            });
+            assert!(st.transfers[0].done);
+            assert!(st.transfers[0].error.as_deref().unwrap_or("").contains("Aborted"));
+
+            // Incoming FileRx aborted event marks the incoming card done with error
+            st.apply_event(ServerEvent::FileRx {
+                phase: "aborted".into(),
+                name: Some("photo.jpg".into()),
+                size: Some(50_000),
+                bytes_rx: Some(10_000),
+                pct: None,
+                path: None,
+                sha256: None,
+                sha_ok: None,
+                snr_db: None,
+                peer: Some("K5PO".into()),
+                error: Some("Aborted by peer".into()),
+            });
+            assert!(st.transfers[1].done);
+            assert_eq!(st.transfers[1].error.as_deref(), Some("Aborted by peer"));
+        }
+    }
+
+    #[test]
+    fn github_issue_url_prefills_title_with_current_version() {
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.config.callsign = "NT7S".into();
+        let input = DiagnosticReportInput {
+            kind: ReportKind::Bug,
+            rig_model: "Yaesu FT-857D".into(),
+            band_power: "20m 25W".into(),
+            summary: "TX audio silent on DIG mode".into(),
+            include_failed_wavs: false,
+        };
+        let url = build_github_issue_url(&st, &input);
+        assert!(url.contains("&title="), "expected pre-filled title in URL: {url}");
+        assert!(
+            url.contains(&format!("ohf-gui%20{CURRENT_VERSION}")),
+            "expected current version in title: {url}"
+        );
+        assert!(!url.contains("0.4.0-beta.1"));
     }
 }

@@ -1288,6 +1288,7 @@ fn main() -> ExitCode {
         None
     };
 
+    api.set_pskreporter_active(pskreporter.is_some());
     if let Some(ref psk) = pskreporter {
         attach_pskreporter_callbacks(&engine, &backend, psk);
     }

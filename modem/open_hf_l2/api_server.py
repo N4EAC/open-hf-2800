@@ -137,6 +137,7 @@ class L2ApiServer:
         self._prev_on_state_change = engine.on_state_change
         self._prev_on_status_update = engine.on_status_update
         self._prev_on_resume_req = engine.on_stream_resume_req
+        self._prev_on_stream_abort = engine.on_stream_abort
 
         engine.on_stream_data = self._on_stream_data
         engine.on_dgram_rx_meta = self._on_dgram_rx_meta
@@ -146,6 +147,7 @@ class L2ApiServer:
         engine.on_state_change = self._on_state_change
         engine.on_status_update = self._on_status_update
         engine.on_stream_resume_req = self._on_resume_req
+        engine.on_stream_abort = self._on_stream_abort
 
     @property
     def bound_port(self) -> int:
@@ -397,6 +399,15 @@ class L2ApiServer:
         if self._prev_on_resume_req is not None:
             self._prev_on_resume_req(stream_id, rx_offset)
 
+    def _on_stream_abort(self, stream_id: int, side: str, by: str) -> None:
+        if stream_id == FILE_STREAM_ID and side == "rx" and self.file_receiver is not None:
+            reason = "Aborted by peer" if by == "peer" else "Aborted by operator"
+            peer = self.engine.peer_addr.format() if self.engine.peer_addr is not None else None
+            self.file_receiver.abort(reason=reason, peer=peer)
+        self._broadcast({"event": "STREAM_ABORT", "stream_id": stream_id, "side": side, "by": by})
+        if self._prev_on_stream_abort is not None:
+            self._prev_on_stream_abort(stream_id, side, by)
+
     def _accept_loop(self) -> None:
         assert self._srv is not None
         while self._running:
@@ -512,6 +523,18 @@ class L2ApiServer:
                     _req_uint(req, "stream_id", 1, _U8_MAX), _req_uint(req, "rx_offset", 0)
                 )
                 return {"ok": True, "cmd": cmd}
+            if cmd == "STREAM_ABORT":
+                stream_id = _req_uint(req, "stream_id", FILE_STREAM_ID, _U8_MAX)
+                raw_side = req.get("side")
+                if raw_side is None:
+                    side = "tx"
+                elif isinstance(raw_side, str):
+                    side = raw_side.strip().lower()
+                else:
+                    raise ValueError(f"'side' must be a string, got {raw_side!r}")
+                aborted = self.engine.abort_stream(stream_id, side)
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "stream_id": stream_id, "side": side, "aborted": aborted}
             if cmd == "DGRAM_TX":
                 raw = base64.b64decode(req["data_b64"])
                 seq = self.engine.send_datagram(

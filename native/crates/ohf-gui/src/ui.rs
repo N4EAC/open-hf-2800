@@ -7,12 +7,13 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use ohf_app::{
     build_github_issue_url, build_mailto_url, detect_install_kind, ensure_qsl_templates_seeded,
-    export_diagnostics_bundle, format_plain_summary, freq_to_band, import_qsl_template,
-    list_qsl_templates, parse_qsy_input_for_profile, render_qsl_for_state, AppController,
-    ConnectionState, DaemonMode, DiagnosticReportInput, ExportedBundle, FeatureSupport,
-    FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry, QsoLogEntry, ReportKind,
-    TransferDir, UiFeature, UpdateState, AGENT_INSTRUCTIONS_FILENAME, CURRENT_VERSION,
-    DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME, GITHUB_RELEASES_PAGE,
+    export_diagnostics_bundle, format_plain_summary, format_rapid_qso_cq, format_rf_freq_mhz,
+    freq_to_band, import_qsl_template, list_qsl_templates, parse_qsy_input_for_profile,
+    render_qsl_for_state, AppController, ConnectionState, DaemonMode, DiagnosticReportInput,
+    ExportedBundle, FeatureSupport, FrontendParity, ProfileSyncState, PttKind, QslTemplateEntry,
+    QsoLogEntry, ReportKind, TransferDir, UiFeature, UpdateState, AGENT_INSTRUCTIONS_FILENAME,
+    CURRENT_VERSION, DEFAULT_RAPID_QSO_CQ, DEFAULT_REPORT_EMAIL, DEFAULT_TEMPLATE_FILENAME,
+    GITHUB_RELEASES_PAGE,
 };
 use ohf_proto::{
     state_flags, AdvisoryKind, BandplanError, BandplanProfile, CalibrateMode, CallingMode,
@@ -1505,6 +1506,14 @@ impl OhfGuiApp {
                                                         .size(10.5)
                                                         .color(Color32::from_rgb(105, 120, 140)),
                                                 );
+                                                if let Some(freq_lbl) = format_rf_freq_mhz(m.rf_freq_hz) {
+                                                    ui.label(
+                                                        RichText::new(freq_lbl)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(Color32::from_rgb(130, 165, 200)),
+                                                    );
+                                                }
                                                 let from_col = if m.is_system {
                                                     Color32::from_rgb(240, 190, 85)
                                                 } else if m.is_local {
@@ -1690,6 +1699,28 @@ impl OhfGuiApp {
                                                     },
                                                 );
                                             }
+                                        } else {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let abort_btn = egui::Button::new(
+                                                        RichText::new("Abort")
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::from_rgb(255, 195, 195)),
+                                                    )
+                                                    .fill(Color32::from_rgb(120, 32, 36));
+                                                    if ui
+                                                        .add(abort_btn)
+                                                        .on_hover_text(
+                                                            "Abort this file transfer without disconnecting the QSO",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.ctrl.abort_file_transfer(t.dir.clone());
+                                                    }
+                                                },
+                                            );
                                         }
                                     });
                                     let frac = if t.size == 0 {
@@ -1707,7 +1738,13 @@ impl OhfGuiApp {
                                             ))
                                             .desired_height(14.0),
                                     );
-                                    if let Some(ok) = t.sha_ok {
+                                    if let Some(err) = &t.error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(245, 120, 110)),
+                                        );
+                                    } else if let Some(ok) = t.sha_ok {
                                         let col = if ok {
                                             Color32::from_rgb(115, 240, 165)
                                         } else {
@@ -1761,6 +1798,7 @@ impl OhfGuiApp {
             mycall,
             mygrid,
             dial_hz,
+            mut rapid_cq_tmpl,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
@@ -1782,6 +1820,7 @@ impl OhfGuiApp {
                     .as_ref()
                     .and_then(|s| s.dial_freq_hz)
                     .or(Some(st.config.manual_freq_hz)),
+                st.config.rapid_qso_cq.clone(),
             )
         };
 
@@ -1867,11 +1906,15 @@ impl OhfGuiApp {
                 self.qso_rst_rcvd.clear();
             }
 
-            if ui.button("CQ").clicked() {
-                let txt = format!("CQ POTA DE {mycall} {mygrid}");
+            let cq_preview = format_rapid_qso_cq(&rapid_cq_tmpl, &mycall, &mygrid);
+            if ui
+                .button("CQ")
+                .on_hover_text(format!("Transmit on {qso_gear} @{active_slot:.0} Hz: {cq_preview}"))
+                .clicked()
+            {
                 self.ctrl.send_dgram(
                     "CQ",
-                    &txt,
+                    &cq_preview,
                     StreamId::Qso as u8,
                     Some(qso_gear.into()),
                     Some(active_slot),
@@ -1923,11 +1966,28 @@ impl OhfGuiApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("CQ Msg:");
+            let cq_resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut rapid_cq_tmpl)
+                        .desired_width(240.0)
+                        .hint_text(DEFAULT_RAPID_QSO_CQ),
+                )
+                .on_hover_text(
+                    "Editable CQ text for the CQ button (saved automatically). \
+                     Use {CALL} and {GRID} for automatic substitution, or enter custom text (e.g. CQ POTA US-1234 DE {CALL} {GRID}).",
+                );
+            if cq_resp.changed() {
+                self.ctrl.state.lock().unwrap().config.rapid_qso_cq = rapid_cq_tmpl.clone();
+            }
+            if cq_resp.lost_focus() {
+                self.ctrl.save_config();
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.qso_custom_msg)
-                    .desired_width(340.0)
-                    .hint_text("Free-text QSO / POTA exchange on active slot..."),
+                    .desired_width(240.0)
+                    .hint_text("Free-text QSO exchange on active slot..."),
             );
             if ui.button("Send QSO Burst").clicked() && !self.qso_custom_msg.trim().is_empty() {
                 let dst = if self.qso_call.trim().is_empty() {
@@ -1947,8 +2007,8 @@ impl OhfGuiApp {
             ui.label("Note:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.qso_comment)
-                    .desired_width(140.0)
-                    .hint_text("POTA US-1234"),
+                    .desired_width(120.0)
+                    .hint_text("QSO note / ref"),
             );
         });
 
@@ -2064,10 +2124,14 @@ impl OhfGuiApp {
                                 .show(ui, |ui| {
                         for item in &feed {
                             ui.horizontal_wrapped(|ui| {
+                                let freq_part = format_rf_freq_mhz(item.rf_freq_hz)
+                                    .map(|f| format!(" {f}"))
+                                    .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} @{:.0} {} {:+.0}dB",
+                                        "{}{} @{:.0} {} {:+.0}dB",
                                         item.utc.format("%H:%M:%S"),
+                                        freq_part,
                                         item.carrier_hz,
                                         item.gear,
                                         item.snr_db.unwrap_or(0.0)
@@ -2813,6 +2877,11 @@ impl OhfGuiApp {
             } else {
                 None
             };
+            let running_pskreporter_active: Option<bool> = if is_connected {
+                st.link_status.as_ref().and_then(|ls| ls.pskreporter_active)
+            } else {
+                None
+            };
             let running_narrow_locked: bool = is_connected
                 && st
                     .link_status
@@ -3002,6 +3071,19 @@ impl OhfGuiApp {
                             )
                             .on_hover_text(psk_hover);
                         });
+                        if let Some(active) = running_pskreporter_active {
+                            if active != cfg.pskreporter_enabled {
+                                ui.label(
+                                    RichText::new(if active {
+                                        "Running modem still has PSKReporter ON — click 'Save & Start / Restart Modem' to disable."
+                                    } else {
+                                        "Running modem currently has PSKReporter OFF — click 'Save & Start / Restart Modem' to apply."
+                                    })
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                        }
                         for warning in cfg.pskreporter_setup_warnings() {
                             ui.label(
                                 RichText::new(warning)
@@ -5790,6 +5872,7 @@ mod pending_tx_ui_tests {
                             tx_status: None,
                             reply_callsign: None,
                             reply_carrier_hz: None,
+                            rf_freq_hz: Some(14_146_500.0),
                         });
                     }
                     if let Some(ls) = st.link_status.as_mut() {

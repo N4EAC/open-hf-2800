@@ -244,6 +244,9 @@ pub struct ClientConfig {
     pub pskreporter_mode: String,
     #[serde(default)]
     pub pskreporter_include_hdr_only: bool,
+    /// Editable Rapid QSO CQ template (supports `{CALL}` and `{GRID}` placeholders, or literal text).
+    #[serde(default = "default_rapid_qso_cq")]
+    pub rapid_qso_cq: String,
 }
 
 impl Default for ClientConfig {
@@ -341,6 +344,7 @@ impl Default for ClientConfig {
             pskreporter_port: default_pskreporter_port(),
             pskreporter_mode: default_pskreporter_mode(),
             pskreporter_include_hdr_only: false,
+            rapid_qso_cq: default_rapid_qso_cq(),
         }
     }
 }
@@ -367,6 +371,11 @@ fn default_bandplan_profile_id() -> String {
 pub const DEFAULT_PSKREPORTER_HOST: &str = ohf_proto::pskreporter::DEFAULT_HOST;
 pub const DEFAULT_PSKREPORTER_PORT: u16 = ohf_proto::pskreporter::DEFAULT_PORT;
 pub const DEFAULT_PSKREPORTER_MODE: &str = "";
+pub const DEFAULT_RAPID_QSO_CQ: &str = "CQ DE {CALL} {GRID}";
+
+fn default_rapid_qso_cq() -> String {
+    DEFAULT_RAPID_QSO_CQ.to_owned()
+}
 
 fn default_pskreporter_host() -> String {
     DEFAULT_PSKREPORTER_HOST.to_owned()

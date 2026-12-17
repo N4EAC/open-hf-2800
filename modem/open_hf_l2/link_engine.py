@@ -527,6 +527,7 @@ class OpenHFLinkEngine:
         self.on_state_change: Callable[[str, str | None], None] | None = None
         self.on_status_update: Callable[[dict[str, Any]], None] | None = None
         self.on_stream_resume_req: Callable[[int, int], None] | None = None
+        self.on_stream_abort: Callable[[int, str, str], None] | None = None
         self.on_ptt_change: Callable[[bool], None] | None = None
         self.on_rx_burst_done: Callable[[], None] | None = None
         self.on_trace: Callable[[str], None] | None = None
@@ -1041,6 +1042,64 @@ class OpenHFLinkEngine:
                 meta={"rx_offset": int(rx_offset)},
             )
             self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=True)
+
+    def abort_stream(self, stream_id: int, side: str = "tx") -> bool:
+        """Abort an in-progress outgoing (`tx`) or incoming (`rx`) stream without disconnecting."""
+        side_norm = str(side).strip().lower()
+        if side_norm not in ("tx", "rx"):
+            raise ValueError(f"'side' must be 'tx' or 'rx', got {side!r}")
+        with self._lock:
+            active = False
+            st = self.open_stream(stream_id)
+            if side_norm == "tx":
+                if len(st.tx_buf) > 0 or st.tx_closed or st.tx_offset > 0 or st.tx_acked_offset > 0:
+                    active = True
+                st.tx_buf.clear()
+                st.tx_offset = 0
+                st.tx_acked_offset = 0
+                st.tx_closed = False
+                st.tx_epoch ^= 1
+                before = len(self._retry_subframes)
+                self._retry_subframes = [sf for sf in self._retry_subframes if sf.stream_id != stream_id]
+                if len(self._retry_subframes) != before:
+                    active = True
+                inf = self._in_flight
+                if inf is not None:
+                    if inf.frame.ftype == FrameType.DATA and inf.frame.stream_id == stream_id:
+                        self._in_flight = None
+                        active = True
+                    elif (
+                        inf.frame.ftype == FrameType.DATA_BURST
+                        and inf.subframes
+                        and all(sf.stream_id == stream_id for sf in inf.subframes)
+                    ):
+                        self._in_flight = None
+                        active = True
+            else:
+                if st.rx_offset > 0 or len(st.rx_ooo) > 0 or st.rx_fin_offset is not None or st.rx_closed:
+                    active = True
+                st.rx_offset = 0
+                st.rx_fin_offset = None
+                st.rx_ooo.clear()
+                st.rx_closed = False
+
+            if self.state == "CONNECTED" and self.peer_addr is not None:
+                frame = L2Frame(
+                    ftype=FrameType.STREAM_RESUME,
+                    src=self._session_local_addr(),
+                    dst=self.peer_addr,
+                    seq=self._alloc_seq(),
+                    stream_id=stream_id,
+                    session_id=self.session_id,
+                    meta={"rx_offset": 0, "abort": True, "side": side_norm},
+                )
+                self._queue_control_tx(frame, self.control_gear, self.session_carrier_hz, session_bound=True)
+            dir_lbl = "outgoing" if side_norm == "tx" else "incoming"
+            self._trace(f"[L2] Aborted {dir_lbl} stream #{stream_id}")
+        if self.on_stream_abort is not None:
+            self.on_stream_abort(stream_id, side_norm, "local")
+        self._emit_status()
+        return active
 
     def send_datagram(
         self,
@@ -4620,19 +4679,50 @@ class OpenHFLinkEngine:
         if frame.ftype == FrameType.STREAM_RESUME:
             if not addressed_to_us:
                 return
-            rx_off = int(frame.meta.get("rx_offset", 0))
+            rx_off = max(0, int(frame.meta.get("rx_offset", 0)))
+            is_abort = bool(frame.meta.get("abort", False))
+            peer_side = str(frame.meta.get("side", "")).strip().lower()
+            abort_local_side: str | None = None
             with self._lock:
                 sess_ok = self.session_id == 0 or frame.session_id == self.session_id
                 if self.state != "CONNECTED" or self.peer_addr is None or frame.src != self.peer_addr or not sess_ok:
                     return
                 st = self.open_stream(frame.stream_id)
-                st.tx_offset = rx_off
-                st.tx_acked_offset = rx_off
-                st.tx_buf.clear()
-                self._retry_subframes = [sf for sf in self._retry_subframes if sf.stream_id != frame.stream_id]
+                if is_abort and peer_side == "tx":
+                    st.rx_offset = 0
+                    st.rx_fin_offset = None
+                    st.rx_ooo.clear()
+                    st.rx_closed = True
+                    abort_local_side = "rx"
+                else:
+                    st.tx_offset = rx_off
+                    st.tx_acked_offset = rx_off
+                    st.tx_buf.clear()
+                    if is_abort:
+                        st.tx_closed = False
+                        st.tx_epoch ^= 1
+                    self._retry_subframes = [sf for sf in self._retry_subframes if sf.stream_id != frame.stream_id]
+                    if is_abort:
+                        inf = self._in_flight
+                        if inf is not None and (
+                            (inf.frame.ftype == FrameType.DATA and inf.frame.stream_id == frame.stream_id)
+                            or (
+                                inf.frame.ftype == FrameType.DATA_BURST
+                                and inf.subframes
+                                and all(sf.stream_id == frame.stream_id for sf in inf.subframes)
+                            )
+                        ):
+                            self._in_flight = None
+                        abort_local_side = "tx"
                 reply_slot = self.session_carrier_hz
                 sess_id = self.session_id
-            if self.on_stream_resume_req is not None:
+            if abort_local_side is not None:
+                dir_lbl = "outgoing" if abort_local_side == "tx" else "incoming"
+                self._trace(f"[L2] Peer {frame.src.format()} aborted {dir_lbl} stream #{frame.stream_id}")
+                if self.on_stream_abort is not None:
+                    self.on_stream_abort(frame.stream_id, abort_local_side, "peer")
+                self._emit_status()
+            elif self.on_stream_resume_req is not None:
                 self.on_stream_resume_req(frame.stream_id, rx_off)
             self._send_sack(
                 frame.src,

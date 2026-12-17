@@ -96,6 +96,8 @@ pub struct ChatMessage {
     pub reply_callsign: Option<String>,
     /// Audio carrier frequency (Hz) where the incoming CQ / datagram was received.
     pub reply_carrier_hz: Option<f32>,
+    /// RF frequency (Hz, dial + audio carrier) on which this TX or RX message occurred (`None` if unknown or system message).
+    pub rf_freq_hz: Option<f64>,
 }
 
 impl ChatMessage {
@@ -280,10 +282,59 @@ pub struct QsoFeedItem {
     pub src: String,
     pub dst: String,
     pub carrier_hz: f32,
+    pub rf_freq_hz: Option<f64>,
     pub gear: String,
     pub snr_db: Option<f32>,
     pub text: String,
     pub addressed_to_us: bool,
+}
+
+/// Format an RF frequency in Hz as a compact MHz string (e.g. `"14.1465 MHz"`), returning `None`
+/// when unknown, non-finite, or below 100 kHz.
+pub fn format_rf_freq_mhz(rf_freq_hz: Option<f64>) -> Option<String> {
+    let hz = rf_freq_hz?;
+    if !hz.is_finite() || hz < 100_000.0 {
+        return None;
+    }
+    Some(format!("{:.4} MHz", hz / 1e6))
+}
+
+/// Expand the editable Rapid QSO CQ template (`{CALL}`, `{GRID}`, case-insensitive) into clean
+/// over-the-air text. Blank templates fall back to `DEFAULT_RAPID_QSO_CQ` (`"CQ DE {CALL} {GRID}"`).
+pub fn format_rapid_qso_cq(template: &str, callsign: &str, grid: &str) -> String {
+    let tmpl = if template.trim().is_empty() {
+        crate::config::DEFAULT_RAPID_QSO_CQ
+    } else {
+        template.trim()
+    };
+    let call = callsign.trim().to_ascii_uppercase();
+    let grid_raw = grid.trim();
+    let grid_clean: String = if grid_raw.len() >= 4
+        && grid_raw.as_bytes()[0].is_ascii_alphabetic()
+        && grid_raw.as_bytes()[1].is_ascii_alphabetic()
+        && grid_raw.as_bytes()[2].is_ascii_digit()
+        && grid_raw.as_bytes()[3].is_ascii_digit()
+    {
+        let mut s = String::with_capacity(grid_raw.len());
+        for (i, ch) in grid_raw.chars().enumerate() {
+            if i < 2 {
+                s.push(ch.to_ascii_uppercase());
+            } else if i < 6 && ch.is_ascii_alphabetic() {
+                s.push(ch.to_ascii_lowercase());
+            } else {
+                s.push(ch);
+            }
+        }
+        s
+    } else {
+        grid_raw.to_owned()
+    };
+    let expanded = tmpl
+        .replace("{CALL}", &call)
+        .replace("{call}", &call)
+        .replace("{GRID}", &grid_clean)
+        .replace("{grid}", &grid_clean);
+    expanded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Live state for periodic Auto-CQ calling with an operator safety timeout.
@@ -537,6 +588,7 @@ impl AppState {
             tx_status,
             reply_callsign: None,
             reply_carrier_hz: None,
+            rf_freq_hz: None,
         });
         id
     }
@@ -672,6 +724,11 @@ impl AppState {
     }
 
     fn flush_chat_utf8(&mut self, peer: String) {
+        let session_rf_hz = self.link_status.as_ref().and_then(|s| {
+            s.dial_freq_hz
+                .filter(|d| d.is_finite() && *d >= 100_000.0)
+                .map(|d| d + s.session_carrier_hz as f64)
+        });
         while !self.chat_rx_utf8_buf.is_empty() {
             match std::str::from_utf8(&self.chat_rx_utf8_buf) {
                 Ok(valid) => {
@@ -681,6 +738,9 @@ impl AppState {
                         let clean = line.trim_end_matches('\r');
                         if !clean.is_empty() {
                             self.push_chat(peer.clone(), clean.to_owned(), false, false);
+                            if let Some(last) = self.chat.back_mut() {
+                                last.rf_freq_hz = session_rf_hz;
+                            }
                         }
                     }
                     break;
@@ -694,6 +754,9 @@ impl AppState {
                             let clean = line.trim_end_matches('\r');
                             if !clean.is_empty() {
                                 self.push_chat(peer.clone(), clean.to_owned(), false, false);
+                                if let Some(last) = self.chat.back_mut() {
+                                    last.rf_freq_hz = session_rf_hz;
+                                }
                             }
                         }
                     }
@@ -895,6 +958,16 @@ impl AppState {
                 // Bulletin blocks and relay envelopes are binary CBOR surfaced through BULLETIN_RX /
                 // TALKGROUP_RX; `#TALKGROUP` chat is shown in the Roundtable feed (TALKGROUP_RX), so
                 // none of these belong in the main chat or the Rapid QSO feed.
+                let eff_carrier = carrier_hz.unwrap_or(1500.0);
+                let eff_rf_hz = rf_freq_hz
+                    .filter(|f| f.is_finite() && *f >= 100_000.0)
+                    .or_else(|| {
+                        self.link_status.as_ref().and_then(|s| {
+                            s.dial_freq_hz
+                                .filter(|d| d.is_finite() && *d >= 100_000.0)
+                                .map(|d| d + eff_carrier as f64)
+                        })
+                    });
                 let shared_channel_only = stream_id == StreamId::Bulletin as u8
                     || stream_id == StreamId::Relay as u8;
                 let talkgroup_chat = stream_id == StreamId::Chat as u8 && dst.starts_with('#');
@@ -908,8 +981,9 @@ impl AppState {
                         false,
                         false,
                     );
-                    if !src.trim().is_empty() {
-                        if let Some(last) = self.chat.back_mut() {
+                    if let Some(last) = self.chat.back_mut() {
+                        last.rf_freq_hz = eff_rf_hz;
+                        if !src.trim().is_empty() {
                             last.reply_callsign = Some(src.clone());
                             last.reply_carrier_hz = carrier_hz;
                         }
@@ -929,7 +1003,8 @@ impl AppState {
                         utc: Utc::now(),
                         src,
                         dst,
-                        carrier_hz: carrier_hz.unwrap_or(1500.0),
+                        carrier_hz: eff_carrier,
+                        rf_freq_hz: eff_rf_hz,
                         gear,
                         snr_db,
                         text,
@@ -978,11 +1053,22 @@ impl AppState {
                 } else {
                     format!(" · caps: {}", caps_names.join(","))
                 };
+                let bcn_carrier = carrier_hz.unwrap_or(1500.0);
+                let bcn_rf_hz = rf_freq_hz
+                    .filter(|f| f.is_finite() && *f >= 100_000.0)
+                    .or_else(|| {
+                        self.link_status.as_ref().and_then(|s| {
+                            s.dial_freq_hz
+                                .filter(|d| d.is_finite() && *d >= 100_000.0)
+                                .map(|d| d + bcn_carrier as f64)
+                        })
+                    });
                 self.qso_feed.push_back(QsoFeedItem {
                     utc: Utc::now(),
                     src,
                     dst: "BEACON".into(),
-                    carrier_hz: carrier_hz.unwrap_or(1500.0),
+                    carrier_hz: bcn_carrier,
+                    rf_freq_hz: bcn_rf_hz,
                     gear,
                     snr_db,
                     text: format!(
@@ -1051,10 +1137,22 @@ impl AppState {
                         );
                     } else if phase == "error" {
                         item.done = true;
+                        item.sha_ok = None;
                         item.error = error.clone();
                         self.push_chat(
                             "FILE",
                             format!("File RX error: {}", error.unwrap_or_default()),
+                            false,
+                            true,
+                        );
+                    } else if phase == "aborted" {
+                        item.done = true;
+                        item.sha_ok = None;
+                        let reason = error.unwrap_or_else(|| "Aborted".into());
+                        item.error = Some(reason.clone());
+                        self.push_chat(
+                            "FILE",
+                            format!("Aborted incoming file '{fname}' ({reason})"),
                             false,
                             true,
                         );
@@ -1080,6 +1178,46 @@ impl AppState {
                     false,
                     true,
                 );
+            }
+            ServerEvent::StreamAbort {
+                stream_id,
+                side,
+                by,
+            } => {
+                if stream_id == StreamId::File as u8 {
+                    let target_dir = if side.eq_ignore_ascii_case("rx") {
+                        TransferDir::Incoming
+                    } else {
+                        TransferDir::Outgoing
+                    };
+                    let reason = if by.eq_ignore_ascii_case("peer") {
+                        "Aborted by peer"
+                    } else {
+                        "Aborted by operator"
+                    };
+                    if let Some(item) = self
+                        .transfers
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.dir == target_dir && !t.done)
+                    {
+                        let name = item.name.clone();
+                        item.done = true;
+                        item.sha_ok = None;
+                        item.error = Some(reason.to_owned());
+                        let dir_lbl = if target_dir == TransferDir::Outgoing {
+                            "outgoing"
+                        } else {
+                            "incoming"
+                        };
+                        self.push_chat(
+                            "FILE",
+                            format!("Aborted {dir_lbl} file '{name}' ({reason})"),
+                            target_dir == TransferDir::Outgoing,
+                            true,
+                        );
+                    }
+                }
             }
             ServerEvent::DgramAck { src, seq, snr_db, .. } => {
                 self.push_chat(
@@ -2068,6 +2206,11 @@ impl AppController {
                 })
                 .unwrap_or_else(|| ("queued".into(), String::new()));
             let epoch = st.conn_epoch;
+            let tx_rf_hz = st.link_status.as_ref().and_then(|s| {
+                s.dial_freq_hz
+                    .filter(|d| d.is_finite() && *d >= 100_000.0)
+                    .map(|d| d + s.session_carrier_hz as f64)
+            });
             let id = st.push_chat_with_status(
                 mc,
                 trimmed.to_owned(),
@@ -2080,6 +2223,9 @@ impl AppController {
                     reason: init_reason,
                 }),
             );
+            if let Some(m) = st.chat_mut_by_id(id) {
+                m.rf_freq_hz = tx_rf_hz;
+            }
             (id, epoch)
         };
         (self.wake_ui)();
@@ -2155,6 +2301,16 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             let mc = st.config.callsign.clone();
             let epoch = st.conn_epoch;
+            let eff_carrier = carrier_hz.unwrap_or_else(|| {
+                st.link_status
+                    .as_ref()
+                    .map_or(1500.0, |s| s.session_carrier_hz)
+            });
+            let tx_rf_hz = st.link_status.as_ref().and_then(|s| {
+                s.dial_freq_hz
+                    .filter(|d| d.is_finite() && *d >= 100_000.0)
+                    .map(|d| d + eff_carrier as f64)
+            });
             let id = st.push_chat_with_status(
                 format!("{mc} -> {dst_norm}"),
                 trimmed.to_owned(),
@@ -2162,6 +2318,9 @@ impl AppController {
                 false,
                 Some(ChatTxStatus::Submitting { epoch }),
             );
+            if let Some(m) = st.chat_mut_by_id(id) {
+                m.rf_freq_hz = tx_rf_hz;
+            }
             (id, epoch)
         };
         (self.wake_ui)();
@@ -2341,6 +2500,19 @@ impl AppController {
                 (self.wake_ui)();
             }
         }
+    }
+
+    /// Abort the active outgoing (`TransferDir::Outgoing`) or incoming (`TransferDir::Incoming`)
+    /// file transfer on Stream #2 without disconnecting the link.
+    pub fn abort_file_transfer(&self, dir: TransferDir) {
+        let side = match dir {
+            TransferDir::Outgoing => "tx",
+            TransferDir::Incoming => "rx",
+        };
+        self.send_cmd_async(ControlCmd::StreamAbort {
+            stream_id: StreamId::File as u8,
+            side: side.to_owned(),
+        });
     }
 
     pub fn set_waterfall_fps(&self, fps: u16) {

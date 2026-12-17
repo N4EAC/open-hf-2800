@@ -201,12 +201,13 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
   - **Fail-safe 2-phase handshake & atomic rollback:** The peer acknowledges `accept` on the old frequency before either rig retunes, then both sides perform LBT-gated `confirm` probes on the target frequency (followed by an initiator `commit` notice and a responder post-commit guard). If the target slot is busy or dead and bidirectional contact isn't verified within `fallback_sec` (default `15 s`), or if the session drops mid-probe, both radios **atomically roll back** to the original dial frequency and Wide/Narrow mode.
   - **Bandplan & Cross-Band Safety:** Statutory `legal` restrictions block unsafe targets automatically. Voluntary bandplan advisories and **cross-band** moves (for bands not listed in Setup's `auto_bands`) pop up an explicit **Confirm Coordinated QSY** modal on the initiator and an **Incoming Coordinated CAT QSY Request** (`Accept QSY` / `Decline`) modal on the responder so no station ever transmits into the wrong antenna.
 - **Left Pane — Interactive Chat (`URGENT` Stream `#1`):**
-  - Full 8-bit clean **UTF-8 & emoji** support.
+  - Full 8-bit clean **UTF-8 & emoji** support, with each message stamped with its UTC time and RF frequency (e.g., `14.1465 MHz`) so earlier messages stay clear even after you change bands.
   - Press **Enter** or click **Send** to transmit. Because chat uses `URGENT` Stream `#1`, your typed messages immediately preempt any background file transfer mid-stream!
 - **Right Pane — Resumable Files, QSL Studio & Inbox (`Stream #2`):**
   - **`📁 Choose & Send File...`:** Opens your OS file picker without freezing the waterfall, packs the file with a CBOR metadata header + SHA-256 hash, and queues it over `DATA_BURST` reliable transfer.
   - **`🪪 Send QSL...` (Template-Based QSL Card Studio):** Opens a live preview dialog that auto-populates an ASCII QSL card with your callsign, peer callsign/grid, UTC time, live CAT frequency/band, active gear, RX SNR bar, EVM, multipath delay spread, and `tx_check` report, then transmits it over Stream `#2` (archiving a copy and bumping your serial counter). Supports drop-in custom `.txt` / `.qsl` templates via **`📥 Import Template...`** or **`📂 Templates Folder`** — complete with an auto-seeded `AGENT_INSTRUCTIONS.md` tag guide for humans and AI agents (see [docs/17-qsl-templates-and-agent-guide.md](17-qsl-templates-and-agent-guide.md)).
   - **Paste path / Drag-and-drop:** You can also paste a path (`file://` prefixes stripped automatically) or drop a file directly onto the window (on X11, Windows, and macOS; on Wayland/Hyprland use **Choose & Send File...**).
+  - **Abort Active Transfer:** Click the red **`Abort`** button on any active outgoing (`TX`) or incoming (`RX`) file card to cancel that file transfer and notify the peer without dropping your connected chat QSO.
   - **Always-On Auto-Inbox:** Incoming files save automatically without any action by the receiver, verify **`SHA-256 PASS`**, and automatically resume (`STREAM_RESUME`) if propagation drops and you reconnect.
   - **Opening Received Files:** **Double-click** anywhere on a completed transfer card (or click its **`Open`** button) to open the file in your system default app, or click **`Open Inbox`** at the top right to browse your inbox folder.
 
@@ -218,14 +219,15 @@ Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-b
 - **Slot & Beacon Bar:** Click **`S1 (600 Hz)`**, **`S2 (1150 Hz)`**, **`S3 (1700 Hz)`**, **`S4 (2250 Hz)`**, or **`Wide (1500 Hz)`** (synced with clicks on the waterfall), or click **`Send Micro-Beacon`** to transmit an L1 header-only beacon carrying your callsign+SSID, 4/6-char grid, TX power, and capability flags (**0.45 s** in Wide `G1`, **3.14 s** in 500 Hz Narrow `G0`).
 - **QSO Macro & Logging Bar:**
   - Fields: **`Work:`** (target callsign), **`Grid:`**, **`S:`** (sent SNR report), **`R:`** (received SNR report), **`Note:`** (e.g., `POTA US-1234`).
-  - One-click macros: **`CQ`** (`CQ POTA DE <YOU> <GRID>`), **`Reply`** (`<THEM> DE <YOU> <S> <GRID>`), **`RRR 73`**, plus a free-text **`Send QSO Burst`** box.
+  - **Editable CQ Message (`CQ Msg:`):** Defaults to **`CQ DE {CALL} {GRID}`** (`{CALL}` and `{GRID}` expand automatically from Setup, or type any literal CQ text such as `CQ POTA US-1234 DE {CALL} {GRID}`). Saved automatically in your config.
+  - One-click macros: **`CQ`** (transmits your configured CQ message), **`Reply`** (`<THEM> DE <YOU> <S> <GRID>`), **`RRR 73`**, plus a free-text **`Send QSO Burst`** box.
   - **`Log ADIF`:** Appends a standard **ADIF 3.1.4** record (`MODE=DATA`, `SUBMODE=OHF2800` or `OHF500`, `FREQ`, `BAND`, `RST_SENT/RCVD`, `GRIDSQUARE`, `COMMENT`) to `ohf_qso_log.adi`.
 - **Heard Stations (left table):**
   - Lists every station decoded from CQs, QSOs, micro-beacons, or data frames with Slot, Gear, SNR, Grid, and Age.
   - **Single-click** highlights a row.
   - **Double-click** any row to automatically populate **`Work:`**, **`Grid:`**, **`S:`**, snap the waterfall to that station's **Slot**, *and* pre-fill **`Peer:`** in the Chat & Files tab!
 - **Live 4-Slot Activity (right feed):**
-  - Real-time stream of all overheard QSOs and beacons across all four 500 Hz slots and Wide mode. **Double-click** any `SRC -> DST` callsign here to populate `Work:` and `Peer:` too.
+  - Real-time stream of all overheard QSOs and beacons across all four 500 Hz slots and Wide mode, labeled with UTC time, RF frequency (when known), audio carrier slot, and SNR. **Double-click** any `SRC -> DST` callsign here to populate `Work:` and `Peer:` too.
 
 ### Tab 3 — `Roundtable` (`#TALKGROUP` Nets, 1-Hop Skip-Zone Relay & Multicast Bulletins)
 Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared channel using `open-hf-2800`'s Virtual Carrier Sense (`NAV`) and slotted `CSMA/CA` backoff *(Rust `ohf-modemd` only)*:

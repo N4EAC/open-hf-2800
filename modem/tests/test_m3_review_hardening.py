@@ -434,6 +434,50 @@ def test_set_narrow_slots_live_and_strict_validation() -> None:
     print("[PASS] SET_NARROW_SLOTS live switching and strict validation")
 
 
+def test_stream_abort_api_file_receiver_and_qso_default_profile() -> None:
+    import tempfile
+    from pathlib import Path
+    from open_hf_l2.file_transfer import AutoFileReceiver, pack_file_stream_payload
+    from open_hf_l2.qso_cli import QsoSessionState
+
+    # 1. AutoFileReceiver.abort() clears partial transfer and allows a subsequent file
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        evs: list[dict] = []
+        rx = AutoFileReceiver(tmp / "inbox", on_event=evs.append)
+        assert rx.abort("none", peer="K5PO") is None
+        src1 = tmp / "abort_me.bin"
+        src1.write_bytes(b"X" * 2048)
+        framed, _ = pack_file_stream_payload(src1)
+        done = rx.feed_chunk(0, framed[: len(framed) // 2], fin=False, peer="K5PO")
+        assert done is None and evs and evs[0]["phase"] == "start"
+        assert rx.partial_bytes > 0
+        ab = rx.abort("Aborted by operator", peer="K5PO")
+        assert ab is not None and ab["phase"] == "aborted" and ab["name"] == "abort_me.bin"
+        assert rx.partial_bytes == 0
+        assert rx.abort("twice", peer="K5PO") is None
+
+        src2 = tmp / "clean.txt"
+        src2.write_bytes(b"ok after abort")
+        framed2, _ = pack_file_stream_payload(src2)
+        done2 = rx.feed_chunk(0, framed2, fin=True, peer="K5PO")
+        assert done2 is not None and done2["sha_ok"] is True
+
+    # 2. STREAM_ABORT API strict validation + engine abort_stream behavior
+    srv, eng = _make_api()
+    assert _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": "2"})["ok"] is False
+    assert _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": 2, "side": "both"})["ok"] is False
+    r_idle = _cmd(srv, {"cmd": "STREAM_ABORT", "stream_id": 2, "side": "tx"})
+    assert r_idle["ok"] is True and r_idle["aborted"] is False
+
+    # 3. QsoSessionState defaults to casual profile ("CQ DE <CALL> <GRID>"), not POTA
+    qso = QsoSessionState(my_call="NT7S", my_grid="CN85kc")
+    assert qso.profile == "casual"
+    _sid, _raw, txt = qso.build_cq_payload()
+    assert txt == "CQ DE NT7S CN85kc", txt
+    print("[PASS] STREAM_ABORT API, AutoFileReceiver.abort(), and QsoSessionState casual CQ default")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -444,4 +488,5 @@ if __name__ == "__main__":
     test_ssid_peer_receives_harq_nack_on_crc_fail()
     test_rx_turnaround_guard_post_sack_yield_and_data_busy_hold_clear()
     test_set_narrow_slots_live_and_strict_validation()
+    test_stream_abort_api_file_receiver_and_qso_default_profile()
     print("[PASS] All M3 review hardening tests passed!")
