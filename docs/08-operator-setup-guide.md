@@ -283,10 +283,10 @@ ohf-modemd --callsign NT7S --backend sounddevice \
   --monitor --narrow-slots default --grid CN85kc --pwr-dbm 37
 
 # Terminal 2 — Optional CLI POTA / SOTA / Contest client (Stream 0 UTF-8/emoji or Stream 10 structured CBOR)
-ohf-qso --port 7350 --profile pota --my-ref US-1234 --my-exch "599 OR" --my-grid CN85kc --gear N2
+ohf-qso --port 7350 --profile pota --my-ref US-1234 --my-exch "599 OR" --my-grid CN85kc --gear N1
 ```
 
-Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]> `, auto-selecting an active slot when `--narrow-slots` is enabled on `ohf-modemd`):
+Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N1 @1700Hz]> `, auto-selecting an active slot when `--narrow-slots` is enabled on `ohf-modemd`):
 - **`c`** — transmit CQ (`CQ POTA US-1234`) immediately on your current slot (LBT-safe, zero time slots)
 - **`w <CALL> [exch]`** — answer a heard CQ (automatically replies on the exact 500 Hz slot and stream mode you just heard `<CALL>` transmit on!)
 - **`1`–`9`** — pick caller #N from the live **"Calling You"** queue and send your canned report on their 500 Hz slot
@@ -310,7 +310,7 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N2 @1700Hz]>
   - `--auto-bands <40m,20m,...>` (antenna/ATU whitelist for unattended or prompt-free cross-band coordinated CAT QSY) and `--no-qsy-auto-same-band` (require explicit approval even for same-band ≤ 25 kHz QSY proposals).
 
 ### G. Optional PSKReporter Spotting (Headless & systemd Monitors)
-- **Opt-In & Receiver-Only:** Pass `--pskreporter` along with `--callsign` and a valid 4-, 6-, 8- or 10-character (sent as 6) `--grid` (plus live CAT or `--freq-hz`) to report decoded stations and active monitor presence to PSKReporter over UDP. Reporting is off by default and never transmits on RF.
+- **Opt-In & Receiver-Only:** Pass `--pskreporter` along with `--callsign` and a valid 4-, 6-, 8- or 10-character (sent as 6) `--grid` (plus live CAT or `--freq-hz`) to report fully decoded stations to PSKReporter over UDP (PSKReporter lists the station as an active monitor once at least one spot is reported; startup/flush/error events are written to both stderr and the JSONL session log). Reporting is off by default and never transmits on RF.
 - **Headless CLI Flags:**
   - `--pskreporter` (or `--no-pskreporter`) — enable/disable spotting.
   - `--pskreporter-host <HOST>` / `--pskreporter-port <PORT>` — collector address (defaults to `report.pskreporter.info:4739`).

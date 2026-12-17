@@ -295,6 +295,57 @@ def test_wide_bursts_survive_multipath_in_live_detector() -> None:
     print("[PASS] Wide G1 decodes from live audio on disturbed and NVIS channels")
 
 
+def _synth_narrow_stream(n_blocks: int, taps: list[tuple[int, complex]], snr_db: float, seed: int) -> np.ndarray:
+    """Narrow UW+data stream (16-sym UW, 24 data) through a fixed CIR + AWGN (mirrors equalizer.rs test)."""
+    from open_hf_sim.waveforms.uw_sc_fde import zadoff_chu_sequence
+
+    n_data, n_uw = 24, 16
+    uw = zadoff_chu_sequence(n_uw, root=BenchModem.ZC_ROOT)
+    rng = np.random.default_rng(seed)
+    parts = [uw]
+    for _ in range(n_blocks):
+        parts.append(rng.choice([-1.0, 1.0], size=n_data).astype(np.complex128))
+        parts.append(uw)
+    tx = np.concatenate(parts)
+    rx = np.zeros_like(tx)
+    for lag, h in taps:
+        rx[lag:] += h * tx[: len(tx) - lag]
+    nvar = sum(abs(h) ** 2 for _, h in taps) / 10.0 ** (snr_db / 10.0)
+    sd = np.sqrt(nvar / 2.0)
+    return rx + sd * (rng.standard_normal(len(tx)) + 1j * rng.standard_normal(len(tx)))
+
+
+def test_narrow_eb_lmmse_cir_parity_with_rust() -> None:
+    """PR #79: Python port of the narrow Empirical-Bayes LMMSE CIR estimator (equalizer.rs parity)."""
+    bm = BenchModem()
+    n_blocks, n_data, n_uw, l_pre, l_post = 24, 24, 16, 2, 3
+    n_taps = l_pre + l_post + 1
+
+    # 1. Flat AWGN +2 dB: SNR estimate is unbiased and empty taps are strongly shrunk.
+    snrs, main_p, side_p = [], 0.0, 0.0
+    for seed in range(1, 17):
+        rx = _synth_narrow_stream(n_blocks, [(0, 1.0 + 0j)], 2.0, seed)
+        h_uws, _, _, est_snr_db, _, _, _ = bm._estimate_uw_cirs(rx, n_blocks, n_data, n_uw, l_pre, l_post)
+        snrs.append(est_snr_db)
+        p = np.abs(h_uws) ** 2
+        main_p += float(np.sum(p[:, l_pre]))
+        side_p += float(np.sum(p)) - float(np.sum(p[:, l_pre]))
+    mean_snr = float(np.mean(snrs))
+    assert abs(mean_snr - 2.0) < 1.0, f"narrow AWGN +2 dB SNR should be unbiased, got {mean_snr:.2f} dB"
+    side_rel = (side_p / (n_taps - 1)) / max(main_p, 1e-12)
+    assert side_rel < 0.03, f"empty narrow taps should be strongly shrunk, got {side_rel:.4f}"
+
+    # 2. Two equal-power taps (lag 0 and +2) at +10 dB: both kept, the rest shrunk.
+    s2 = 1.0 / np.sqrt(2.0)
+    rx = _synth_narrow_stream(n_blocks, [(0, s2 + 0j), (2, 1j * s2)], 10.0, 42)
+    h_uws, _, _, _, _, _, _ = bm._estimate_uw_cirs(rx, n_blocks, n_data, n_uw, l_pre, l_post)
+    avg = np.mean(np.abs(h_uws) ** 2, axis=0)
+    assert avg[2] > 0.35 and avg[4] > 0.35, f"active taps must be preserved: {avg}"
+    for t in (0, 1, 3, 5):
+        assert avg[t] < 0.02, f"inactive tap {t} should stay shrunk: {avg}"
+    print("[PASS] Narrow Empirical-Bayes LMMSE CIR estimator (Rust parity)")
+
+
 if __name__ == "__main__":
     if "--update-golden" in sys.argv:
         vecs = build_golden_vectors()
@@ -307,4 +358,5 @@ if __name__ == "__main__":
     test_issue10_header_soft_combining_and_nvis_fading()
     test_header_carries_11_char_callsigns()
     test_wide_bursts_survive_multipath_in_live_detector()
+    test_narrow_eb_lmmse_cir_parity_with_rust()
     print("\nALL WAVE 3 L1 WIRE FREEZE V2 TESTS PASSED!")

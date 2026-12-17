@@ -436,6 +436,16 @@ def test_qso_codec_session_adif_and_split_utf8() -> None:
     print("  [PASS] StreamID.QSO CBOR, QsoSessionState POTA ADIF log, and split-chunk UTF-8/emoji decoding")
 
 
+def test_ohf_qso_defaults_to_rugged_n1() -> None:
+    """PR #79: ohf-qso's default rapid-QSO gear matches ohf-gui / ohf-tui narrow CQ (N1, not N2)."""
+    from open_hf_l2.qso_cli import DEFAULT_QSO_GEAR, build_qso_parser
+
+    assert DEFAULT_QSO_GEAR == "N1"
+    assert build_qso_parser().parse_args([]).gear == "N1"
+    assert QsoSessionState(my_call="NT7S").gear == "N1"
+    print("  [PASS] ohf-qso defaults to N1")
+
+
 def main() -> None:
     print("=== Running open-hf-2800 QSO / N1-N3 / Micro-Beacon / APRS / UTF-8 Test Suite ===")
     test_n1_n2_n3_narrow_gears_and_narrow_acm()
@@ -444,6 +454,7 @@ def main() -> None:
     test_connectionless_chase_harq_repeat()
     test_monitor_lbt_cancel_anycast_ack_dedup_and_api()
     test_qso_codec_session_adif_and_split_utf8()
+    test_ohf_qso_defaults_to_rugged_n1()
     print("=== ALL NEW FEATURE TESTS PASSED ===")
 
 

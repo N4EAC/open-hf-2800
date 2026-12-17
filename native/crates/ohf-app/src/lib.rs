@@ -45,10 +45,10 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    dgram_state_from_link_status, pack_file_stream_payload, read_bulletin_file,
+    dgram_state_from_link_status, pack_file_stream_payload, rapid_qso_gear, read_bulletin_file,
     telemetry_wake_interval, AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage,
     ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt, QsoFeedItem,
-    TalkgroupMessage, TelemetryWakePacer, TransferDir, SOFTWARE_RENDERER_MAX_WAKE_FPS,
+    TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR, SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,

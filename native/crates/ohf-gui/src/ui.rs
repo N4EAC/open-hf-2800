@@ -1829,11 +1829,8 @@ impl OhfGuiApp {
         ui.separator();
 
         // QSO Exchange Macro & ADIF Logging Bar
-        let qso_gear = if narrow_only_now || (active_slot - USB_CARRIER_HZ).abs() >= 40.0 {
-            "N2"
-        } else {
-            "G2"
-        };
+        let qso_gear_owned = rapid_qso_gear(narrow_only_now, active_slot);
+        let qso_gear = qso_gear_owned.as_str();
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
@@ -2960,15 +2957,17 @@ impl OhfGuiApp {
                             "Off by default. Changes apply on Save & Start / Restart Modem (Managed Local mode).";
                         ui.checkbox(
                             &mut cfg.pskreporter_enabled,
-                            "Report stations I decode to PSKReporter (and show this station as a monitor)",
+                            "Report decoded stations to PSKReporter",
                         )
                         .on_hover_text(psk_hover);
                         let psk_target_host = cfg.effective_pskreporter_host();
                         ui.label(
                             RichText::new(format!(
                                 "Opt-in. When enabled, sends your callsign, grid square, optional antenna/rig, \
-                                 and decoded spots (callsign, frequency, SNR, mode) to {psk_target_host} via UDP. \
-                                 Nothing is sent while unchecked. Changes apply on Save & Start / Restart Modem."
+                                 and fully decoded spots (callsign, frequency, SNR, mode) to {psk_target_host} via UDP. \
+                                 Header-only CRC failures are not spotted by default, and PSKReporter lists your station \
+                                 as an active monitor once at least one spot is reported. Nothing is sent while unchecked. \
+                                 Changes apply on Save & Start / Restart Modem."
                             ))
                             .size(11.0)
                             .color(Color32::from_rgb(165, 178, 195)),
@@ -5552,6 +5551,11 @@ fn sync_connect_gear_for_mode(
     *last_narrow_only = narrow_only;
 }
 
+/// Rapid QSO bar gear: the shared `ohf_app::rapid_qso_gear` rule with the GUI's Wide default `G2`.
+fn rapid_qso_gear(narrow_only: bool, active_slot_hz: f32) -> String {
+    ohf_app::rapid_qso_gear(narrow_only, active_slot_hz, "G2")
+}
+
 fn effective_tx_carrier_hz(gear: &str, active_slot: f32) -> f32 {
     match gear.trim().to_ascii_uppercase().as_str() {
         "G0" | "N1" | "N2" | "N3" => active_slot,
@@ -6047,6 +6051,16 @@ mod cat_ui_tests {
         assert_eq!(gear, "N1");
         sync_connect_gear_for_mode(&mut gear, &mut last_wide, &mut was_narrow, false);
         assert_eq!(gear, "G5");
+    }
+
+    #[test]
+    fn rapid_qso_gear_defaults_to_rugged_n1_on_narrow_mode_or_narrow_slots() {
+        assert_eq!(rapid_qso_gear(false, USB_CARRIER_HZ), "G2");
+        assert_eq!(rapid_qso_gear(true, USB_CARRIER_HZ), "N1");
+        for slot in [600.0_f32, 1150.0, 1700.0, 2250.0] {
+            assert_eq!(rapid_qso_gear(false, slot), "N1", "slot {slot} Hz must use N1");
+            assert_eq!(rapid_qso_gear(true, slot), "N1", "narrow slot {slot} Hz must use N1");
+        }
     }
 
     #[test]
