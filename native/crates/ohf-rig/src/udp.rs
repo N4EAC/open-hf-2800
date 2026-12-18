@@ -216,32 +216,21 @@ impl UdpAudioBackend {
         }
     }
 
-    fn begin_simple_tx(&self) -> bool {
-        if self.tx_inhibit.load(Ordering::SeqCst)
+    /// Send one Deep-SNR `OHFD` beacon. Returns whether it was actually sent, and leaves the
+    /// shared `last_tx_*` flags (the engine's per-frame status) untouched.
+    pub fn transmit_long_beacon(&self, usb_audio: &[f64]) -> bool {
+        if usb_audio.is_empty()
+            || self.tx_inhibit.load(Ordering::SeqCst)
             || self.tx_stopped.load(Ordering::SeqCst)
             || self.closed.load(Ordering::SeqCst)
         {
-            self.last_tx_aborted.store(true, Ordering::SeqCst);
-            self.last_tx_keyed.store(false, Ordering::SeqCst);
             return false;
         }
-        self.last_tx_aborted.store(false, Ordering::SeqCst);
-        self.last_tx_keyed.store(true, Ordering::SeqCst);
+        self.send_audio_burst(usb_audio);
         true
     }
-}
 
-impl Drop for UdpAudioBackend {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-impl L2RigBackend for UdpAudioBackend {
-    fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
-        if !self.begin_simple_tx() {
-            return;
-        }
+    fn send_audio_burst(&self, usb_audio: &[f64]) {
         self.tx_active.store(true, Ordering::SeqCst);
         if let Some(cb) = self.on_audio_tap.lock().unwrap().clone() {
             cb(usb_audio, true);
@@ -269,6 +258,35 @@ impl L2RigBackend for UdpAudioBackend {
             }
         }
         self.tx_active.store(false, Ordering::SeqCst);
+    }
+
+    fn begin_simple_tx(&self) -> bool {
+        if self.tx_inhibit.load(Ordering::SeqCst)
+            || self.tx_stopped.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+        {
+            self.last_tx_aborted.store(true, Ordering::SeqCst);
+            self.last_tx_keyed.store(false, Ordering::SeqCst);
+            return false;
+        }
+        self.last_tx_aborted.store(false, Ordering::SeqCst);
+        self.last_tx_keyed.store(true, Ordering::SeqCst);
+        true
+    }
+}
+
+impl Drop for UdpAudioBackend {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl L2RigBackend for UdpAudioBackend {
+    fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
+        if !self.begin_simple_tx() {
+            return;
+        }
+        self.send_audio_burst(usb_audio);
     }
 
     fn transmit_cw(&self, cw_audio: &[f64]) -> bool {
@@ -411,5 +429,25 @@ impl L2RigBackend for UdpAudioBackend {
         let clamped = gain.clamp(0.05, 1.0);
         self.tx_gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
         clamped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deep-SNR review: the OHFD beacon path must report a refused send (TX Hold) instead of
+    /// claiming success, and must leave the engine's `last_tx_*` frame status alone.
+    #[test]
+    fn ohfd_beacon_reports_tx_hold_and_keeps_engine_tx_status() {
+        let be = UdpAudioBackend::bind("127.0.0.1:0", "127.0.0.1:9").expect("bind loopback");
+        be.last_tx_keyed.store(false, Ordering::SeqCst);
+        be.last_tx_aborted.store(true, Ordering::SeqCst);
+        assert!(be.transmit_long_beacon(&[0.1; 480]), "idle backend sends the beacon");
+        assert!(!be.was_tx_keyed() && be.was_tx_aborted(), "engine status must be untouched");
+
+        be.set_tx_inhibit(true);
+        assert!(!be.transmit_long_beacon(&[0.1; 480]), "TX Hold must refuse the beacon");
+        assert!(!be.transmit_long_beacon(&[]), "empty audio is not a sent beacon");
     }
 }

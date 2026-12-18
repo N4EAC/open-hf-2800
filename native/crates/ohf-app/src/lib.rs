@@ -1220,6 +1220,30 @@ winlink_enabled = true
         assert_eq!(second["confirmed"], serde_json::json!(true));
     }
 
+    /// Deep-SNR review: a station callsign with an SSID (`NT7S-7`) must reach `OHFD_TX` as
+    /// base callsign + native SSID; `NT7S-7` as the callsign is rejected by the OHFD encoder.
+    #[test]
+    fn ohfd_tx_splits_station_ssid_into_native_field() {
+        use crate::testkit::FakeDaemon;
+        assert_eq!(crate::state::split_callsign_ssid("nt7s-7"), ("NT7S".into(), 7));
+        assert_eq!(crate::state::split_callsign_ssid("NT7S"), ("NT7S".into(), 0));
+        assert_eq!(crate::state::split_callsign_ssid("NT7S-99"), ("NT7S-99".into(), 0));
+        let cfg = ClientConfig {
+            callsign: "NT7S-7".into(),
+            ..ClientConfig::default()
+        };
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            cfg,
+            std::sync::Arc::new(|| {}),
+        ));
+        let (conn, log) = FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        let cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("OHFD_TX must be sent");
+        assert_eq!(cmd["callsign"], serde_json::json!("NT7S"), "{cmd}");
+        assert_eq!(cmd["ssid"], serde_json::json!(7), "{cmd}");
+    }
+
     #[test]
     fn qsy_setup_policy_is_pushed_to_an_attached_daemon() {
         use crate::testkit::FakeDaemon;

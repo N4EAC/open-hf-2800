@@ -408,6 +408,21 @@ impl AutoCqStatus {
 }
 
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
+/// Split a station callsign such as `NT7S-7` into `("NT7S", 7)` for `OHFD_TX`, whose frame
+/// carries the SSID natively. Anything that is not `BASE-<0..=15>` is returned unchanged with
+/// SSID 0 (the daemon then validates it).
+pub fn split_callsign_ssid(call: &str) -> (String, u8) {
+    let c = call.trim().to_ascii_uppercase();
+    if let Some((base, ssid)) = c.rsplit_once('-') {
+        if let Ok(n) = ssid.parse::<u8>() {
+            if n <= 15 && !base.is_empty() {
+                return (base.to_owned(), n);
+            }
+        }
+    }
+    (c, 0)
+}
+
 /// One decoded Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` frame displayed by both GUI and TUI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OhfdRxRecord {
@@ -4125,14 +4140,16 @@ impl AppController {
             return;
         }
         let tier_upper = tier.trim().to_ascii_uppercase();
+        // OHFD carries the SSID in its own field; the callsign alphabet has no '-'.
+        let (base_call, ssid) = split_callsign_ssid(&callsign);
         self.send_cmd_async(ControlCmd::OhfdTx {
             tier: if tier_upper.is_empty() {
                 "OHFD30".to_owned()
             } else {
                 tier_upper
             },
-            callsign: Some(callsign),
-            ssid: 0,
+            callsign: Some(base_call),
+            ssid,
             grid: if grid.is_empty() { None } else { Some(grid) },
             power_dbm: Some(pwr_dbm),
             seq: None,

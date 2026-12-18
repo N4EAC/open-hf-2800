@@ -406,6 +406,13 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--pskreporter-antenna", default="", help=argparse.SUPPRESS)
     p.add_argument("--pskreporter-rig", default="", help=argparse.SUPPRESS)
     p.add_argument("--pskreporter-include-hdr-only", action="store_true", help=argparse.SUPPRESS)
+    # Deep-SNR OHFD30/60/120 is implemented in ohf-modemd only. ohf-gui always passes
+    # --ohfd/--no-ohfd, so accept (and ignore) the flags here or the Python daemon exits at startup.
+    p.add_argument("--ohfd", dest="ohfd", action="store_true", default=False,
+                   help="(ohf-modemd only) Deep-SNR OHFD receiver; ignored with a warning here")
+    p.add_argument("--no-ohfd", dest="ohfd", action="store_false")
+    p.add_argument("--ohfd-center-hz", type=float, default=2600.0, help=argparse.SUPPRESS)
+    p.add_argument("--ohfd-save-captures", action="store_true", help=argparse.SUPPRESS)
     return p
 
 
@@ -434,6 +441,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 pass
 
     args = build_daemon_parser().parse_args(argv)
+    if args.ohfd:
+        print(
+            "[ohf-daemon] NOTE: Deep-SNR OHFD is only available in ohf-modemd; --ohfd ignored.",
+            file=sys.stderr,
+            flush=True,
+        )
     for warning in profile_arg_warnings(args.profile, args.enforce_bandplan):
         print(f"[ohf-daemon] WARNING: {warning}", file=sys.stderr, flush=True)
     if args.pskreporter:

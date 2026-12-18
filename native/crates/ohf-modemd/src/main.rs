@@ -1275,10 +1275,7 @@ fn main() -> ExitCode {
                     Arc::new(move |audio: &[f64]| sc_c.transmit_long_beacon(audio))
                 } else if let Some(ref ub) = udp_backend {
                     let ub_c = Arc::clone(ub);
-                    Arc::new(move |audio: &[f64]| {
-                        ub_c.transmit(&[], audio);
-                        true
-                    })
+                    Arc::new(move |audio: &[f64]| ub_c.transmit_long_beacon(audio))
                 } else {
                     Arc::new(|_audio: &[f64]| false)
                 };

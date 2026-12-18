@@ -3,7 +3,7 @@
 //!
 //! Attached non-blockingly to `on_audio_tap` so the real-time soundcard thread never runs DSP.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,9 @@ const RING_SECONDS: usize = 130; // Covers full 110.08 s OHFD120 + async margin
 const RING_CAP_SAMPLES: usize = RING_SECONDS * (OHFD_BASEBAND_FS_HZ as usize);
 const SCAN_INTERVAL_SEC: f64 = 15.0;
 const DEDUP_TTL_SEC: f64 = 180.0;
+/// Rescans of the same frame jitter by a few tenths of a Hz; distinct stations sharing a call,
+/// seq and tier inside one TTL window are far rarer than that jitter crossing a fixed bucket edge.
+const DEDUP_FREQ_TOL_HZ: f64 = 3.0;
 const MAX_DEBUG_CAPTURES: usize = 3;
 const OHFD_WF_FFT_SIZE: usize = 1024;
 const OHFD_WF_OUT_BINS: usize = 256; // [-100 Hz, +99.22 Hz] @ 0.78125 Hz/bin
@@ -238,83 +241,141 @@ pub fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
 }
 
 /// Parse an [`OhfdPayload`] from `(schema, json_object)` for `OHFD_TX`.
+///
+/// Strict: a missing (or `null`) field takes its documented default, but a field of the wrong
+/// type or outside the range the frame can carry is an error rather than being silently clamped,
+/// so a malformed request never goes on air with different telemetry than the client asked for.
 pub fn ohfd_payload_from_json(schema: u8, v: &Value) -> Result<OhfdPayload, String> {
-    let get_u64 = |k: &str| v.get(k).and_then(Value::as_u64);
-    let get_i64 = |k: &str| v.get(k).and_then(Value::as_i64);
-    let get_str = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let field = |k: &str| v.get(k).filter(|x| !x.is_null());
+    let opt_u = |k: &str, max: u64| -> Result<Option<u64>, String> {
+        match field(k) {
+            None => Ok(None),
+            Some(x) => match x.as_u64() {
+                Some(n) if n <= max => Ok(Some(n)),
+                _ => Err(format!("'{k}' must be an integer in 0..={max}, got {x}")),
+            },
+        }
+    };
+    let opt_u_in = |k: &str, min: u64, max: u64| -> Result<Option<u64>, String> {
+        match field(k) {
+            None => Ok(None),
+            Some(x) => match x.as_u64() {
+                Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+                _ => Err(format!("'{k}' must be an integer in {min}..={max}, got {x}")),
+            },
+        }
+    };
+    let opt_i = |k: &str, min: i64, max: i64| -> Result<Option<i64>, String> {
+        match field(k) {
+            None => Ok(None),
+            Some(x) => match x.as_i64() {
+                Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+                _ => Err(format!("'{k}' must be an integer in {min}..={max}, got {x}")),
+            },
+        }
+    };
+    let opt_str = |k: &str| -> Result<String, String> {
+        match field(k) {
+            None => Ok(String::new()),
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(x) => Err(format!("'{k}' must be a string, got {x}")),
+        }
+    };
+    let opt_bool = |k: &str| -> Result<bool, String> {
+        match field(k) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(x) => Err(format!("'{k}' must be a boolean, got {x}")),
+        }
+    };
 
     match schema {
         0 => Ok(OhfdPayload::Beacon {
-            caps: get_u64("caps").unwrap_or(0).min(255) as u8,
-            tag: get_str("tag"),
+            caps: opt_u("caps", 255)?.unwrap_or(0) as u8,
+            tag: opt_str("tag")?,
         }),
         1 => Ok(OhfdPayload::Balloon {
-            grid8_suffix: get_u64("grid8_suffix").map(|x| x.min(99) as u8),
-            altitude_m: get_u64("altitude_m").map(|x| x.min(30_660) as u16),
-            temp_c: get_i64("temp_c").map(|x| x.clamp(-64, 62) as i8),
-            voltage_mv: get_u64("voltage_mv").map(|x| x.min(5_520) as u16),
-            speed_kt: get_u64("speed_kt").map(|x| x.min(150) as u8),
-            gps_live: v.get("gps_live").and_then(Value::as_bool).unwrap_or(false),
-            status_bits: get_u64("status_bits").unwrap_or(0).min(3) as u8,
+            grid8_suffix: opt_u("grid8_suffix", 99)?.map(|x| x as u8),
+            altitude_m: opt_u("altitude_m", 30_660)?.map(|x| x as u16),
+            temp_c: opt_i("temp_c", -64, 62)?.map(|x| x as i8),
+            voltage_mv: opt_u("voltage_mv", 5_520)?.map(|x| x as u16),
+            speed_kt: opt_u("speed_kt", 150)?.map(|x| x as u8),
+            gps_live: opt_bool("gps_live")?,
+            status_bits: opt_u("status_bits", 3)?.unwrap_or(0) as u8,
         }),
         2 => {
-            let voltage_dv = v
-                .get("voltage_v")
-                .and_then(Value::as_f64)
-                .map(|fv| (fv * 10.0).round().clamp(0.0, 252.0) as u8)
-                .or_else(|| get_u64("voltage_dv").map(|x| x.min(252) as u8));
+            let voltage_dv = match field("voltage_v") {
+                None => opt_u("voltage_dv", 252)?.map(|x| x as u8),
+                Some(x) => match x.as_f64() {
+                    Some(fv) if fv.is_finite() && (0.0..=25.2).contains(&fv) => {
+                        Some((fv * 10.0).round() as u8)
+                    }
+                    _ => return Err(format!("'voltage_v' must be a number in 0..=25.2, got {x}")),
+                },
+            };
             Ok(OhfdPayload::Weather {
                 voltage_dv,
-                temp_c: get_i64("temp_c").map(|x| x.clamp(-45, 81) as i8),
-                pressure_hpa: get_u64("pressure_hpa").map(|x| x.clamp(920, 1046) as u16),
-                humidity_pct: get_u64("humidity_pct").map(|x| x.min(100) as u8),
-                wind_kt: get_u64("wind_kt").map(|x| x.min(60) as u8),
-                alarm_flags: get_u64("alarm_flags").unwrap_or(0).min(63) as u8,
+                temp_c: opt_i("temp_c", -45, 81)?.map(|x| x as i8),
+                pressure_hpa: opt_u_in("pressure_hpa", 920, 1046)?.map(|x| x as u16),
+                humidity_pct: opt_u("humidity_pct", 100)?.map(|x| x as u8),
+                wind_kt: opt_u("wind_kt", 60)?.map(|x| x as u8),
+                alarm_flags: opt_u("alarm_flags", 63)?.unwrap_or(0) as u8,
             })
         }
         3 => {
             let mut ch = [0u8; 4];
-            if let Some(arr) = v.get("ch").and_then(Value::as_array) {
-                for (i, slot) in ch.iter_mut().enumerate() {
-                    *slot = arr.get(i).and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
+            match field("ch") {
+                None => {}
+                Some(Value::Array(arr)) if arr.len() <= 4 => {
+                    for (slot, x) in ch.iter_mut().zip(arr) {
+                        *slot = match x.as_u64() {
+                            Some(n) if n <= 255 => n as u8,
+                            _ => return Err(format!("'ch' values must be integers in 0..=255, got {x}")),
+                        };
+                    }
                 }
+                Some(x) => return Err(format!("'ch' must be an array of at most 4 integers, got {x}")),
             }
             Ok(OhfdPayload::AprsTelemetry {
                 ch,
-                digital_bits: get_u64("digital_bits").unwrap_or(0).min(63) as u8,
+                digital_bits: opt_u("digital_bits", 63)?.unwrap_or(0) as u8,
             })
         }
         4 => Ok(OhfdPayload::ShortText {
-            category: get_u64("category").unwrap_or(0).min(3) as u8,
-            text: get_str("text"),
+            category: opt_u("category", 3)?.unwrap_or(0) as u8,
+            text: opt_str("text")?,
         }),
         5 => Ok(OhfdPayload::ExtendedCall {
-            call_suffix: get_str("call_suffix"),
-            caps: get_u64("caps").unwrap_or(0).min(255) as u8,
-            aux14: get_u64("aux14").unwrap_or(0).min(0x3FFF) as u16,
+            call_suffix: opt_str("call_suffix")?,
+            caps: opt_u("caps", 255)?.unwrap_or(0) as u8,
+            aux14: opt_u("aux14", 0x3FFF)?.unwrap_or(0) as u16,
         }),
         6 => Ok(OhfdPayload::PrecisionPos {
-            lat_sub7: get_u64("lat_sub7").unwrap_or(0).min(127) as u8,
-            lon_sub7: get_u64("lon_sub7").unwrap_or(0).min(127) as u8,
-            course_deg6: get_u64("course_deg6").unwrap_or(0).min(63) as u8,
-            speed_kt: get_u64("speed_kt").unwrap_or(0).min(63) as u8,
-            voltage_mv: get_u64("voltage_mv").unwrap_or(3300).clamp(1800, 5580) as u16,
-            temp_c: get_i64("temp_c").unwrap_or(0).clamp(-64, 62) as i8,
+            lat_sub7: opt_u("lat_sub7", 127)?.unwrap_or(0) as u8,
+            lon_sub7: opt_u("lon_sub7", 127)?.unwrap_or(0) as u8,
+            course_deg6: opt_u("course_deg6", 63)?.unwrap_or(0) as u8,
+            speed_kt: opt_u("speed_kt", 63)?.unwrap_or(0) as u8,
+            voltage_mv: opt_u_in("voltage_mv", 1800, 5580)?.unwrap_or(3300) as u16,
+            temp_c: opt_i("temp_c", -64, 62)?.unwrap_or(0) as i8,
         }),
         7 => {
-            let bits38 = if let Some(s) = v.get("bits38_hex").and_then(Value::as_str) {
-                let stripped = s
-                    .strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .unwrap_or(s);
-                u64::from_str_radix(stripped, 16)
-                    .map_err(|e| format!("invalid bits38_hex: {e}"))?
-            } else {
-                get_u64("bits38").unwrap_or(0)
+            const MAX38: u64 = (1u64 << 38) - 1;
+            let bits38 = match field("bits38_hex") {
+                Some(Value::String(s)) => {
+                    let stripped = s
+                        .strip_prefix("0x")
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s);
+                    u64::from_str_radix(stripped, 16)
+                        .map_err(|e| format!("invalid bits38_hex: {e}"))?
+                }
+                Some(x) => return Err(format!("'bits38_hex' must be a hex string, got {x}")),
+                None => opt_u("bits38", MAX38)?.unwrap_or(0),
             };
-            Ok(OhfdPayload::Raw {
-                bits38: bits38 & ((1u64 << 38) - 1),
-            })
+            if bits38 > MAX38 {
+                return Err(format!("raw payload 0x{bits38:X} does not fit in 38 bits"));
+            }
+            Ok(OhfdPayload::Raw { bits38 })
         }
         other => Err(format!("unsupported OHFD schema {other} (expected 0..=7)")),
     }
@@ -366,6 +427,52 @@ struct SharedState {
     ring_snapshot: Vec<Complex64>,
     last_dial_hz: Option<f64>,
     tx_seq: u8,
+    scan_interval_sec: f64,
+}
+
+/// Suppresses repeat reports of one frame across overlapping rescans of the RX ring.
+///
+/// Matches on (callsign, seq, tier) plus a carrier within [`DEDUP_FREQ_TOL_HZ`], rather than a
+/// rounded frequency bucket, so estimate jitter straddling a bucket edge cannot re-report it.
+#[derive(Default)]
+struct OhfdDedup {
+    seen: Vec<(String, u8, OhfdTier, f64, Instant)>,
+}
+
+impl OhfdDedup {
+    /// Returns `true` (and remembers it) the first time a frame is heard inside the TTL window.
+    fn is_new(&mut self, call: &str, seq: u8, tier: OhfdTier, carrier_hz: f64, now: Instant) -> bool {
+        self.seen
+            .retain(|e| now.saturating_duration_since(e.4).as_secs_f64() < DEDUP_TTL_SEC);
+        let dup = self.seen.iter().any(|(c, sq, t, f, _)| {
+            c == call && *sq == seq && *t == tier && (f - carrier_hz).abs() <= DEDUP_FREQ_TOL_HZ
+        });
+        if !dup {
+            self.seen.push((call.to_owned(), seq, tier, carrier_hz, now));
+        }
+        !dup
+    }
+}
+
+/// Write an 800 Hz complex-float32 capture plus its JSON metadata to `<log_dir>/ohfd_debug/`,
+/// keeping only the newest [`MAX_DEBUG_CAPTURES`].
+fn write_ohfd_capture(log_dir: &Path, buf: &[Complex64], meta: Value) -> Result<PathBuf, String> {
+    let dbg_dir = log_dir.join("ohfd_debug");
+    fs::create_dir_all(&dbg_dir).map_err(|e| format!("create ohfd_debug dir: {e}"))?;
+    let stamp = utc_stamp_compact();
+    let cf32_path = dbg_dir.join(format!("ohfd_window_800hz_{stamp}.cf32"));
+    let meta_path = dbg_dir.join(format!("ohfd_window_800hz_{stamp}.json"));
+
+    let mut bytes = Vec::with_capacity(buf.len() * 8);
+    for s in buf {
+        bytes.extend_from_slice(&(s.re as f32).to_le_bytes());
+        bytes.extend_from_slice(&(s.im as f32).to_le_bytes());
+    }
+    fs::write(&cf32_path, &bytes).map_err(|e| format!("write cf32 capture: {e}"))?;
+    let _ = fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap_or_default());
+
+    prune_old_captures(&dbg_dir);
+    Ok(cf32_path)
 }
 
 pub type OhfdEventSink = Arc<dyn Fn(ServerEvent) + Send + Sync>;
@@ -409,6 +516,7 @@ impl OhfdService {
             ring_snapshot: Vec::new(),
             last_dial_hz: None,
             tx_seq: 0,
+            scan_interval_sec: SCAN_INTERVAL_SEC,
         }));
         let (tx_audio, rx_audio) = mpsc::sync_channel::<Vec<f64>>(RX_QUEUE_CAP);
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
@@ -429,7 +537,7 @@ impl OhfdService {
                 let mut audio_accum: Vec<f64> = Vec::with_capacity(48_000 * 2);
                 let mut decim = OhfdStreamingDecimator::new(center_clamped);
                 let mut last_scan = Instant::now();
-                let mut dedup: HashMap<(String, u8, String, i32), Instant> = HashMap::new();
+                let mut dedup = OhfdDedup::default();
                 let mut last_center = center_clamped;
 
                 while !closed_bg.load(Ordering::Relaxed) {
@@ -439,9 +547,9 @@ impl OhfdService {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
 
-                    let (en, cur_center) = {
+                    let (en, cur_center, save_captures, scan_interval) = {
                         let st = shared_bg.lock().unwrap();
-                        (st.enabled, st.center_hz)
+                        (st.enabled, st.center_hz, st.save_captures, st.scan_interval_sec)
                     };
                     if !en {
                         audio_accum.clear();
@@ -478,7 +586,7 @@ impl OhfdService {
 
                     let min_samples = (OhfdTier::Ohfd30.frame_samples_800hz()) + 800;
                     if ring.len() < min_samples
-                        || last_scan.elapsed().as_secs_f64() < SCAN_INTERVAL_SEC
+                        || last_scan.elapsed().as_secs_f64() < scan_interval
                     {
                         continue;
                     }
@@ -519,20 +627,38 @@ impl OhfdService {
                     }
 
                     let now_inst = Instant::now();
-                    dedup.retain(|_, ts| now_inst.duration_since(*ts).as_secs_f64() < DEDUP_TTL_SEC);
+                    let n_results = results.len();
+
+                    // `--ohfd-save-captures`: keep a rolling copy of each scanned window (pruned to
+                    // the newest MAX_DEBUG_CAPTURES) for offline analysis of missed decodes.
+                    if save_captures {
+                        let meta = json!({
+                            "ts_utc": utc_rfc3339_ms(),
+                            "fs_hz": OHFD_BASEBAND_FS_HZ,
+                            "samples": buf.len(),
+                            "duration_sec": (buf.len() as f64) / OHFD_BASEBAND_FS_HZ,
+                            "center_hz": cur_center,
+                            "dial_freq_hz": dial_hz,
+                            "last_scan_ms": scan_ms,
+                            "decodes_in_scan": n_results,
+                            "auto": true,
+                        });
+                        if let Err(e) = write_ohfd_capture(&log_dir_bg, &buf, meta) {
+                            shared_bg.lock().unwrap().last_error = Some(e);
+                        }
+                    }
 
                     for res in results {
                         let carrier_hz = cur_center + res.carrier_offset_hz;
-                        let key = (
-                            res.frame.full_callsign(),
+                        if !dedup.is_new(
+                            &res.frame.full_callsign(),
                             res.frame.seq,
-                            res.tier.mode_name().to_owned(),
-                            (carrier_hz * 0.5).round() as i32,
-                        );
-                        if dedup.contains_key(&key) {
+                            res.tier,
+                            carrier_hz,
+                            now_inst,
+                        ) {
                             continue;
                         }
-                        dedup.insert(key, now_inst);
                         rx_cnt_bg.fetch_add(1, Ordering::Relaxed);
 
                         let ts_utc = utc_rfc3339_ms();
@@ -716,19 +842,6 @@ impl OhfdService {
         if buf.is_empty() {
             return Err("no OHFD RX audio buffered yet".to_owned());
         }
-        let dbg_dir = self.log_dir.join("ohfd_debug");
-        fs::create_dir_all(&dbg_dir).map_err(|e| format!("create ohfd_debug dir: {e}"))?;
-        let stamp = utc_stamp_compact();
-        let cf32_path = dbg_dir.join(format!("ohfd_window_800hz_{stamp}.cf32"));
-        let meta_path = dbg_dir.join(format!("ohfd_window_800hz_{stamp}.json"));
-
-        let mut bytes = Vec::with_capacity(buf.len() * 8);
-        for s in &buf {
-            bytes.extend_from_slice(&(s.re as f32).to_le_bytes());
-            bytes.extend_from_slice(&(s.im as f32).to_le_bytes());
-        }
-        fs::write(&cf32_path, &bytes).map_err(|e| format!("write cf32 capture: {e}"))?;
-
         let meta = json!({
             "ts_utc": utc_rfc3339_ms(),
             "fs_hz": OHFD_BASEBAND_FS_HZ,
@@ -741,10 +854,7 @@ impl OhfdService {
             "rx_count": self.rx_count.load(Ordering::Relaxed),
             "tx_count": self.tx_count.load(Ordering::Relaxed),
         });
-        let _ = fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap_or_default());
-
-        prune_old_captures(&dbg_dir);
-        Ok(cf32_path)
+        write_ohfd_capture(&self.log_dir, &buf, meta)
     }
 
     /// Encode an `OHFD` frame into 48 kHz real USB audio with optional offset inside `±80 Hz`.
@@ -918,6 +1028,122 @@ mod tests {
         }
         assert!(ohfd_payload_from_json(9, &json!({})).is_err());
         assert!(ohfd_payload_from_json(7, &json!({"bits38_hex": "0x0X123"})).is_err());
+    }
+
+    /// Deep-SNR review: OHFD_TX must reject out-of-range or mistyped payload fields instead of
+    /// silently transmitting clamped / defaulted telemetry.
+    #[test]
+    fn ohfd_payload_from_json_rejects_out_of_range_and_mistyped_fields() {
+        for (schema, bad) in [
+            (1u8, json!({"altitude_m": 32_000})),
+            (1, json!({"temp_c": -100})),
+            (1, json!({"gps_live": "yes"})),
+            (2, json!({"pressure_hpa": 900})),
+            (2, json!({"voltage_v": 30.0})),
+            (0, json!({"caps": "7"})),
+            (0, json!({"caps": 256})),
+            (0, json!({"tag": 5})),
+            (3, json!({"ch": [1, 2, 3, 4, 5]})),
+            (3, json!({"ch": [300]})),
+            (4, json!({"category": 9})),
+            (6, json!({"voltage_mv": 100})),
+            (7, json!({"bits38_hex": "0x7FFFFFFFFFF"})),
+            (7, json!({"bits38": 1u64 << 40})),
+        ] {
+            assert!(
+                ohfd_payload_from_json(schema, &bad).is_err(),
+                "schema {schema} must reject {bad}"
+            );
+        }
+        // Missing / null fields still take their documented defaults.
+        assert_eq!(
+            ohfd_payload_from_json(0, &json!({"kind": "beacon", "caps": null})).unwrap(),
+            OhfdPayload::Beacon { caps: 0, tag: String::new() }
+        );
+        assert_eq!(
+            ohfd_payload_from_json(1, &json!({"altitude_m": 30_660})).unwrap(),
+            OhfdPayload::Balloon {
+                grid8_suffix: None,
+                altitude_m: Some(30_660),
+                temp_c: None,
+                voltage_mv: None,
+                speed_kt: None,
+                gps_live: false,
+                status_bits: 0,
+            }
+        );
+    }
+
+    /// Deep-SNR review: the same frame re-decoded on the next 15 s rescan with its carrier
+    /// estimate straddling the old 2 Hz bucket edge (2600.9 -> 2601.1 Hz) must be reported once.
+    #[test]
+    fn dedup_suppresses_rescan_jitter_across_bucket_edges_but_keeps_distinct_frames() {
+        let mut d = OhfdDedup::default();
+        let t0 = Instant::now();
+        assert!(d.is_new("NT7S", 3, OhfdTier::Ohfd30, 2600.9, t0));
+        assert!(!d.is_new("NT7S", 3, OhfdTier::Ohfd30, 2601.1, t0 + Duration::from_secs(15)));
+        assert!(!d.is_new("NT7S", 3, OhfdTier::Ohfd30, 2598.5, t0 + Duration::from_secs(30)));
+        // Different seq, tier, call, or a clearly different carrier are separate frames.
+        assert!(d.is_new("NT7S", 4, OhfdTier::Ohfd30, 2600.9, t0));
+        assert!(d.is_new("NT7S", 3, OhfdTier::Ohfd60, 2600.9, t0));
+        assert!(d.is_new("W1AW", 3, OhfdTier::Ohfd30, 2600.9, t0));
+        assert!(d.is_new("NT7S", 3, OhfdTier::Ohfd30, 2640.0, t0));
+        // After the TTL the same frame counts again (a new transmission reusing the seq).
+        let later = t0 + Duration::from_secs_f64(DEDUP_TTL_SEC + 1.0);
+        assert!(d.is_new("NT7S", 3, OhfdTier::Ohfd30, 2600.9, later));
+    }
+
+    /// Deep-SNR review: `--ohfd-save-captures` / `save_captures` must actually write rolling
+    /// captures of each scanned window into `<log_dir>/ohfd_debug/`.
+    #[test]
+    fn save_captures_writes_rolling_scan_windows() {
+        let dir = std::env::temp_dir().join(format!("ohfd_save_cap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let svc = OhfdService::start(
+            true,
+            2600.0,
+            true,
+            &dir,
+            "N0UNIT".into(),
+            String::new(),
+            Arc::new(|| None),
+            Arc::new(|_ev| {}),
+            None,
+        )
+        .expect("start");
+        svc.shared.lock().unwrap().scan_interval_sec = 0.0;
+
+        // ~32 s of low-level noise-like audio: just over one OHFD30 frame, enough for a scan.
+        let mut x: u32 = 12_345;
+        let block: Vec<f64> = (0..4_800)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((x >> 16) as f64 / 32_768.0 - 1.0) * 0.01
+            })
+            .collect();
+        for _ in 0..330 {
+            svc.push_audio(&block, false);
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let dbg = dir.join("ohfd_debug");
+        let t0 = Instant::now();
+        let found = loop {
+            let n = fs::read_dir(&dbg)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("cf32"))
+                        .count()
+                })
+                .unwrap_or(0);
+            if n > 0 || t0.elapsed() > Duration::from_secs(90) {
+                break n;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        svc.close();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(found > 0, "save_captures produced no capture in ohfd_debug/");
     }
 
     #[test]

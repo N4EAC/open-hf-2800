@@ -762,6 +762,54 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
   update helpers pick by suffix (issue #84). Test:
   `test_sdk_archive_names_never_match_runtime_asset_suffixes_issue_84`.
 
+## v0.6.0 Deep-SNR `OHFD30/60/120` (`feat/v0.6.0-deep-snr`)
+
+### Claude's review fixes (2026-12-18)
+
+1. **Python daemon accepts `--ohfd` / `--no-ohfd` / `--ohfd-center-hz` / `--ohfd-save-captures`.**
+   ohf-gui always passes them, so without parser entries `ohf-daemon` exited at startup. OHFD
+   stays ohf-modemd-only and is ignored with a note. Tests:
+   `test_python_daemon_accepts_supervisor_ohfd_flags` (Python) and
+   `build_daemon_args_ohfd_tokens_match_python_parser` (`ohf-app`, pins the exact tokens).
+2. **A refused overlapping TX reports itself.** The soundcard `transmit()` and
+   `transmit_long_beacon()` now share `transmit_burst()`, which returns this call's own outcome.
+   - An engine `transmit()` refused while a beacon is on air sets `last_tx_keyed = false`,
+     `last_tx_aborted = true`, so `account_tx` retries it.
+   - The beacon path never writes the shared `last_tx_*` flags.
+   - The UDP backend gained `transmit_long_beacon()`, which returns false under TX Hold, instead
+     of the `tx_fn` always returning true.
+   - Tests: `refused_engine_tx_during_ohfd_beacon_reports_aborted_and_beacon_keeps_status`
+     (`ohf-rig`, needs ALSA's `null` PCM and skips without it) and
+     `ohfd_beacon_reports_tx_hold_and_keeps_engine_tx_status`.
+3. **`OHFD_TX` goes through `OpenHFLinkEngine::check_ohfd_tx_allowed()` and identifies only as this
+   station.** The gate checks unattended mode, TX Hold, a transmitter already active, an idle link,
+   no busy-held TX, a busy channel, and the bandplan policy for a narrow emission at the beacon
+   carrier. The callsign (plus any `ExtendedCall` suffix) must be the local callsign or a
+   registered alias (`is_own_base_callsign`). Test:
+   `ohfd_tx_identifies_only_as_own_station_and_requires_idle_link` (`ohf-modemd`).
+4. **`with_extended_timeout` no longer panics when `--tx-timeout` > 125 s.** It uses
+   `min(125).max(max_tx_sec)`. Test: `watchdog_extended_timeout_with_tot_above_125s_keeps_configured_tot`.
+5. **SSID callsigns.** `send_ohfd_payload` splits `NT7S-7` into `callsign: "NT7S"`, `ssid: 7`
+   (`split_callsign_ssid`). The daemon parses `BASE-SSID` with `CallsignAddress::parse`, and an
+   explicit `ssid` field still overrides it. Test: `ohfd_tx_splits_station_ssid_into_native_field`.
+6. **`save_captures` works.** Each scan writes a rolling capture to `<log_dir>/ohfd_debug/`, pruned
+   to `MAX_DEBUG_CAPTURES`, and shares `write_ohfd_capture()` with `OHFD_DUMP_CAPTURE`. Test:
+   `save_captures_writes_rolling_scan_windows`.
+7. **Dedup uses a 3 Hz carrier tolerance (`OhfdDedup`)** instead of rounded 2 Hz buckets, which
+   re-reported a frame whenever rescan jitter crossed a bucket edge. Test:
+   `dedup_suppresses_rescan_jitter_across_bucket_edges_but_keeps_distinct_frames`.
+8. **`ohfd_payload_from_json` is strict.** Missing or `null` fields take their defaults, but wrong
+   types and out-of-range values are errors; nothing is clamped or masked. Test:
+   `ohfd_payload_from_json_rejects_out_of_range_and_mistyped_fields`.
+
+**Rules for OHFD:**
+- Anything that keys the transmitter outside the engine's own TX path must pass
+  `check_ohfd_tx_allowed` (or an equivalent engine gate) and must identify as this station.
+- Never read the shared `last_tx_*` flags for a transmission made on a thread other than the
+  engine's. Use the per-call `BurstOutcome`.
+- Every new daemon CLI flag that `build_daemon_args` emits needs a matching (possibly ignored)
+  entry in `modem/open_hf_l2/cli.py`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

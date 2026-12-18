@@ -187,13 +187,15 @@ impl PttWatchdog {
         })
     }
 
-    /// Temporarily extend the watchdog TOT (clamped to `[max_tx_sec, 125.0]`) for a single
+    /// Temporarily extend the watchdog TOT (to at most `125.0` s, never below `max_tx_sec`) for a single
     /// bounded deep-SNR beacon transmission (`OHFD30`/`OHFD60`/`OHFD120`). Tracks concurrent
     /// leases so out-of-order drops always restore back to `max_tx_sec`. Non-finite inputs
     /// fall back to `max_tx_sec` so the TOT can never be disabled.
     pub fn with_extended_timeout(&self, temp_max_sec: f64) -> WatchdogTimeoutGuard {
         let clamped = if temp_max_sec.is_finite() {
-            temp_max_sec.clamp(self.max_tx_sec, 125.0)
+            // Not `clamp(max_tx_sec, 125.0)`: that panics when the operator's `--tx-timeout`
+            // exceeds 125 s. Cap the extension at 125 s, but never shorten the configured TOT.
+            temp_max_sec.min(125.0).max(self.max_tx_sec)
         } else {
             self.max_tx_sec
         };
@@ -1502,6 +1504,23 @@ mod tests {
             f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)),
             25.0
         );
+        wd.close();
+    }
+
+    /// Deep-SNR review: an operator `--tx-timeout` above 125 s must not panic (`f64::clamp`
+    /// with min > max) and must not be shortened by an OHFD beacon lease.
+    #[test]
+    fn watchdog_extended_timeout_with_tot_above_125s_keeps_configured_tot() {
+        let wd = PttWatchdog::new(Arc::new(VoxPtt), 180.0, None).unwrap();
+        {
+            let _g = wd.with_extended_timeout(40.0);
+            assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
+        }
+        {
+            let _g = wd.with_extended_timeout(300.0);
+            assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
+        }
+        assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
         wd.close();
     }
 }

@@ -4790,6 +4790,74 @@ impl OpenHFLinkEngine {
         self.core.state.lock().unwrap().acm.current_gear().gear_id
     }
 
+    /// Local station address (base callsign + native SSID).
+    pub fn local_address(&self) -> CallsignAddress {
+        self.core.state.lock().unwrap().local_addr.clone()
+    }
+
+    /// Whether `base_call` (no SSID) is this station's callsign or one of its registered aliases.
+    /// Deep-SNR `OHFD` frames may only identify as the station itself (§97.119).
+    pub fn is_own_base_callsign(&self, base_call: &str) -> bool {
+        let c = base_call.trim().to_ascii_uppercase();
+        let st = self.core.state.lock().unwrap();
+        !c.is_empty()
+            && (st.local_addr.callsign == c || st.local_aliases.iter().any(|a| a.callsign == c))
+    }
+
+    /// Gate for a Deep-SNR `OHFD` beacon, which is keyed outside the ARQ engine's own TX path.
+    /// Applies the same refusals as other operator-initiated TX (unattended, TX Hold, transmitter
+    /// busy), requires an idle link and a clear channel, and evaluates the bandplan policy for a
+    /// narrow emission at `carrier_hz`.
+    pub fn check_ohfd_tx_allowed(&self, carrier_hz: f64) -> Result<(), String> {
+        let (narrow_locked, profile, enforce_bandplan) = {
+            let st = self.core.state.lock().unwrap();
+            if st.unattended {
+                return Err("OHFD_TX refused in unattended mode".to_owned());
+            }
+            if st.tx_hold {
+                return Err("TX Hold is active".to_owned());
+            }
+            if self.core.stopping.load(Ordering::SeqCst) {
+                return Err("Modem is stopping".to_owned());
+            }
+            if st.calibrating_tx || self.core.backend.is_tx_active() {
+                return Err("Transmitter is already active".to_owned());
+            }
+            if st.link_state != LinkState::Idle {
+                return Err(format!(
+                    "OHFD_TX refused while a link session is {}",
+                    st.link_state.as_str()
+                ));
+            }
+            if st.busy_hold_started.is_some() {
+                return Err("OHFD_TX refused: queued TX is waiting for a busy channel".to_owned());
+            }
+            (st.narrow_locked, st.profile.clone(), st.enforce_bandplan)
+        };
+        if self.core.backend.is_channel_busy() {
+            return Err("OHFD_TX refused: channel is busy".to_owned());
+        }
+        let dec = evaluate_tx_policy_with_profile(
+            &profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: false,
+                narrow_locked,
+                dial_hz: self.core.backend.get_dial_freq_hz(),
+                has_live_cat: self.core.backend.has_live_cat_freq(),
+                gear: GearId::N1,
+                carrier_hz,
+                tx_kind: "ohfd",
+                stream_id: None,
+                is_interrogation_reply: false,
+            },
+        );
+        if !dec.allowed {
+            return Err(dec.reason);
+        }
+        Ok(())
+    }
+
     /// Local station callsign string.
     pub fn local_callsign(&self) -> String {
         self.core.state.lock().unwrap().local_addr.format_call()

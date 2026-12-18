@@ -202,6 +202,12 @@ fn resolve_audio_target(
     selector: Option<&str>,
     is_input: bool,
 ) -> Result<AudioTarget, AudioError> {
+    // Tests only: open a raw ALSA PCM by name (e.g. `alsa-pcm:null`, which needs no hardware and
+    // is not listed by cpal) through the same direct-ALSA path PipeWire nodes use.
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(pcm) = selector.and_then(|q| q.trim().strip_prefix("alsa-pcm:")) {
+        return Ok(AudioTarget::AlsaPipeWire { pcm_name: pcm.to_owned() });
+    }
     #[cfg(target_os = "linux")]
     if let Some(q) = selector.map(str::trim).filter(|s| !s.is_empty()) {
         if crate::pipewire::selector_may_be_pipewire(q) {
@@ -1986,9 +1992,128 @@ impl SoundcardRigBackend {
         }
         let dur_sec = (usb_audio.len() as f64) / (AUDIO_FS_HZ as f64);
         let _guard = self.ptt.with_extended_timeout(dur_sec + 5.0);
-        self.transmit(&[], usb_audio);
-        self.last_tx_keyed.load(Ordering::SeqCst)
+        // Use this call's own outcome: the shared `last_tx_*` flags belong to the engine thread.
+        let out = self.transmit_burst(usb_audio, false);
+        out.started && out.keyed && !out.aborted
     }
+
+    /// One-shot burst playback shared by the engine's `transmit()` and `transmit_long_beacon()`.
+    ///
+    /// Returns this call's own outcome. With `publish = false` (OHFD beacons running on their own
+    /// thread) the shared `last_tx_keyed` / `last_tx_aborted` flags the engine reads after its own
+    /// `transmit()` are left untouched, so a beacon can never overwrite an engine frame's status.
+    fn transmit_burst(&self, usb_audio: &[f64], publish: bool) -> BurstOutcome {
+        let mut keyed = false;
+        let mut aborted;
+        {
+            let _g = self.tx_lock.lock().unwrap();
+            if self
+                .tx_active
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                // Refuse overlapping TX rather than clobbering `tx_out` or unkeying an active TX.
+                // The refused caller must see "not keyed, aborted" so it retries instead of
+                // counting a frame that never went out (another burst owns the shared flags).
+                return BurstOutcome { started: false, keyed: false, aborted: true };
+            }
+            aborted = self.tx_stopped.load(Ordering::SeqCst);
+            self.tx_abort.store(aborted, Ordering::SeqCst);
+            if publish {
+                self.last_tx_aborted.store(aborted, Ordering::SeqCst);
+            }
+        }
+        let wd_before = self.ptt.trip_count();
+        let mut ptt_attempted = false;
+        if publish {
+            self.last_tx_keyed.store(false, Ordering::SeqCst);
+        }
+
+        {
+            self.detector.lock().unwrap().reset();
+            self.channel_busy_flag.store(false, Ordering::Relaxed);
+            self.burst_active_flag.store(false, Ordering::Relaxed);
+        }
+
+        let gain = self.get_tx_gain();
+        let lead_n = (0.10 * (AUDIO_FS_HZ as f64)) as usize;
+        let tail_n = (0.25 * (AUDIO_FS_HZ as f64)) as usize;
+        let mut out = Vec::with_capacity(lead_n + usb_audio.len() + tail_n);
+        out.resize(lead_n, 0.0);
+        for &s in usb_audio {
+            out.push((s * gain).clamp(-0.99, 0.99));
+        }
+        out.resize(out.len() + tail_n, 0.0);
+
+        let can_key = {
+            let _g = self.tx_lock.lock().unwrap();
+            if self.tx_abort.load(Ordering::SeqCst)
+                || self.tx_inhibit.load(Ordering::SeqCst)
+                || self.closed.load(Ordering::SeqCst)
+                || self.tx_stopped.load(Ordering::SeqCst)
+            {
+                aborted = true;
+                if publish {
+                    self.last_tx_aborted.store(true, Ordering::SeqCst);
+                }
+                false
+            } else {
+                ptt_attempted = true;
+                keyed = true;
+                if publish {
+                    self.last_tx_keyed.store(true, Ordering::SeqCst);
+                }
+                let _ = self.ptt.set_ptt(true);
+                true
+            }
+        };
+
+        if can_key {
+            if self.ptt_lead_ms > 0.0 {
+                self.wait_abortable(Duration::from_secs_f64(self.ptt_lead_ms / 1000.0));
+            }
+            if !self.tx_abort.load(Ordering::SeqCst) {
+                if let Some(cb) = self.on_audio_tap.lock().unwrap().clone() {
+                    cb(&out, true);
+                }
+                if let Err(e) = self.play_oneshot_buffer(&out) {
+                    eprintln!("[ohf-tx] Output audio error: {e}");
+                }
+            }
+            if !self.tx_abort.load(Ordering::SeqCst) {
+                let tail_ms = self.ptt_tail_ms.max(180.0);
+                self.wait_abortable(Duration::from_secs_f64(tail_ms / 1000.0));
+            }
+        }
+
+        if self.tx_abort.load(Ordering::SeqCst) || self.ptt.trip_count() > wd_before {
+            aborted = true;
+            if publish {
+                self.last_tx_aborted.store(true, Ordering::SeqCst);
+            }
+        }
+        if ptt_attempted {
+            let _ = self.ptt.set_ptt(false);
+            thread::sleep(Duration::from_millis(80));
+        }
+        {
+            self.detector.lock().unwrap().reset();
+            self.channel_busy_flag.store(false, Ordering::Relaxed);
+            self.burst_active_flag.store(false, Ordering::Relaxed);
+        }
+        self.tx_active.store(false, Ordering::SeqCst);
+        BurstOutcome { started: true, keyed, aborted }
+    }
+
+}
+
+/// Per-call result of [`SoundcardRigBackend::transmit_burst`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstOutcome {
+    /// `false` when refused because another burst already owned the transmitter.
+    started: bool,
+    keyed: bool,
+    aborted: bool,
 }
 
 impl Drop for SoundcardRigBackend {
@@ -2014,92 +2139,13 @@ impl L2RigBackend for SoundcardRigBackend {
     }
 
     fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
-        {
-            let _g = self.tx_lock.lock().unwrap();
-            if self
-                .tx_active
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                // Refuse overlapping TX rather than clobbering `tx_out` or unkeying an active TX.
-                return;
-            }
-            if self.tx_stopped.load(Ordering::SeqCst) {
-                self.tx_abort.store(true, Ordering::SeqCst);
-                self.last_tx_aborted.store(true, Ordering::SeqCst);
-            } else {
-                self.tx_abort.store(false, Ordering::SeqCst);
-                self.last_tx_aborted.store(false, Ordering::SeqCst);
-            }
-        }
-        let wd_before = self.ptt.trip_count();
-        let mut ptt_attempted = false;
-        self.last_tx_keyed.store(false, Ordering::SeqCst);
-
-        {
-            self.detector.lock().unwrap().reset();
-            self.channel_busy_flag.store(false, Ordering::Relaxed);
-            self.burst_active_flag.store(false, Ordering::Relaxed);
-        }
-
-        let gain = self.get_tx_gain();
-        let lead_n = (0.10 * (AUDIO_FS_HZ as f64)) as usize;
-        let tail_n = (0.25 * (AUDIO_FS_HZ as f64)) as usize;
-        let mut out = Vec::with_capacity(lead_n + usb_audio.len() + tail_n);
-        out.resize(lead_n, 0.0);
-        for &s in usb_audio {
-            out.push((s * gain).clamp(-0.99, 0.99));
-        }
-        out.resize(out.len() + tail_n, 0.0);
-
-        let can_key = {
-            let _g = self.tx_lock.lock().unwrap();
-            if self.tx_abort.load(Ordering::SeqCst)
-                || self.tx_inhibit.load(Ordering::SeqCst)
-                || self.closed.load(Ordering::SeqCst)
-                || self.tx_stopped.load(Ordering::SeqCst)
-            {
-                self.last_tx_aborted.store(true, Ordering::SeqCst);
-                false
-            } else {
-                ptt_attempted = true;
-                self.last_tx_keyed.store(true, Ordering::SeqCst);
-                let _ = self.ptt.set_ptt(true);
-                true
-            }
-        };
-
-        if can_key {
-            if self.ptt_lead_ms > 0.0 {
-                self.wait_abortable(Duration::from_secs_f64(self.ptt_lead_ms / 1000.0));
-            }
-            if !self.tx_abort.load(Ordering::SeqCst) {
-                if let Some(cb) = self.on_audio_tap.lock().unwrap().clone() {
-                    cb(&out, true);
-                }
-                if let Err(e) = self.play_oneshot_buffer(&out) {
-                    eprintln!("[ohf-tx] Output audio error: {e}");
-                }
-            }
-            if !self.tx_abort.load(Ordering::SeqCst) {
-                let tail_ms = self.ptt_tail_ms.max(180.0);
-                self.wait_abortable(Duration::from_secs_f64(tail_ms / 1000.0));
-            }
-        }
-
-        if self.tx_abort.load(Ordering::SeqCst) || self.ptt.trip_count() > wd_before {
+        let out = self.transmit_burst(usb_audio, true);
+        if !out.started {
+            // Refused because an OHFD beacon (or another burst) owns the transmitter: report this
+            // call as not keyed / aborted so `account_tx` retries rather than counting a lost frame.
+            self.last_tx_keyed.store(false, Ordering::SeqCst);
             self.last_tx_aborted.store(true, Ordering::SeqCst);
         }
-        if ptt_attempted {
-            let _ = self.ptt.set_ptt(false);
-            thread::sleep(Duration::from_millis(80));
-        }
-        {
-            self.detector.lock().unwrap().reset();
-            self.channel_busy_flag.store(false, Ordering::Relaxed);
-            self.burst_active_flag.store(false, Ordering::Relaxed);
-        }
-        self.tx_active.store(false, Ordering::SeqCst);
     }
 
     fn transmit_continuous(&self, loop_audio: &[f64], max_sec: f64) -> ContinuousTxResult {
@@ -2477,6 +2523,60 @@ fn apply_narrow_slots(
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    /// Opens a backend on ALSA's `null` PCM (real-time sink, no hardware); `None` when unavailable.
+    fn open_null_backend() -> Option<SoundcardRigBackend> {
+        let cfg = SoundcardConfig {
+            input_device: Some("alsa-pcm:null".into()),
+            output_device: Some("alsa-pcm:null".into()),
+            ptt_lead_ms: 0.0,
+            ptt_tail_ms: 0.0,
+            ..Default::default()
+        };
+        match SoundcardRigBackend::open(cfg) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("skipping: ALSA null device unavailable ({e})");
+                None
+            }
+        }
+    }
+
+    /// Deep-SNR review: an engine `transmit()` refused because an OHFD beacon owns the
+    /// transmitter must report "not keyed, aborted" so `account_tx` retries it, and must not
+    /// change the beacon's own outcome.
+    #[test]
+    fn refused_engine_tx_during_ohfd_beacon_reports_aborted_and_beacon_keeps_status() {
+        let Some(be) = open_null_backend() else { return };
+        let be = Arc::new(be);
+        // Previous engine TX left "keyed, not aborted" behind.
+        be.last_tx_keyed.store(true, Ordering::SeqCst);
+        be.last_tx_aborted.store(false, Ordering::SeqCst);
+
+        let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize * 2);
+        let b2 = Arc::clone(&be);
+        let beacon = thread::spawn(move || b2.transmit_long_beacon(&tone));
+        let t0 = Instant::now();
+        while !be.tx_active.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(3), "beacon never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        L2RigBackend::transmit(&*be, &[], &[0.1; 4800]);
+        assert!(!be.was_tx_keyed(), "refused engine TX must not report the beacon's keyed state");
+        assert!(be.was_tx_aborted(), "refused engine TX must report aborted so it is retried");
+
+        assert!(beacon.join().unwrap(), "beacon completed and must report itself as sent");
+        assert!(be.was_tx_aborted(), "beacon must not overwrite the engine's refused-TX status");
+
+        // A beacon on its own must leave the engine's last frame status exactly as it was.
+        let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize);
+        assert!(be.transmit_long_beacon(&tone));
+        assert!(
+            !be.was_tx_keyed() && be.was_tx_aborted(),
+            "beacon must not publish its keyed/aborted state into the engine's flags"
+        );
+    }
 
     #[test]
     fn apply_narrow_slots_updates_reported_list_under_detector_lock_issue_69() {

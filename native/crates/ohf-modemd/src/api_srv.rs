@@ -1216,6 +1216,8 @@ impl ApiInner {
                 }
             }
             "OHFD_TX" => {
+                // Cheap early refusals; the full gate (`check_ohfd_tx_allowed`) runs once the
+                // carrier is known, just before keying.
                 if self.engine.is_unattended() {
                     return json!({"ok": false, "cmd": cmd, "error": "OHFD_TX refused in unattended mode"});
                 }
@@ -1242,24 +1244,26 @@ impl ApiInner {
                     Ok(t) => t,
                     Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
                 };
-                let callsign = match req.get("callsign") {
-                    None | Some(JsonValue::Null) => self.engine.local_callsign(),
-                    Some(JsonValue::String(s)) => {
-                        let t = s.trim();
-                        if t.is_empty() {
-                            self.engine.local_callsign()
-                        } else {
-                            t.to_owned()
+                // The frame's `callsign` + native `ssid` come from `BASE-SSID` (so `NT7S-7` works);
+                // an explicit `ssid` field overrides the parsed one.
+                let addr = match req.get("callsign") {
+                    None | Some(JsonValue::Null) => self.engine.local_address(),
+                    Some(JsonValue::String(s)) if s.trim().is_empty() => self.engine.local_address(),
+                    Some(JsonValue::String(s)) => match ohf_l2::CallsignAddress::parse(s) {
+                        Ok(a) if !a.broadcast => a,
+                        _ => {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("invalid callsign {s:?}")});
                         }
-                    }
+                    },
                     Some(other) => {
                         return json!({"ok": false, "cmd": cmd, "error": format!("'callsign' must be a string, got {other}")});
                     }
                 };
-                let ssid = req_opt_u8!("ssid").unwrap_or(0);
+                let ssid = req_opt_u8!("ssid").unwrap_or(addr.ssid);
                 if ssid > 15 {
                     return json!({"ok": false, "cmd": cmd, "error": "'ssid' must be 0..=15"});
                 }
+                let callsign = addr.callsign;
                 let grid = match req.get("grid") {
                     None | Some(JsonValue::Null) => None,
                     Some(JsonValue::String(s)) => {
@@ -1307,6 +1311,18 @@ impl ApiInner {
                     }
                     None => None,
                 };
+                // §97.119: the frame may only identify as this station (or a registered alias).
+                let mut identity = callsign.clone();
+                if let ohf_phy::OhfdPayload::ExtendedCall { call_suffix, .. } = &payload {
+                    identity.push_str(call_suffix);
+                }
+                if !self.engine.is_own_base_callsign(&identity) {
+                    return json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": format!("OHFD_TX may only identify as this station ({}), not {identity}", self.engine.local_callsign())
+                    });
+                }
                 let frame = ohf_phy::OhfdFrame {
                     callsign,
                     ssid,
@@ -1324,6 +1340,9 @@ impl ApiInner {
                             return json!({"ok": false, "cmd": cmd, "error": e});
                         }
                     };
+                if let Err(e) = self.engine.check_ohfd_tx_allowed(tone0_hz + 0.5 * tier.bandwidth_hz()) {
+                    return json!({"ok": false, "cmd": cmd, "error": e});
+                }
                 let svc_bg = Arc::clone(&svc);
                 match thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
                     if tx_fn(&audio) {
@@ -1947,6 +1966,82 @@ mod tests {
             ohfd_tx_fn: Mutex::new(None),
         };
         (api, engine)
+    }
+
+    /// Attach an idle OHFD service whose TX backend only counts calls.
+    fn attach_counting_ohfd(api: &ApiInner) -> (Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ohfd_api_test_{}_{}",
+            std::process::id(),
+            api.next_client_id.fetch_add(1000, Ordering::SeqCst)
+        ));
+        let svc = crate::ohfd::OhfdService::start(
+            false,
+            2600.0,
+            false,
+            &dir,
+            "N0UNIT".into(),
+            String::new(),
+            Arc::new(|| None),
+            Arc::new(|_ev| {}),
+            None,
+        )
+        .expect("start OHFD service");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_c = Arc::clone(&sent);
+        *api.ohfd.lock().unwrap() = Some(Arc::new(svc));
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64]| {
+            sent_c.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        (sent, dir)
+    }
+
+    fn wait_ohfd_tx_idle(api: &ApiInner) {
+        let svc = api.ohfd.lock().unwrap().clone().unwrap();
+        let t0 = Instant::now();
+        while svc.is_tx_running() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "OHFD TX thread never finished");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Deep-SNR review: OHFD_TX must only identify as this station (§97.119), must accept the
+    /// station's own `BASE-SSID` form, and must not key over an active link session.
+    #[test]
+    fn ohfd_tx_identifies_only_as_own_station_and_requires_idle_link() {
+        let (api, engine) = make_test_api(false);
+        engine.set_registered_callsigns(&["N0UNIT-7", "N0ALT"]);
+        let (sent, dir) = attach_counting_ohfd(&api);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        for foreign in ["W1AW", "W1AW-7", "CQ"] {
+            let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "callsign": foreign}));
+            assert_eq!(r["ok"], json!(false), "must refuse {foreign}: {r}");
+        }
+        // ExtendedCall must not smuggle another call in via the suffix.
+        let r = call(json!({"cmd": "OHFD_TX", "callsign": "N0UNIT", "schema": 5,
+                             "payload": {"kind": "extended_call", "call_suffix": "XYZ"}}));
+        assert_eq!(r["ok"], json!(false), "N0UNITXYZ is not this station: {r}");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing may be keyed for a foreign call");
+
+        // Default (engine's own `N0UNIT-7`) and an alias both transmit, with the SSID split off.
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(true), "own BASE-SSID callsign must be accepted: {r}");
+        wait_ohfd_tx_idle(&api);
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "callsign": "n0alt-3"}));
+        assert_eq!(r["ok"], json!(true), "registered alias must be accepted: {r}");
+        wait_ohfd_tx_idle(&api);
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+
+        // A link session in progress: a 30-110 s beacon must not key over it.
+        engine.connect("N0PEER", None, None).expect("connect");
+        assert_ne!(engine.link_state(), ohf_l2::LinkState::Idle);
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(false), "must refuse during a link session: {r}");
+        assert!(r["error"].as_str().unwrap_or("").contains("link session"), "{r}");
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
