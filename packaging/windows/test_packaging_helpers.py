@@ -461,10 +461,10 @@ class SdkHelperTests(unittest.TestCase):
             # crates.io epoch-era timestamp (1973-11-29)
             os.utime(lic, (123456789, 123456789))
             out_dir = root / "out"
-            zpath = archive_sdk(stage, out_dir, "open-hf-2800-0.5.4-sdk-windows-x64", is_zip=True)
+            zpath = archive_sdk(stage, out_dir, "open-hf-2800-0.5.4-windows-x64-sdk", is_zip=True)
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = zf.namelist()
-            self.assertEqual(names, ["open-hf-2800-0.5.4-sdk-windows-x64/licenses/rust/LICENSE-MIT"])
+            self.assertEqual(names, ["open-hf-2800-0.5.4-windows-x64-sdk/licenses/rust/LICENSE-MIT"])
 
 
 if __name__ == "__main__":

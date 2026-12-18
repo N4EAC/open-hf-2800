@@ -203,7 +203,12 @@ impl ReleaseInfo {
     fn find_asset_suffix(&self, suffix_lower: &str) -> Option<ReleaseAsset> {
         self.assets
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(suffix_lower))
+            .find(|a| {
+                let name = a.name.to_ascii_lowercase();
+                // Ignore C ABI SDK archives even on older releases (e.g. v0.5.4-beta.1)
+                // where `-sdk-` shared the same platform suffix as runtime tarballs.
+                !name.contains("-sdk-") && !name.contains("-sdk.") && name.ends_with(suffix_lower)
+            })
             .cloned()
     }
 }
@@ -1851,6 +1856,78 @@ mod tests {
             );
         }
         assert!(info.asset_for(&InstallKind::SourceOrUnknown).is_none());
+    }
+
+    #[test]
+    fn asset_for_never_selects_sdk_archives_even_when_listed_first() {
+        let mk = |name: &str| ReleaseAsset {
+            name: name.into(),
+            url: format!("https://github.com/NT7S/open-hf-2800/releases/download/v0.5.4-beta.1/{name}"),
+        };
+        let info = ReleaseInfo {
+            tag_name: "v0.5.4-beta.1".into(),
+            version: "0.5.4-beta.1".into(),
+            html_url: GITHUB_RELEASES_PAGE.into(),
+            body: String::new(),
+            prerelease: true,
+            published_at: String::new(),
+            setup_exe_name: None,
+            setup_exe_url: None,
+            portable_zip_name: None,
+            portable_zip_url: None,
+            checksums_url: None,
+            unified_checksums_url: None,
+            assets: vec![
+                // Legacy v0.5.4-beta.1 SDK names listed before runtime tarballs.
+                mk("open-hf-2800-0.5.4-beta.1-sdk-linux-x86_64.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-sdk-linux-arm64.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-sdk-macos-arm64.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-sdk-windows-x64.zip"),
+                // New `-sdk` suffix names listed before runtime tarballs.
+                mk("open-hf-2800-0.5.4-beta.1-linux-x86_64-sdk.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-linux-arm64-sdk.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-macos-arm64-sdk.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-windows-x64-sdk.zip"),
+                // Runtime archives.
+                mk("open-hf-2800-0.5.4-beta.1-linux-x86_64.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-linux-arm64.tar.gz"),
+                mk("open-hf-2800-0.5.4-beta.1-macos-arm64.tar.gz"),
+            ],
+        };
+
+        assert_eq!(
+            info.asset_for(&InstallKind::LinuxTarball {
+                app_dir: PathBuf::from("/opt/open-hf"),
+                arch: "x86_64".into(),
+            })
+            .unwrap()
+            .name,
+            "open-hf-2800-0.5.4-beta.1-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            info.asset_for(&InstallKind::LinuxTarball {
+                app_dir: PathBuf::from("/home/pi/open-hf"),
+                arch: "arm64".into(),
+            })
+            .unwrap()
+            .name,
+            "open-hf-2800-0.5.4-beta.1-linux-arm64.tar.gz"
+        );
+        assert_eq!(
+            info.asset_for(&InstallKind::MacOsAppBundle {
+                app_bundle: PathBuf::from("/Applications/open-hf-2800.app"),
+                arch: "arm64".into(),
+            })
+            .unwrap()
+            .name,
+            "open-hf-2800-0.5.4-beta.1-macos-arm64.tar.gz"
+        );
+        assert!(
+            info.asset_for(&InstallKind::WindowsPortable {
+                app_dir: PathBuf::from("C:\\open-hf"),
+            })
+            .is_none()
+        );
     }
 
     #[test]

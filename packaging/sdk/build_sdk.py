@@ -2,8 +2,8 @@
 """Build, package, and smoke-test the open-hf-2800 C ABI SDK (`libohf` + `ohf.h`).
 
 Outputs:
-  - Linux / macOS: `<out_dir>/open-hf-2800-<version>-sdk-<target>.tar.gz`
-  - Windows:       `<out_dir>/open-hf-2800-<version>-sdk-<target>.zip`
+  - Linux / macOS: `<out_dir>/open-hf-2800-<version>-<target>-sdk.tar.gz`
+  - Windows:       `<out_dir>/open-hf-2800-<version>-<target>-sdk.zip`
 
 Optionally updates the archive SHA-256 entry in `--append-checksums <SHA256SUMS-*.txt>`.
 """
@@ -435,7 +435,7 @@ def main() -> int:
         static_libs = fallback_static_libs(args.target)
     print(f"[sdk] static link system libs: {' '.join(static_libs)}", flush=True)
 
-    stem = f"open-hf-2800-{args.version}-sdk-{args.target}"
+    stem = f"open-hf-2800-{args.version}-{args.target}-sdk"
     stage_root = REPO_ROOT / "dist" / "sdk" / stem
     build_dir = NATIVE_DIR / "target" / "release"
     stage_sdk(args.version, args.target, stage_root, build_dir, static_libs)
