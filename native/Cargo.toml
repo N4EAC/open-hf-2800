@@ -11,6 +11,7 @@ members = [
     "crates/ohf-gui",
     "crates/ohf-tui",
     "crates/ohf-ffi",
+    "crates/ohf-igate",
 ]
 
 [workspace.package]
@@ -45,3 +46,4 @@ ohf-phy = { path = "crates/ohf-phy" }
 ohf-l2 = { path = "crates/ohf-l2" }
 ohf-rig = { path = "crates/ohf-rig" }
 ohf-app = { path = "crates/ohf-app" }
+ohf-igate = { path = "crates/ohf-igate" }

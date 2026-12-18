@@ -1,0 +1,12 @@
+[package]
+name = "ohf-igate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in APRS-IS, SondeHub Amateur, and PSKReporter fan-out gateway for OHFD30/60/120 & StreamID.APRS"
+
+[dependencies]
+ohf-proto.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true

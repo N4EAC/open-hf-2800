@@ -10,6 +10,7 @@ ohf-proto.workspace = true
 ohf-phy.workspace = true
 ohf-l2.workspace = true
 ohf-rig.workspace = true
+ohf-igate.workspace = true
 base64.workspace = true
 clap.workspace = true
 ctrlc.workspace = true

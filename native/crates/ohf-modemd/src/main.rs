@@ -257,6 +257,33 @@ struct Cli {
     /// Save rolling 800 Hz `OHFD` IQ debug captures into `<log_dir>/ohfd_debug/`.
     #[arg(long)]
     ohfd_save_captures: bool,
+
+    /// Opt-in APRS-IS iGate upload for `OHFD` schemas 0..=6 and `StreamId::Aprs` TNC2 frames.
+    /// Requires `--aprs-passcode` or `OHF_APRS_PASSCODE` env var (never logged).
+    #[arg(long = "aprs-igate", action = ArgAction::SetTrue, overrides_with = "no_aprs_igate")]
+    aprs_igate: bool,
+    #[arg(long = "no-aprs-igate", action = ArgAction::SetTrue, overrides_with = "aprs_igate")]
+    no_aprs_igate: bool,
+    #[arg(long, default_value = ohf_igate::DEFAULT_APRS_HOST)]
+    aprs_host: String,
+    #[arg(long, default_value_t = ohf_igate::DEFAULT_APRS_PORT)]
+    aprs_port: u16,
+    #[arg(long, default_value = "")]
+    aprs_passcode: String,
+
+    /// Opt-in SondeHub Amateur telemetry uploader for `OHFD` schema 1 (high-altitude balloon) frames.
+    #[arg(long = "sondehub", action = ArgAction::SetTrue, overrides_with = "no_sondehub")]
+    sondehub: bool,
+    #[arg(long = "no-sondehub", action = ArgAction::SetTrue, overrides_with = "sondehub")]
+    no_sondehub: bool,
+    #[arg(long, default_value = ohf_igate::DEFAULT_SONDEHUB_URL)]
+    sondehub_url: String,
+
+    /// Forward `OHFD30/60/120` decodes into the existing opt-in PSKReporter IPFIX worker.
+    #[arg(long = "pskreporter-ohfd", action = ArgAction::SetTrue, overrides_with = "no_pskreporter_ohfd")]
+    pskreporter_ohfd: bool,
+    #[arg(long = "no-pskreporter-ohfd", action = ArgAction::SetTrue, overrides_with = "pskreporter_ohfd")]
+    no_pskreporter_ohfd: bool,
 }
 
 fn build_version() -> String {
@@ -1217,52 +1244,85 @@ fn main() -> ExitCode {
         PathBuf::from("ohf_logs")
     };
     let ohfd_enabled = cli.ohfd && !cli.no_ohfd;
+    let igate_slot: Arc<std::sync::Mutex<Option<Arc<ohf_igate::OhfIgate>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let ohfd_service: Option<Arc<ohfd::OhfdService>> = {
         let eng_dial = Arc::clone(&engine);
         let api_ev = Arc::clone(&api);
         let telem_ev = telemetry.clone();
+        let igate_ev = Arc::clone(&igate_slot);
+        let rep_call = engine.local_callsign();
+        let rep_grid = cli.grid.clone();
         match ohfd::OhfdService::start(
             ohfd_enabled,
             cli.ohfd_center_hz as f64,
             cli.ohfd_save_captures,
             ohfd_log_dir,
-            engine.local_callsign(),
-            cli.grid.clone(),
+            rep_call.clone(),
+            rep_grid.clone(),
             Arc::new(move || eng_dial.get_status().dial_freq_hz),
             Arc::new(move |evt| {
-                if let (
-                    Some(ref t),
-                    ohf_proto::ServerEvent::OhfdRx {
-                        tier,
-                        full_callsign,
-                        grid,
-                        carrier_hz,
-                        snr_2500_db,
-                        ..
-                    },
-                ) = (&telem_ev, &evt)
+                if let ohf_proto::ServerEvent::OhfdRx {
+                    ts_utc,
+                    tier,
+                    full_callsign,
+                    grid,
+                    power_dbm,
+                    seq,
+                    schema,
+                    payload,
+                    carrier_hz,
+                    rf_freq_hz,
+                    snr_2500_db,
+                    drift_hz_per_min,
+                    decoder_stage,
+                    raw_hex,
+                    ..
+                } = &evt
                 {
-                    let bw = match tier.as_str() {
-                        "OHFD30" => 50.0,
-                        "OHFD60" => 25.0,
-                        _ => 12.5,
-                    };
-                    let lbl = format!(
-                        "{tier} {snr_2500_db:+.0}dB {}",
-                        grid.as_deref().unwrap_or("NO_FIX")
-                    );
-                    t.emit_waterfall_tag(
-                        4.0,
-                        *carrier_hz + 0.5 * bw,
-                        bw,
-                        *snr_2500_db,
-                        0,
-                        ohf_proto::tag_flags::BEACON
-                            | ohf_proto::tag_flags::CRC_OK
-                            | ohf_proto::tag_flags::NARROW,
-                        full_callsign,
-                        &lbl,
-                    );
+                    if let Some(ref t) = telem_ev {
+                        let bw = match tier.as_str() {
+                            "OHFD30" => 50.0,
+                            "OHFD60" => 25.0,
+                            _ => 12.5,
+                        };
+                        let lbl = format!(
+                            "{tier} {snr_2500_db:+.0}dB {}",
+                            grid.as_deref().unwrap_or("NO_FIX")
+                        );
+                        t.emit_waterfall_tag(
+                            4.0,
+                            *carrier_hz + 0.5 * bw,
+                            bw,
+                            *snr_2500_db,
+                            0,
+                            ohf_proto::tag_flags::BEACON
+                                | ohf_proto::tag_flags::CRC_OK
+                                | ohf_proto::tag_flags::NARROW,
+                            full_callsign,
+                            &lbl,
+                        );
+                    }
+                    if let Some(ref ig) = *igate_ev.lock().unwrap() {
+                        ig.submit_ohfd(ohf_igate::OhfdDecodeEvent {
+                            ts_utc: ts_utc.clone(),
+                            reporter_callsign: rep_call.clone(),
+                            reporter_grid: rep_grid.clone(),
+                            mode: tier.clone(),
+                            rf_freq_hz: *rf_freq_hz,
+                            carrier_hz: *carrier_hz as f64,
+                            snr_2500_db: *snr_2500_db as f64,
+                            drift_hz_per_min: *drift_hz_per_min as f64,
+                            decoder_stage: decoder_stage.clone(),
+                            full_callsign: full_callsign.clone(),
+                            grid: grid.clone(),
+                            power_dbm: *power_dbm,
+                            seq: *seq,
+                            schema: *schema,
+                            payload: payload.clone(),
+                            raw_hex: raw_hex.clone(),
+                        });
+                    }
                 }
                 api_ev.broadcast_server_event(&evt);
             }),
@@ -1404,6 +1464,67 @@ fn main() -> ExitCode {
         attach_pskreporter_callbacks(&engine, &backend, psk);
     }
 
+    let igate: Option<Arc<ohf_igate::OhfIgate>> = {
+        let aprs_on = cli.aprs_igate && !cli.no_aprs_igate;
+        let sondehub_on = cli.sondehub && !cli.no_sondehub;
+        let psk_ohfd_on = cli.pskreporter_ohfd && !cli.no_pskreporter_ohfd;
+        let pass_opt = if !cli.aprs_passcode.trim().is_empty() {
+            Some(cli.aprs_passcode.trim().to_owned())
+        } else {
+            std::env::var("OHF_APRS_PASSCODE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let psk_fwd: Option<ohf_igate::PskForwardFn> = pskreporter.as_ref().map(|p| {
+            let p_c = Arc::clone(p);
+            Arc::new(move |ev: &ohf_igate::OhfdDecodeEvent| {
+                let spot = json!({
+                    "src": ev.full_callsign,
+                    "rf_freq_hz": ev.rf_freq_hz,
+                    "snr_db": ev.snr_2500_db,
+                    "tx_grid": ev.grid,
+                    "mode": ev.mode,
+                });
+                p_c.submit_ohfd_spot_json(&spot);
+            }) as ohf_igate::PskForwardFn
+        });
+        let ig_sink: Option<ohf_igate::IgateEventSink> = logger.as_ref().map(|l| {
+            let l_ig = Arc::clone(l);
+            Arc::new(move |fields| l_ig.log_event("igate", fields)) as ohf_igate::IgateEventSink
+        });
+        let ig_cfg = ohf_igate::IgateConfig {
+            local_callsign: engine.local_callsign(),
+            local_grid: cli.grid.trim().to_owned(),
+            software_version: build_version(),
+            aprs_enabled: aprs_on,
+            aprs_host: cli.aprs_host.clone(),
+            aprs_port: cli.aprs_port,
+            aprs_passcode: pass_opt,
+            sondehub_enabled: sondehub_on,
+            sondehub_url: cli.sondehub_url.clone(),
+            pskreporter_ohfd_enabled: psk_ohfd_on,
+            min_dedupe_sec: ohf_igate::DEFAULT_DEDUPE_SEC,
+            simulated_udp_block: cli.backend.eq_ignore_ascii_case("udp"),
+        };
+        ohf_igate::OhfIgate::start(ig_cfg, psk_fwd, ig_sink).map(Arc::new)
+    };
+    if let Some(ref ig) = igate {
+        *igate_slot.lock().unwrap() = Some(Arc::clone(ig));
+        let ig_dg = Arc::clone(ig);
+        engine.update_callbacks(|cbs| {
+            let prev_dg = cbs.on_dgram_rx.take();
+            cbs.on_dgram_rx = Some(Arc::new(move |src, stream_id, payload, snr_db| {
+                if stream_id == (ohf_proto::StreamId::Aprs as u8) {
+                    ig_dg.submit_tnc2(&src.format_call(), &payload);
+                }
+                if let Some(ref prev) = prev_dg {
+                    prev(src, stream_id, payload, snr_db);
+                }
+            }));
+        });
+    }
+
     engine.start();
 
     let mut banner = format!(
@@ -1510,6 +1631,9 @@ fn main() -> ExitCode {
     engine.stop();
     if let Some(ref o) = ohfd_service {
         o.close();
+    }
+    if let Some(ref ig) = igate {
+        ig.stop();
     }
     if let Some(ref psk) = pskreporter {
         psk.stop();
@@ -1658,6 +1782,39 @@ mod tests {
         .unwrap();
         assert_eq!(hyphen_cli.pskreporter_antenna, "-3 dB loop");
         assert_eq!(hyphen_cli.pskreporter_rig, "--custom rig");
+    }
+
+    #[test]
+    fn cli_igate_flags_default_off_and_respect_overrides() {
+        use super::Cli;
+        use clap::Parser;
+        let def = Cli::try_parse_from(["ohf-modemd"]).unwrap();
+        assert!(!def.aprs_igate && !def.no_aprs_igate);
+        assert!(!def.sondehub && !def.no_sondehub);
+        assert!(!def.pskreporter_ohfd && !def.no_pskreporter_ohfd);
+        assert_eq!(def.aprs_host, "rotate.aprs2.net");
+        assert_eq!(def.aprs_port, 14580);
+        assert!(def.aprs_passcode.is_empty());
+
+        let on = Cli::try_parse_from([
+            "ohf-modemd",
+            "--aprs-igate",
+            "--aprs-host",
+            "127.0.0.1",
+            "--aprs-port",
+            "14581",
+            "--sondehub",
+            "--pskreporter-ohfd",
+        ])
+        .unwrap();
+        assert!(on.aprs_igate && !on.no_aprs_igate);
+        assert!(on.sondehub && !on.no_sondehub);
+        assert!(on.pskreporter_ohfd && !on.no_pskreporter_ohfd);
+        assert_eq!(on.aprs_host, "127.0.0.1");
+        assert_eq!(on.aprs_port, 14581);
+
+        let off = Cli::try_parse_from(["ohf-modemd", "--aprs-igate", "--no-aprs-igate"]).unwrap();
+        assert!(!(off.aprs_igate && !off.no_aprs_igate));
     }
 
     #[test]
