@@ -867,8 +867,13 @@ impl TuiApp {
             }
             KeyCode::Char('b') => {
                 let tier = TIERS[self.ohfd_tier_idx % TIERS.len()];
-                self.ctrl.send_ohfd_beacon(tier, None);
-                self.set_notice(format!("Queued {tier} beacon transmission..."), false);
+                if self.confirm_or_arm(
+                    'b',
+                    &format!("Press b again within 3 s to transmit {tier} beacon."),
+                ) {
+                    self.ctrl.send_ohfd_beacon(tier, None);
+                    self.set_notice(format!("Queued {tier} beacon transmission..."), false);
+                }
                 true
             }
             KeyCode::Char('d') => {

@@ -27,6 +27,8 @@ pub struct DeepSnrTabState {
     last_dyn_bits: u32,
     last_bins: usize,
     last_rows: usize,
+    last_center_bits: u32,
+    last_span_bits: u32,
 }
 
 impl Default for DeepSnrTabState {
@@ -44,6 +46,8 @@ impl Default for DeepSnrTabState {
             last_dyn_bits: 0,
             last_bins: 0,
             last_rows: 0,
+            last_center_bits: 0,
+            last_span_bits: 0,
         }
     }
 }
@@ -303,7 +307,9 @@ pub fn show_deep_snr_tab(
         || tab.last_ref_bits != ref_db.to_bits()
         || tab.last_dyn_bits != dyn_db.to_bits()
         || tab.last_bins != wf_bins
-        || tab.last_rows != wf_hist_rows;
+        || tab.last_rows != wf_hist_rows
+        || tab.last_center_bits != wf_center_hz.to_bits()
+        || tab.last_span_bits != wf_span_hz.to_bits();
     if needs_upload && wf_bins > 0 && wf_hist_rows > 0 {
         let mut rgba = vec![0u8; wf_bins * wf_hist_rows * 4];
         for px in rgba.as_chunks_mut::<4>().0 {
@@ -350,6 +356,8 @@ pub fn show_deep_snr_tab(
         tab.last_dyn_bits = dyn_db.to_bits();
         tab.last_bins = wf_bins;
         tab.last_rows = wf_hist_rows;
+        tab.last_center_bits = wf_center_hz.to_bits();
+        tab.last_span_bits = wf_span_hz.to_bits();
     }
 
     ui.add_space(2.0);
@@ -446,8 +454,8 @@ pub fn show_deep_snr_tab(
             ui.selectable_value(&mut tab.tx_schema, OhfdTxSchema::ShortText, "Short Text");
 
             let hint = match tab.tx_schema {
-                OhfdTxSchema::Beacon => "tag (opt, e.g. POTA)",
-                OhfdTxSchema::ShortText => "short text message",
+                OhfdTxSchema::Beacon => "tag (opt, max 5 chars)",
+                OhfdTxSchema::ShortText => "short text (max 6 chars)",
             };
             ui.add(
                 egui::TextEdit::singleline(&mut tab.tx_text)
@@ -456,24 +464,32 @@ pub fn show_deep_snr_tab(
             );
 
             ui.label("Offset Hz:");
+            let max_off = match tab.tx_tier.as_str() {
+                "OHFD60" => 65.0_f32,
+                "OHFD120" => 77.5_f32,
+                _ => 40.0_f32,
+            };
             let off_resp = ui
                 .add(
                     egui::TextEdit::singleline(&mut tab.tx_offset_input)
                         .desired_width(58.0)
                         .hint_text("auto"),
                 )
-                .on_hover_text("Optional Hz offset from center (-80..+80). Leave blank for random spread.");
+                .on_hover_text(format!(
+                    "Optional tone-0 offset from center (-90..+{max_off:.1} Hz for {}). Leave blank for random ±80 Hz spread.",
+                    tab.tx_tier
+                ));
             if off_resp.changed() {
                 let s = tab.tx_offset_input.trim();
                 if s.is_empty() {
                     tab.tx_offset_err = None;
                 } else {
                     match s.parse::<f32>() {
-                        Ok(v) if v.is_finite() && (-90.0..=90.0).contains(&v) => {
+                        Ok(v) if v.is_finite() && (-90.0..=max_off).contains(&v) => {
                             tab.tx_offset_err = None;
                         }
                         _ => {
-                            tab.tx_offset_err = Some("-90..+90 Hz".to_owned());
+                            tab.tx_offset_err = Some(format!("-90..+{max_off:.1} Hz"));
                         }
                     }
                 }

@@ -27,6 +27,15 @@
 extern "C" {
 #endif
 
+/* Override for Harvard-architecture MCUs (e.g., AVR: #define OHFD_PROGMEM PROGMEM
+ * and #define OHFD_READ_U8(p) pgm_read_byte(p)). */
+#ifndef OHFD_PROGMEM
+#define OHFD_PROGMEM
+#endif
+#ifndef OHFD_READ_U8
+#define OHFD_READ_U8(p) (*(p))
+#endif
+
 #define OHFD_INFO_BYTES     15u
 #define OHFD_MSG_BYTES      18u
 #define OHFD_CODE_BYTES     54u

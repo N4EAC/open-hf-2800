@@ -12,10 +12,13 @@
 #ifndef OHFD_PROGMEM
 #define OHFD_PROGMEM
 #endif
+#ifndef OHFD_READ_U8
+#define OHFD_READ_U8(p) (*(p))
+#endif
 
 static const char OHFD_CALL_ALPHABET[] = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/";
 static const char OHFD_TEXT6_ALPHABET[] =
-    " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/-+.?!:#@*=_()[]<>,;:$%&'\"~";
+    " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/-+.?!:#@*=_()[]<>,;^$%&'\"~";
 
 static const int8_t OHFD_POWER_TABLE_DBM[28] = {
     -30, -27, -23, -20, -17, -13, -10, -7, -3, 0, 3, 7, 10, 13, 17, 20, 23, 27,
@@ -69,6 +72,10 @@ static int find_char_idx(const char *alphabet, uint32_t alpha_len, char ch) {
     return -1;
 }
 
+static int is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
 static int trim_bounds(const char *s, size_t *out_start, size_t *out_len) {
     size_t len;
     size_t start = 0;
@@ -78,10 +85,10 @@ static int trim_bounds(const char *s, size_t *out_start, size_t *out_len) {
         return 0;
     }
     len = strlen(s);
-    while (start < len && (s[start] == ' ' || s[start] == '\t')) {
+    while (start < len && is_ws(s[start])) {
         ++start;
     }
-    while (len > start && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+    while (len > start && is_ws(s[len - 1])) {
         --len;
     }
     *out_start = start;
@@ -119,7 +126,7 @@ static int pack_text6(const char *s, uint32_t max_chars, uint64_t *out_val) {
     uint64_t val = 0;
     if (s) {
         len = strlen(s);
-        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        while (len > 0 && is_ws(s[len - 1])) {
             --len;
         }
     }
@@ -373,7 +380,7 @@ int ohfd_pack_frame(const ohfd_frame_t *frame, uint8_t out_info[OHFD_INFO_BYTES]
     if (frame->ssid > 15u || frame->schema > 7u) return OHFD_ERR_ARG;
 
     trim_bounds(frame->callsign, &start, &len);
-    if (len == 0u || len > 8u) return OHFD_ERR_CALLSIGN;
+    if (len < 2u || len > 8u) return OHFD_ERR_CALLSIGN;
     rc = pack_base38(frame->callsign, 8u, &call42);
     if (rc != OHFD_OK) return rc;
 
@@ -426,7 +433,7 @@ void ohfd_ldpc_encode(const uint8_t msg[OHFD_MSG_BYTES], uint8_t out_cw[OHFD_COD
     for (bj = 0; bj < 36u; ++bj) {
         uint8_t acc = 0u;
         for (bi = 0; bi < 18u; ++bi) {
-            uint8_t g = OHFD_LDPC_G_CIRC[bi][bj];
+            uint8_t g = OHFD_READ_U8(&OHFD_LDPC_G_CIRC[bi][bj]);
             acc ^= circ8_mul(msg[bi], g);
         }
         out_cw[OHFD_MSG_BYTES + bj] = acc;

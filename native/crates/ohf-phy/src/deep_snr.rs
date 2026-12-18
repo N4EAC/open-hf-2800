@@ -23,6 +23,7 @@
 //!   - `OHFD60`  : `T_sym = 320 ms`, `df = 3.1250 Hz`, `55.04 s`, 256-pt FFT
 //!   - `OHFD120` : `T_sym = 640 ms`, `df = 1.5625 Hz`, `110.08 s`, 512-pt FFT
 
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -66,9 +67,9 @@ pub const OHFD_POWER_TABLE_DBM: [i8; 28] = [
     43, 47, 50, 53, 57, 60,
 ];
 
-/// 6-bit cleartext alphabet (`64` chars) for Schema 0/4 short text/tags.
+/// 6-bit cleartext alphabet (`64` unique printable ASCII chars) for Schema 0/4 short text/tags.
 const TEXT6_ALPHABET: &[u8; 64] =
-    b" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/-+.?!:#@*=_()[]<>,;:$%&'\"~";
+    b" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/-+.?!:#@*=_()[]<>,;^$%&'\"~";
 
 /// 3-bit Gray mapping: binary `0..=7` -> 8-FSK tone index `0..=7`.
 pub const GRAY8_ENC: [u8; 8] = [0, 1, 3, 2, 6, 7, 5, 4];
@@ -494,7 +495,7 @@ pub fn pack_ohfd_frame(frame: &OhfdFrame) -> Result<[u8; OHFD_INFO_BYTES], OhfdE
         return Err(OhfdError::InvalidSsid(frame.ssid));
     }
     let call_clean = frame.callsign.trim().to_ascii_uppercase();
-    if call_clean.is_empty() || call_clean.len() > CALL_CHARS_BASE {
+    if call_clean.len() < 2 || call_clean.len() > CALL_CHARS_BASE {
         return Err(OhfdError::InvalidCallsign(frame.callsign.clone()));
     }
     let call42 = pack_base38(&call_clean, CALL_CHARS_BASE)?;
@@ -1042,20 +1043,41 @@ pub fn modulate_ohfd_audio(
         .collect()
 }
 
-/// Mix 48 kHz real USB audio down by `center_hz`, apply a fast 2-stage Blackman-Harris anti-alias
-/// low-pass filter (`±105 Hz` flat passband, `>75 dB` stopband by `±155 Hz` to wall off narrow
+/// Mix 48 kHz real USB audio down by `center_hz`, apply a 2-stage Blackman-Harris anti-alias
+/// low-pass filter (`±105 Hz` flat passband, `>120 dB` stopband by `±150 Hz` to wall off narrow
 /// Slot 4 at `2470 Hz` when centered at `2600 Hz`), and decimate by `60` (`15 × 4`) to `800 Hz`
 /// complex baseband (`[-400, +400]` Hz).
 pub fn decimate_audio_to_ohfd_baseband(audio_48k: &[f64], center_hz: f64) -> Vec<Complex64> {
+    let mut decim = OhfdStreamingDecimator::new(center_hz);
+    decim.push_chunk(audio_48k)
+}
+
+/// Stateful streaming 48 kHz → 800 Hz (`15 × 4`) complex baseband decimator preserving exact
+/// NCO phase and both FIR delay lines across arbitrary chunk boundaries (zero edge truncation
+/// and zero phase jumps for non-integer `center_hz`).
+pub struct OhfdStreamingDecimator {
+    center_hz: f64,
+    osc_phase: Complex64,
+    osc_step: Complex64,
+    stage1_buf: VecDeque<Complex64>,
+    stage1_phase: usize,
+    stage2_buf: VecDeque<Complex64>,
+    stage2_phase: usize,
+    renorm_counter: usize,
+}
+
+impl OhfdStreamingDecimator {
     const FS_IN: f64 = 48_000.0;
     const DECIM1: usize = 15; // 48 kHz -> 3.2 kHz
     const HALF1: usize = 60; // 121-tap anti-alias LPF
-    const FC1_NORM: f64 = 420.0 / FS_IN;
+    const LEN1: usize = 2 * Self::HALF1 + 1;
+    const FC1_NORM: f64 = 420.0 / Self::FS_IN;
 
     const FS_MID: f64 = 3_200.0;
     const DECIM2: usize = 4; // 3.2 kHz -> 800 Hz
-    const HALF2: usize = 256; // 513-tap brickwall channel filter (-0.1 dB @ +/-100 Hz, -35 dB @ +/-130 Hz, -124 dB @ +/-150 Hz)
-    const FC2_NORM: f64 = 116.0 / FS_MID;
+    const HALF2: usize = 256; // 513-tap brickwall channel filter (-0.1 dB @ ±100 Hz, -35 dB @ ±130 Hz, -124 dB @ ±150 Hz)
+    const LEN2: usize = 2 * Self::HALF2 + 1;
+    const FC2_NORM: f64 = 116.0 / Self::FS_MID;
 
     fn blackman_harris_lpf(half_taps: usize, fc_norm: f64) -> Vec<f64> {
         let len = 2 * half_taps + 1;
@@ -1081,52 +1103,97 @@ pub fn decimate_audio_to_ohfd_baseband(audio_48k: &[f64], center_hz: f64) -> Vec
         h
     }
 
-    static TAPS1: OnceLock<Vec<f64>> = OnceLock::new();
-    static TAPS2: OnceLock<Vec<f64>> = OnceLock::new();
-    let taps1 = TAPS1.get_or_init(|| blackman_harris_lpf(HALF1, FC1_NORM));
-    let taps2 = TAPS2.get_or_init(|| blackman_harris_lpf(HALF2, FC2_NORM));
-
-    let total_decim = DECIM1 * DECIM2;
-    if audio_48k.len() < total_decim {
-        return Vec::new();
+    fn taps1() -> &'static [f64] {
+        static TAPS1: OnceLock<Vec<f64>> = OnceLock::new();
+        TAPS1.get_or_init(|| Self::blackman_harris_lpf(Self::HALF1, Self::FC1_NORM))
     }
 
-    // Stage 1: mix & polyphase decimate 48 kHz -> 3.2 kHz (only computes outputs every 15 samples)
-    let n_mid = audio_48k.len() / DECIM1;
-    let inv_fs = 1.0 / FS_IN;
-    let w_step = -TAU * center_hz * inv_fs;
-    let osc_step = Complex64::new(w_step.cos(), w_step.sin());
-    let mut mid = Vec::with_capacity(n_mid);
-    for k in 0..n_mid {
-        let center = k * DECIM1;
-        let lo = center.saturating_sub(HALF1);
-        let hi = (center + HALF1).min(audio_48k.len() - 1);
-        let ph0 = w_step * (lo as f64);
-        let mut osc = Complex64::new(ph0.cos(), ph0.sin());
-        let mut acc = Complex64::new(0.0, 0.0);
-        for (j, &x) in audio_48k[lo..=hi].iter().enumerate() {
-            let tap = taps1[(lo + j) + HALF1 - center];
-            acc += osc * (2.0 * x * tap);
-            osc *= osc_step;
+    fn taps2() -> &'static [f64] {
+        static TAPS2: OnceLock<Vec<f64>> = OnceLock::new();
+        TAPS2.get_or_init(|| Self::blackman_harris_lpf(Self::HALF2, Self::FC2_NORM))
+    }
+
+    pub fn new(center_hz: f64) -> Self {
+        let w_step = -TAU * center_hz / Self::FS_IN;
+        let mut stage1_buf = VecDeque::with_capacity(Self::LEN1 + 4096);
+        stage1_buf.resize(Self::HALF1, Complex64::new(0.0, 0.0));
+        let mut stage2_buf = VecDeque::with_capacity(Self::LEN2 + 1024);
+        stage2_buf.resize(Self::HALF2, Complex64::new(0.0, 0.0));
+        Self {
+            center_hz,
+            osc_phase: Complex64::new(1.0, 0.0),
+            osc_step: Complex64::new(w_step.cos(), w_step.sin()),
+            stage1_buf,
+            stage1_phase: 0,
+            stage2_buf,
+            stage2_phase: 0,
+            renorm_counter: 0,
         }
-        mid.push(acc);
     }
 
-    // Stage 2: tight channel filter & decimate 3.2 kHz -> 800 Hz
-    let n_out = mid.len() / DECIM2;
-    let mut out = Vec::with_capacity(n_out);
-    for k in 0..n_out {
-        let center = k * DECIM2;
-        let lo = center.saturating_sub(HALF2);
-        let hi = (center + HALF2).min(mid.len() - 1);
-        let mut acc = Complex64::new(0.0, 0.0);
-        for (j, &s) in mid[lo..=hi].iter().enumerate() {
-            let tap = taps2[(lo + j) + HALF2 - center];
-            acc += s * tap;
-        }
-        out.push(acc);
+    pub fn center_hz(&self) -> f64 {
+        self.center_hz
     }
-    out
+
+    pub fn reset(&mut self, center_hz: f64) {
+        *self = Self::new(center_hz);
+    }
+
+    /// Push a contiguous slice of 48 kHz real USB audio and return newly produced 800 Hz complex samples.
+    pub fn push_chunk(&mut self, audio_48k: &[f64]) -> Vec<Complex64> {
+        let taps1 = Self::taps1();
+        let taps2 = Self::taps2();
+        let mut mid = Vec::with_capacity(audio_48k.len() / Self::DECIM1 + 2);
+
+        for &x in audio_48k {
+            self.stage1_buf.push_back(self.osc_phase * (2.0 * x));
+            self.osc_phase *= self.osc_step;
+            self.renorm_counter += 1;
+            if self.renorm_counter >= 16_384 {
+                self.renorm_counter = 0;
+                let n = self.osc_phase.norm();
+                if n > 0.0 && n.is_finite() {
+                    self.osc_phase /= n;
+                } else {
+                    self.osc_phase = Complex64::new(1.0, 0.0);
+                }
+            }
+            if self.stage1_buf.len() >= Self::LEN1 {
+                if self.stage1_phase == 0 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for (j, &t) in taps1.iter().enumerate() {
+                        acc += self.stage1_buf[j] * t;
+                    }
+                    mid.push(acc);
+                }
+                self.stage1_phase += 1;
+                if self.stage1_phase >= Self::DECIM1 {
+                    self.stage1_phase = 0;
+                }
+                self.stage1_buf.pop_front();
+            }
+        }
+
+        let mut out = Vec::with_capacity(mid.len() / Self::DECIM2 + 2);
+        for s in mid {
+            self.stage2_buf.push_back(s);
+            if self.stage2_buf.len() >= Self::LEN2 {
+                if self.stage2_phase == 0 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for (j, &t) in taps2.iter().enumerate() {
+                        acc += self.stage2_buf[j] * t;
+                    }
+                    out.push(acc);
+                }
+                self.stage2_phase += 1;
+                if self.stage2_phase >= Self::DECIM2 {
+                    self.stage2_phase = 0;
+                }
+                self.stage2_buf.pop_front();
+            }
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,7 +1928,7 @@ fn decode_osd(
             sum_abs_dep += a;
         }
     }
-    if sum_abs_dep <= 1e-9 {
+    if !sum_abs_dep.is_finite() || sum_abs_dep <= 1e-9 {
         return None;
     }
     let max_discrep = max_norm_discrepancy * sum_abs_dep;
@@ -2400,23 +2467,23 @@ fn decode_tier_pass(
         return Vec::new();
     }
 
-    // Frequency bin range for tone 0 (`[-search_bw/2, +search_bw/2 - 7*df]`)
+    let drift_max_hz = (cfg.max_drift_hz_per_min / 60.0) * tier.frame_duration_sec();
+    let max_drift_hb = (drift_max_hz / half_bin_hz).ceil() as isize;
+    let max_drift_hb = max_drift_hb.clamp(0, 10);
+
+    // Frequency bin range for tone 0 (`[-search_bw/2, +search_bw/2 - 7*df]`), reserving room
+    // for all 8 tones (+14 half-bins) plus max drift on both sides so indexing never panics.
     let f_min_hz = -0.5 * cfg.search_bw_hz;
     let f_max_hz = 0.5 * cfg.search_bw_hz;
     let bin_min = (f_min_hz / half_bin_hz).floor() as isize;
     let bin_max = ((f_max_hz - 7.0 * df) / half_bin_hz).ceil() as isize;
-    let max_valid_bin = (n_fft as isize / 2) - 16;
-    let bin_min = bin_min.max(-max_valid_bin);
+    let max_valid_bin = (n_fft as isize / 2) - 1 - 14 - max_drift_hb;
+    let min_valid_bin = -(n_fft as isize / 2) + 1 + max_drift_hb;
+    let bin_min = bin_min.max(min_valid_bin);
     let bin_max = bin_max.min(max_valid_bin);
     if bin_min > bin_max {
         return Vec::new();
     }
-
-    // Store normalized power spectrum only over the active frequency range `[bin_min - 8 ..= bin_max + 22]`
-    // so drift & 8 tones always stay in bounds.
-    let drift_max_hz = (cfg.max_drift_hz_per_min / 60.0) * tier.frame_duration_sec();
-    let max_drift_hb = (drift_max_hz / half_bin_hz).ceil() as isize;
-    let max_drift_hb = max_drift_hb.clamp(0, 10);
 
     let store_lo = (bin_min - max_drift_hb).max(-(n_fft as isize / 2) + 1);
     let store_hi = (bin_max + 14 + max_drift_hb).min((n_fft as isize / 2) - 1);
@@ -2639,7 +2706,7 @@ fn decode_tier_pass(
         if best_nc < 0.30 && best_coh < 0.60 {
             continue;
         }
-        if best_s0 < 0.0 {
+        if !best_s0.is_finite() || best_s0 < 0.0 {
             continue;
         }
         let s_base = best_s0.round() as usize;
@@ -3064,5 +3131,53 @@ mod tests {
                 "drift={drift_hm} Hz/min not excised: p_in={p_in:.1}, p_out={p_out:.1}"
             );
         }
+    }
+
+    #[test]
+    fn text6_alphabet_has_64_unique_chars() {
+        let mut seen = [false; 256];
+        for (i, &b) in TEXT6_ALPHABET.iter().enumerate() {
+            assert!(!seen[b as usize], "duplicate byte 0x{b:02X} ('{}') at index {i}", b as char);
+            seen[b as usize] = true;
+        }
+        assert_eq!(TEXT6_ALPHABET[43], b':');
+        assert_eq!(TEXT6_ALPHABET[57], b'^');
+    }
+
+    #[test]
+    fn streaming_decimator_matches_single_shot_for_fractional_center_hz() {
+        let n = 48_000 * 3;
+        let center_hz = 2600.5_f64;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / 48_000.0;
+                (TAU * 2612.3 * t).cos() * 0.5 + (TAU * 2470.0 * t).cos() * 0.4
+            })
+            .collect();
+        let single = decimate_audio_to_ohfd_baseband(&sig, center_hz);
+        let mut decim = OhfdStreamingDecimator::new(center_hz);
+        let mut streamed = Vec::new();
+        for chunk in sig.chunks(48_000) {
+            streamed.extend(decim.push_chunk(chunk));
+        }
+        assert_eq!(single.len(), streamed.len());
+        let max_err = single
+            .iter()
+            .zip(streamed.iter())
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-10, "streaming decimator diverged: max_err={max_err:e}");
+    }
+
+    #[test]
+    fn decode_tier_pass_wide_search_bw_and_high_drift_does_not_panic() {
+        let bb = vec![Complex64::new(0.0, 0.0); OhfdTier::Ohfd30.frame_samples_800hz() + 1600];
+        let cfg = OhfdRxConfig {
+            search_bw_hz: 800.0,
+            max_drift_hz_per_min: 10.0,
+            tiers: vec![OhfdTier::Ohfd30],
+            ..Default::default()
+        };
+        let _ = decode_ohfd_baseband(&bb, &cfg);
     }
 }

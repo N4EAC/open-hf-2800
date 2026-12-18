@@ -330,8 +330,31 @@ pub fn write_diagnostics_bundle(
             }
         }
         // Always include the newest OHFD decode JSONL files even if session logs filled MAX_JSONL_LOGS.
+        // Filter by `ohfd_decodes_` prefix BEFORE truncating to 2 so >10 newer session logs never crowd them out.
+        let mut ohfd_candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(log_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let is_ohfd = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("ohfd_decodes_") && n.ends_with(".jsonl"));
+                if !is_ohfd {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > 5_000_000 {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                ohfd_candidates.push((mtime, p));
+            }
+        }
+        ohfd_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut ohfd_logs_added = 0usize;
-        for log_p in newest_files(log_dir, "jsonl", 10, Some(5_000_000)) {
+        for (_, log_p) in ohfd_candidates {
             if ohfd_logs_added >= 2 {
                 break;
             }
@@ -339,7 +362,7 @@ pub fn write_diagnostics_bundle(
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if !fname.starts_with("ohfd_decodes_") || !added_logs.insert(fname.clone()) {
+            if !added_logs.insert(fname.clone()) {
                 continue;
             }
             if let Ok(bytes) = fs::read(&log_p) {
@@ -615,6 +638,16 @@ mod tests {
             "{\"mode\":\"OHFD30\",\"full_callsign\":\"NT7S-7\"}\n",
         )
         .unwrap();
+        // Add 12 newer session logs so ohfd_decodes_*.jsonl falls past the top-10 cutoff
+        // if the prefix filter ran too late.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for i in 0..12 {
+            fs::write(
+                log_dir.join(format!("session_{i:02}.jsonl")),
+                "{\"ev\":\"noop\"}\n",
+            )
+            .unwrap();
+        }
         fs::write(dbg_dir.join("ohfd_window_800hz_test.cf32"), vec![0u8; 64]).unwrap();
         fs::write(
             dbg_dir.join("ohfd_window_800hz_test.json"),

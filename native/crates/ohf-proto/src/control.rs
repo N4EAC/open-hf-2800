@@ -345,7 +345,7 @@ fn default_carrier_hz() -> f32 {
     1500.0
 }
 fn default_ohfd_tier() -> String {
-    "OHFD60".to_owned()
+    "OHFD30".to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

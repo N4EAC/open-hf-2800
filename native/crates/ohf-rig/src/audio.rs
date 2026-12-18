@@ -1974,10 +1974,20 @@ impl SoundcardRigBackend {
     /// Transmit a long constant-envelope deep-SNR beacon (`OHFD30`/`OHFD60`/`OHFD120`),
     /// temporarily extending the [`PttWatchdog`] TOT to `duration + 5 s` (max `125 s`) via an
     /// RAII guard so the safety watchdog always remains active and restores automatically.
-    pub fn transmit_long_beacon(&self, usb_audio: &[f64]) {
+    /// Returns `true` if this call actually keyed PTT, or `false` if skipped (busy/aborted/held).
+    pub fn transmit_long_beacon(&self, usb_audio: &[f64]) -> bool {
+        if usb_audio.is_empty()
+            || self.tx_active.load(Ordering::SeqCst)
+            || self.tx_inhibit.load(Ordering::SeqCst)
+            || self.tx_stopped.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let dur_sec = (usb_audio.len() as f64) / (AUDIO_FS_HZ as f64);
         let _guard = self.ptt.with_extended_timeout(dur_sec + 5.0);
         self.transmit(&[], usb_audio);
+        self.last_tx_keyed.load(Ordering::SeqCst)
     }
 }
 
@@ -2006,7 +2016,14 @@ impl L2RigBackend for SoundcardRigBackend {
     fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
         {
             let _g = self.tx_lock.lock().unwrap();
-            self.tx_active.store(true, Ordering::SeqCst);
+            if self
+                .tx_active
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                // Refuse overlapping TX rather than clobbering `tx_out` or unkeying an active TX.
+                return;
+            }
             if self.tx_stopped.load(Ordering::SeqCst) {
                 self.tx_abort.store(true, Ordering::SeqCst);
                 self.last_tx_aborted.store(true, Ordering::SeqCst);

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use num_complex::Complex64;
 use ohf_l2::FieldTrialLogger;
 use ohf_phy::{
-    decimate_audio_to_ohfd_baseband, decode_ohfd_baseband, encode_ohfd_symbols,
-    modulate_ohfd_audio, pack_ohfd_frame, OhfdDecodeResult, OhfdDecoderStage, OhfdFrame,
-    OhfdPayload, OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ,
+    decode_ohfd_baseband, encode_ohfd_symbols, modulate_ohfd_audio, pack_ohfd_frame,
+    OhfdDecodeResult, OhfdDecoderStage, OhfdFrame, OhfdPayload, OhfdRxConfig,
+    OhfdStreamingDecimator, OhfdTier, OHFD_BASEBAND_FS_HZ,
 };
 use ohf_proto::{dbfs_to_u8, ServerEvent};
 use serde_json::{json, Map, Value};
@@ -139,8 +139,8 @@ fn utc_day_string() -> String {
 }
 
 fn utc_stamp_compact() -> String {
-    let (y, mo, d, hh, mm, ss, _, _) = now_utc_parts();
-    format!("{y:04}{mo:02}{d:02}_{hh:02}{mm:02}{ss:02}Z")
+    let (y, mo, d, hh, mm, ss, ms, _) = now_utc_parts();
+    format!("{y:04}{mo:02}{d:02}_{hh:02}{mm:02}{ss:02}_{ms:03}Z")
 }
 
 /// Convert a typed [`OhfdPayload`] into a self-describing JSON object for IPC & JSONL logs.
@@ -303,7 +303,10 @@ pub fn ohfd_payload_from_json(schema: u8, v: &Value) -> Result<OhfdPayload, Stri
         }),
         7 => {
             let bits38 = if let Some(s) = v.get("bits38_hex").and_then(Value::as_str) {
-                let stripped = s.trim_start_matches("0x").trim_start_matches("0X");
+                let stripped = s
+                    .strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s);
                 u64::from_str_radix(stripped, 16)
                     .map_err(|e| format!("invalid bits38_hex: {e}"))?
             } else {
@@ -371,12 +374,14 @@ pub type OhfdEventSink = Arc<dyn Fn(ServerEvent) + Send + Sync>;
 pub struct OhfdService {
     shared: Arc<Mutex<SharedState>>,
     tx_audio: mpsc::SyncSender<Vec<f64>>,
+    enabled_flag: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     rx_count: Arc<AtomicU64>,
     tx_count: Arc<AtomicU64>,
     rx_drops: Arc<AtomicU64>,
     log_dir: PathBuf,
     worker: Mutex<Option<JoinHandle<()>>>,
+    tx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl OhfdService {
@@ -393,7 +398,7 @@ impl OhfdService {
         logger: Option<Arc<FieldTrialLogger>>,
     ) -> std::io::Result<Self> {
         let log_dir = log_dir.as_ref().to_path_buf();
-        let center_clamped = center_hz.clamp(400.0, 3_400.0);
+        let center_clamped = center_hz.clamp(400.0, 3_200.0);
         let shared = Arc::new(Mutex::new(SharedState {
             enabled,
             center_hz: center_clamped,
@@ -406,6 +411,7 @@ impl OhfdService {
             tx_seq: 0,
         }));
         let (tx_audio, rx_audio) = mpsc::sync_channel::<Vec<f64>>(RX_QUEUE_CAP);
+        let enabled_flag = Arc::new(AtomicBool::new(enabled));
         let closed = Arc::new(AtomicBool::new(false));
         let rx_count = Arc::new(AtomicU64::new(0));
         let tx_count = Arc::new(AtomicU64::new(0));
@@ -421,6 +427,7 @@ impl OhfdService {
             .spawn(move || {
                 let mut ring: VecDeque<Complex64> = VecDeque::with_capacity(RING_CAP_SAMPLES);
                 let mut audio_accum: Vec<f64> = Vec::with_capacity(48_000 * 2);
+                let mut decim = OhfdStreamingDecimator::new(center_clamped);
                 let mut last_scan = Instant::now();
                 let mut dedup: HashMap<(String, u8, String, i32), Instant> = HashMap::new();
                 let mut last_center = center_clamped;
@@ -439,19 +446,21 @@ impl OhfdService {
                     if !en {
                         audio_accum.clear();
                         ring.clear();
+                        decim.reset(cur_center);
                         continue;
                     }
                     if (cur_center - last_center).abs() > 0.5 {
                         audio_accum.clear();
                         ring.clear();
+                        decim.reset(cur_center);
                         last_center = cur_center;
                     }
 
                     audio_accum.extend_from_slice(&blk);
-                    // Decimate in ~1 s chunks so the 2-stage FIR amortizes cleanly
+                    // Feed stateful streaming decimator in ~1 s chunks (persistent NCO + FIR delay lines).
                     if audio_accum.len() >= 48_000 {
                         let chunk: Vec<f64> = audio_accum.drain(..48_000).collect();
-                        let bb = decimate_audio_to_ohfd_baseband(&chunk, cur_center);
+                        let bb = decim.push_chunk(&chunk);
                         if ring.len() + bb.len() > RING_CAP_SAMPLES {
                             let drop_n = (ring.len() + bb.len()) - RING_CAP_SAMPLES;
                             ring.drain(..drop_n.min(ring.len()));
@@ -597,19 +606,25 @@ impl OhfdService {
         Ok(Self {
             shared,
             tx_audio,
+            enabled_flag,
             closed,
             rx_count,
             tx_count,
             rx_drops,
             log_dir,
             worker: Mutex::new(Some(worker)),
+            tx_thread: Mutex::new(None),
         })
     }
 
     /// Non-blocking audio tap called from the real-time soundcard callback.
+    /// Returns immediately without allocating when OHFD RX is disabled or closed.
     #[inline]
     pub fn push_audio(&self, samples: &[f64], is_tx: bool) {
-        if is_tx || self.closed.load(Ordering::Relaxed) {
+        if is_tx
+            || self.closed.load(Ordering::Relaxed)
+            || !self.enabled_flag.load(Ordering::Relaxed)
+        {
             return;
         }
         if self.tx_audio.try_send(samples.to_vec()).is_err() {
@@ -620,16 +635,25 @@ impl OhfdService {
     pub fn set_config(&self, enabled: Option<bool>, center_hz: Option<f32>, save_captures: Option<bool>) {
         let mut st = self.shared.lock().unwrap();
         if let Some(e) = enabled {
+            if !e && st.enabled {
+                st.ring_snapshot.clear();
+            }
             st.enabled = e;
+            self.enabled_flag.store(e, Ordering::Relaxed);
         }
         if let Some(hz) = center_hz {
             if hz.is_finite() {
-                st.center_hz = (hz as f64).clamp(400.0, 3_400.0);
+                let clamped = (hz as f64).clamp(400.0, 3_200.0);
+                if (clamped - st.center_hz).abs() > 0.5 {
+                    st.ring_snapshot.clear();
+                }
+                st.center_hz = clamped;
             }
         }
         if let Some(sc) = save_captures {
             st.save_captures = sc;
         }
+        st.last_error = None;
     }
 
     pub fn center_hz(&self) -> f64 {
@@ -645,10 +669,28 @@ impl OhfdService {
 
     pub fn record_tx(&self) {
         self.tx_count.fetch_add(1, Ordering::Relaxed);
+        self.shared.lock().unwrap().last_error = None;
     }
 
     pub fn record_error(&self, err: String) {
         self.shared.lock().unwrap().last_error = Some(err);
+    }
+
+    pub fn set_tx_thread(&self, handle: JoinHandle<()>) {
+        let prev = self.tx_thread.lock().unwrap().replace(handle);
+        if let Some(h) = prev {
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    pub fn is_tx_running(&self) -> bool {
+        self.tx_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
     }
 
     pub fn status(&self) -> OhfdStatusSnapshot {
@@ -730,7 +772,11 @@ impl OhfdService {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.enabled_flag.store(false, Ordering::SeqCst);
         if let Some(h) = self.worker.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tx_thread.lock().unwrap().take() {
             let _ = h.join();
         }
     }
@@ -871,6 +917,7 @@ mod tests {
             assert_eq!(decoded, p, "schema {schema} mismatch");
         }
         assert!(ohfd_payload_from_json(9, &json!({})).is_err());
+        assert!(ohfd_payload_from_json(7, &json!({"bits38_hex": "0x0X123"})).is_err());
     }
 
     #[test]

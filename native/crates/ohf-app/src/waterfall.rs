@@ -293,6 +293,7 @@ impl OhfdWaterfallStore {
             self.accum_bins = vec![0u8; self.n_bins];
             self.accum_count = 0;
             self.write_row = 0;
+            self.total_rows = 0;
             self.tags.clear();
         }
         self.row_sec = row_sec.clamp(0.1, 10.0);
@@ -492,10 +493,11 @@ mod tests {
         assert_eq!(newest[4], dbfs_to_u8(-60.0));
         assert_eq!(newest[10], dbfs_to_u8(-55.0));
         assert_eq!(wf.effective_row_sec(), 2.0);
-        // Center shift resets history cleanly.
+        // Center shift resets history and total_rows cleanly.
         wf.push_tag(2590.0, 25.0, "NT7S".into());
         wf.push_row(2400.0, 200.0, 1.0, &r1);
         assert!(wf.tags.is_empty());
+        assert_eq!(wf.total_rows, 0);
         assert_eq!(wf.center_hz, 2400.0);
     }
 }

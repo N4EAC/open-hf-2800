@@ -1338,10 +1338,17 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
             wf.effective_row_sec()
         )),
     ]);
-    let help_line = Line::from(Span::styled(
-        "[b] TX Beacon  [t] Tier  [e] RX On/Off  [v] Scroll 1s/2s  [d] Dump IQ  [c] Clear  |  /ohfd tx [tier] [text]",
-        Style::default().fg(Color::DarkGray),
-    ));
+    let help_line = if let Some(err) = ls.and_then(|l| l.ohfd_last_error.as_deref()) {
+        Line::from(Span::styled(
+            format!("ERR: {err}"),
+            Style::default().fg(Color::LightRed),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "[b]x2 TX Beacon  [t] Tier  [e] RX On/Off  [v] Scroll 1s/2s  [d] Dump IQ  [c] Clear  |  /ohfd tx [tier] [text]",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
     let ctrl_box = Paragraph::new(vec![ctrl_line, help_line]).block(
         Block::default()
             .borders(Borders::ALL)

@@ -4033,15 +4033,18 @@ impl AppController {
         center_hz: Option<f32>,
         save_captures: Option<bool>,
     ) {
+        let valid_center = match center_hz {
+            Some(f) if f.is_finite() && (400.0..=3_200.0).contains(&f) => Some(f),
+            Some(_) => return,
+            None => None,
+        };
         {
             let mut st = self.state.lock().unwrap();
             if let Some(e) = enabled {
                 st.config.ohfd_enabled = e;
             }
-            if let Some(f) = center_hz {
-                if f.is_finite() && (400.0..=3_200.0).contains(&f) {
-                    st.config.ohfd_center_hz = f;
-                }
+            if let Some(f) = valid_center {
+                st.config.ohfd_center_hz = f;
             }
         }
         if self.conn.lock().unwrap().is_none() {
@@ -4049,7 +4052,7 @@ impl AppController {
         }
         self.send_cmd_async(ControlCmd::SetOhfdConfig {
             enabled,
-            center_hz,
+            center_hz: valid_center,
             save_captures,
         });
     }
@@ -4112,7 +4115,7 @@ impl AppController {
             (
                 st.config.callsign.trim().to_ascii_uppercase(),
                 st.config.grid.trim().to_ascii_uppercase(),
-                st.config.pwr_dbm as i8,
+                st.config.pwr_dbm.min(60) as i8,
             )
         };
         if callsign.is_empty() || callsign == "N0CALL" {
