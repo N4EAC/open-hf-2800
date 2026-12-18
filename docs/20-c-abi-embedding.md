@@ -35,15 +35,15 @@ Start at the highest tier that fits your architecture — you do not need to cal
 
 Every [GitHub Release](https://github.com/NT7S/open-hf-2800/releases) publishes four ready-to-link SDK archives (verified in CI with dynamic + static C99 smoke binaries and C++17 `-Wall -Wextra -Werror` header checks):
 
-- `open-hf-2800-<version>-sdk-linux-x86_64.tar.gz`
-- `open-hf-2800-<version>-sdk-linux-arm64.tar.gz` (Raspberry Pi 4/5 & ARM64 Linux)
-- `open-hf-2800-<version>-sdk-macos-arm64.tar.gz` (Apple Silicon, ad-hoc signed `@rpath/libohf.dylib`)
-- `open-hf-2800-<version>-sdk-windows-x64.zip` (`ohf.dll`, `ohf.dll.lib`, static `/MT` `ohf.lib`)
+- `open-hf-2800-<version>-linux-x86_64-sdk.tar.gz`
+- `open-hf-2800-<version>-linux-arm64-sdk.tar.gz` (Raspberry Pi 4/5 & ARM64 Linux)
+- `open-hf-2800-<version>-macos-arm64-sdk.tar.gz` (Apple Silicon, ad-hoc signed `@rpath/libohf.dylib`)
+- `open-hf-2800-<version>-windows-x64-sdk.zip` (`ohf.dll`, `ohf.dll.lib`, static `/MT` `ohf.lib`)
 
 Archive layout:
 
 ```text
-open-hf-2800-<version>-sdk-<target>/
+open-hf-2800-<version>-<target>-sdk/
 ├── BUILD-VERSION.txt
 ├── LICENSE
 ├── README.md                  # Target-specific compile/link commands with exact static-link libs
@@ -117,7 +117,7 @@ c_smoke_static.exe
 
 ### CMake Drop-In (`CMakeLists.txt`)
 
-Works across Linux, macOS, and Windows by pointing `-DOHF_SDK_DIR=/path/to/open-hf-2800-...-sdk-...`:
+Works across Linux, macOS, and Windows by pointing `-DOHF_SDK_DIR=/path/to/open-hf-2800-...-<target>-sdk`:
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)

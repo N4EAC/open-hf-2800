@@ -26,7 +26,7 @@ Download the latest release from the **[Releases page](https://github.com/NT7S/o
 | **Per-User Installer** *(Recommended)* | `open-hf-2800-<version>-windows-x64-setup.exe` | Most operators. Installs into `%LOCALAPPDATA%\Programs\open-hf-2800` with **no Administrator rights required**, adds Start Menu shortcuts, and registers a standard Windows uninstaller. |
 | **Portable ZIP** | `open-hf-2800-<version>-windows-x64-portable.zip` | Field laptops, USB sticks, or operators who prefer no installer. Extract anywhere and run `ohf-gui.exe`. |
 
-*(Developers embedding the modem core in third-party C/C++ apps can also download `open-hf-2800-<version>-sdk-windows-x64.zip` — see [docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md).)*
+*(Developers embedding the modem core in third-party C/C++ apps can also download `open-hf-2800-<version>-windows-x64-sdk.zip` — see [docs/20-c-abi-embedding.md](docs/20-c-abi-embedding.md).)*
 
 ### Windows SmartScreen Warning (Unsigned Open-Source Build)
 

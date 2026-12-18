@@ -20,7 +20,13 @@ for sub in ("windows", "linux", "arch", "sdk"):
         sys.path.insert(0, p)
 
 from build_arch import arch_pkgver, create_source_tarball, render_pkgbuild_for_local_tarball  # noqa: E402
-from build_sdk import archive_sdk, msvc_link_split, parse_native_static_libs, pc_libs_private  # noqa: E402
+from build_sdk import (  # noqa: E402
+    archive_sdk,
+    msvc_link_split,
+    parse_native_static_libs,
+    pc_libs_private,
+    sdk_archive_stem,
+)
 import build_linux  # noqa: E402
 from build_linux import (  # noqa: E402
     appimage_filename,
@@ -451,6 +457,33 @@ class SdkHelperTests(unittest.TestCase):
             "-lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization",
         )
 
+    def test_sdk_archive_names_never_match_runtime_asset_suffixes_issue_84(self) -> None:
+        # Suffixes the in-app updater (ohf-app `ReleaseInfo::asset_for`) and simple station update
+        # helpers use to pick the runtime package from a GitHub Release.
+        runtime_suffixes = [
+            "-linux-x86_64.tar.gz",
+            "-linux-arm64.tar.gz",
+            "-macos-arm64.tar.gz",
+            "-macos-x86_64.tar.gz",
+            "-linux-x86_64.deb",
+            "-linux-arm64.deb",
+            "-windows-x64-setup.exe",
+            "-windows-x64-portable.zip",
+            "-windows-x64.zip",
+        ]
+        for version in ("0.5.4", "0.5.4-beta.2"):
+            for target in ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x64"):
+                ext = ".zip" if target.startswith("windows") else ".tar.gz"
+                stem = sdk_archive_stem(version, target)
+                name = f"{stem}{ext}"
+                with self.subTest(name=name):
+                    self.assertEqual(stem, f"open-hf-2800-{version}-{target}-sdk")
+                    self.assertTrue(name.endswith(f"-sdk{ext}"), name)
+                    for suffix in runtime_suffixes:
+                        self.assertFalse(name.lower().endswith(suffix), f"{name} matches {suffix}")
+                    # The runtime archive for the same target must still be told apart.
+                    self.assertFalse(name.endswith(f"-{target}{ext}"), name)
+
     def test_archive_sdk_zip_handles_pre_1980_crate_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -461,10 +494,10 @@ class SdkHelperTests(unittest.TestCase):
             # crates.io epoch-era timestamp (1973-11-29)
             os.utime(lic, (123456789, 123456789))
             out_dir = root / "out"
-            zpath = archive_sdk(stage, out_dir, "open-hf-2800-0.5.4-sdk-windows-x64", is_zip=True)
+            zpath = archive_sdk(stage, out_dir, "open-hf-2800-0.5.4-windows-x64-sdk", is_zip=True)
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = zf.namelist()
-            self.assertEqual(names, ["open-hf-2800-0.5.4-sdk-windows-x64/licenses/rust/LICENSE-MIT"])
+            self.assertEqual(names, ["open-hf-2800-0.5.4-windows-x64-sdk/licenses/rust/LICENSE-MIT"])
 
 
 if __name__ == "__main__":

@@ -141,7 +141,7 @@ jobs:
           path: |
             dist/windows/release/open-hf-2800-*-windows-x64-setup.exe
             dist/windows/release/open-hf-2800-*-windows-x64-portable.zip
-            dist/windows/release/open-hf-2800-*-sdk-windows-x64.zip
+            dist/windows/release/open-hf-2800-*-windows-x64-sdk.zip
             dist/windows/release/SHA256SUMS-windows-x64.txt
           if-no-files-found: error
 
@@ -324,7 +324,7 @@ jobs:
             dist/linux/release/open-hf-2800-*-linux-x86_64.tar.gz
             dist/linux/release/open-hf-2800-*-linux-x86_64.deb
             dist/linux/release/Open-HF-2800-*-x86_64.AppImage
-            dist/linux/release/open-hf-2800-*-sdk-linux-x86_64.tar.gz
+            dist/linux/release/open-hf-2800-*-linux-x86_64-sdk.tar.gz
             dist/linux/release/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
 
@@ -548,7 +548,7 @@ jobs:
           path: |
             dist/linux/release/open-hf-2800-*-linux-arm64.tar.gz
             dist/linux/release/open-hf-2800-*-linux-arm64.deb
-            dist/linux/release/open-hf-2800-*-sdk-linux-arm64.tar.gz
+            dist/linux/release/open-hf-2800-*-linux-arm64-sdk.tar.gz
             dist/linux/release/SHA256SUMS-linux-arm64.txt
           if-no-files-found: error
 
@@ -622,7 +622,7 @@ jobs:
           path: |
             dist/macos/release/open-hf-2800-*-macos-arm64.dmg
             dist/macos/release/open-hf-2800-*-macos-arm64.tar.gz
-            dist/macos/release/open-hf-2800-*-sdk-macos-arm64.tar.gz
+            dist/macos/release/open-hf-2800-*-macos-arm64-sdk.tar.gz
             dist/macos/release/SHA256SUMS-macos-arm64.txt
           if-no-files-found: error
 
@@ -689,7 +689,7 @@ jobs:
           | **Linux x86_64 (Arch / Omarchy)** | \`open-hf-2800-*.pkg.tar.zst\` | Includes \`ohf-gui\`, \`ohf-tui\`, and \`ohf-modemd\`. Install directly with \`sudo pacman -U open-hf-2800-*.pkg.tar.zst\` (or build from \`packaging/arch/PKGBUILD\`). |
           | **Linux ARM64 (Raspberry Pi 4/5)** | \`open-hf-2800-${VER}-linux-arm64.deb\`<br>\`open-hf-2800-${VER}-linux-arm64.tar.gz\` | Native ARM64 build for desktop, SSH \`ohf-tui\`, or headless \`systemd\` operation. |
           | **macOS Apple Silicon (ARM64)** | \`open-hf-2800-${VER}-macos-arm64.dmg\`<br>\`open-hf-2800-${VER}-macos-arm64.tar.gz\` | Ad-hoc signed \`open-hf-2800.app\` bundle with sibling \`ohf-tui\` and \`ohf-modemd\`. |
-          | **C ABI SDK (\`libohf\` + \`ohf.h\`)** | \`open-hf-2800-${VER}-sdk-windows-x64.zip\`<br>\`open-hf-2800-${VER}-sdk-linux-x86_64.tar.gz\`<br>\`open-hf-2800-${VER}-sdk-linux-arm64.tar.gz\`<br>\`open-hf-2800-${VER}-sdk-macos-arm64.tar.gz\` | Shared & static \`libohf\`, \`include/ohf.h\`, \`ohf.pc\`, and C99 example for third-party embedding (PHY + Detector/BUSY + full L2 ARQ engine). |
+          | **C ABI SDK (\`libohf\` + \`ohf.h\`)** | \`open-hf-2800-${VER}-windows-x64-sdk.zip\`<br>\`open-hf-2800-${VER}-linux-x86_64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-linux-arm64-sdk.tar.gz\`<br>\`open-hf-2800-${VER}-macos-arm64-sdk.tar.gz\` | Shared & static \`libohf\`, \`include/ohf.h\`, \`ohf.pc\`, and C99 example for third-party embedding (PHY + Detector/BUSY + full L2 ARQ engine). |
 
           ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
           \`\`\`text

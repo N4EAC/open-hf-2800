@@ -756,6 +756,11 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
   The struct sizes are checked for equality.
 - Any `L2RigBackend` hook that the soundcard backend overrides for real-radio behaviour (timing,
   abort, slots) must be considered for `FfiRigBackend` too.
+- SDK archives are named by `build_sdk.sdk_archive_stem()` with `-sdk` **last**
+  (`open-hf-2800-<ver>-<target>-sdk.tar.gz`). No release asset other than the runtime package may
+  end in a runtime suffix (`-linux-<arch>.tar.gz`, `-macos-<arch>.tar.gz`, ...), because station
+  update helpers pick by suffix (issue #84). Test:
+  `test_sdk_archive_names_never_match_runtime_asset_suffixes_issue_84`.
 
 ## Ground rules that apply to all of the above
 
