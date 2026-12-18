@@ -699,6 +699,21 @@ pub struct LinkStatus {
     /// Active durable `OHFD` JSONL decode log path, when logging is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ohfd_log_path: Option<String>,
+    /// Whether the `ohf-igate` reporting fan-out worker is active (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igate_active: Option<bool>,
+    /// Total APRS-IS packets uploaded by `ohf-igate` since daemon startup.
+    #[serde(default)]
+    pub igate_aprs_sent: u64,
+    /// Total SondeHub Amateur telemetry uploads since daemon startup.
+    #[serde(default)]
+    pub igate_sondehub_sent: u64,
+    /// Total `OHFD` spots forwarded to PSKReporter since daemon startup.
+    #[serde(default)]
+    pub igate_psk_forwarded: u64,
+    /// Most recent `ohf-igate` error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igate_last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

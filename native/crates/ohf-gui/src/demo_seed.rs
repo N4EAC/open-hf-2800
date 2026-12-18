@@ -171,6 +171,11 @@ pub fn seed_demo_state(st: &mut AppState) {
         ohfd_last_scan_ms: Some(12.0),
         ohfd_last_error: None,
         ohfd_log_path: None,
+        igate_active: Some(false),
+        igate_aprs_sent: 0,
+        igate_sondehub_sent: 0,
+        igate_psk_forwarded: 0,
+        igate_last_error: None,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

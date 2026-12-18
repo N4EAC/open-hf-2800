@@ -91,6 +91,7 @@ pub fn show_deep_snr_tab(
         colormap,
         peak_hold,
         records,
+        igate_snap,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -126,6 +127,15 @@ pub fn show_deep_snr_tab(
             st.config.colormap,
             st.config.peak_hold,
             recs,
+            ls.map(|l| {
+                (
+                    l.igate_active.unwrap_or(false),
+                    l.igate_aprs_sent,
+                    l.igate_sondehub_sent,
+                    l.igate_psk_forwarded,
+                    l.igate_last_error.clone(),
+                )
+            }),
         )
     };
 
@@ -211,6 +221,25 @@ pub fn show_deep_snr_tab(
                 .size(10.5)
                 .color(Color32::from_rgb(245, 180, 100)),
         );
+    }
+    if let Some((true, aprs_n, sh_n, psk_n, ig_err)) = igate_snap {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "iGate ON · APRS {aprs_n} · SondeHub {sh_n} · PSK {psk_n}"
+                ))
+                .monospace()
+                .size(10.0)
+                .color(Color32::from_rgb(130, 225, 155)),
+            );
+            if let Some(err) = ig_err {
+                ui.label(
+                    RichText::new(format!("({err})"))
+                        .size(10.0)
+                        .color(Color32::from_rgb(245, 180, 100)),
+                );
+            }
+        });
     }
 
     // 2. Zoomed Slow-Scroll OHFD Waterfall & Fine Spectrum Scope

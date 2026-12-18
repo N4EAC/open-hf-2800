@@ -574,6 +574,69 @@ pub fn execute_input_line(
             }
         }
 
+        "/igate" => {
+            let sub = rest.first().copied().unwrap_or("").to_ascii_lowercase();
+            match sub.as_str() {
+                "" | "status" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let (active, aprs_n, sh_n, psk_n, err) = st
+                        .link_status
+                        .as_ref()
+                        .map(|ls| {
+                            (
+                                ls.igate_active.unwrap_or(false),
+                                ls.igate_aprs_sent,
+                                ls.igate_sondehub_sent,
+                                ls.igate_psk_forwarded,
+                                ls.igate_last_error.clone(),
+                            )
+                        })
+                        .unwrap_or((false, 0, 0, 0, None));
+                    let pass_txt = if ohf_app::config::aprs_passcode_env_set() {
+                        "set"
+                    } else {
+                        "unset"
+                    };
+                    let mut msg = format!(
+                        "iGate {} | APRS {} ({aprs_n}) SH {} ({sh_n}) PSK-OHFD {} ({psk_n}) | OHF_APRS_PASSCODE={pass_txt}",
+                        if active { "ON" } else { "OFF" },
+                        if st.config.aprs_igate_enabled { "on" } else { "off" },
+                        if st.config.sondehub_enabled { "on" } else { "off" },
+                        if st.config.pskreporter_ohfd_enabled { "on" } else { "off" },
+                    );
+                    if let Some(e) = err {
+                        msg.push_str(&format!(" | err: {e}"));
+                    }
+                    CommandOutcome::Notice(msg)
+                }
+                "aprs" | "sondehub" | "psk" => {
+                    let mut st = ctrl.state.lock().unwrap();
+                    let cur = match sub.as_str() {
+                        "aprs" => st.config.aprs_igate_enabled,
+                        "sondehub" => st.config.sondehub_enabled,
+                        _ => st.config.pskreporter_ohfd_enabled,
+                    };
+                    let next = match parse_on_off(rest.get(1).copied(), cur) {
+                        Ok(v) => v,
+                        Err(e) => return CommandOutcome::Error(e),
+                    };
+                    match sub.as_str() {
+                        "aprs" => st.config.aprs_igate_enabled = next,
+                        "sondehub" => st.config.sondehub_enabled = next,
+                        _ => st.config.pskreporter_ohfd_enabled = next,
+                    }
+                    drop(st);
+                    CommandOutcome::Notice(format!(
+                        "iGate {sub} set to {} — Save & Reconnect in Setup (5) to apply.",
+                        if next { "ON" } else { "OFF" }
+                    ))
+                }
+                _ => CommandOutcome::Error(
+                    "Usage: /igate [status|aprs on|off|sondehub on|off|psk on|off]".into(),
+                ),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {

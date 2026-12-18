@@ -46,6 +46,7 @@ struct ApiInner {
     pskreporter_active: AtomicBool,
     ohfd: Mutex<Option<Arc<crate::ohfd::OhfdService>>>,
     ohfd_tx_fn: Mutex<Option<OhfdTxFn>>,
+    igate: Mutex<Option<Arc<ohf_igate::OhfIgate>>>,
 }
 
 impl ApiInner {
@@ -60,6 +61,16 @@ impl ApiInner {
             st.ohfd_last_scan_ms = snap.last_scan_ms;
             st.ohfd_last_error = snap.last_error;
             st.ohfd_log_path = snap.log_path;
+        }
+        if let Some(ref ig) = *self.igate.lock().unwrap() {
+            let snap = ig.stats();
+            st.igate_active = Some(true);
+            st.igate_aprs_sent = snap.aprs_sent;
+            st.igate_sondehub_sent = snap.sondehub_sent;
+            st.igate_psk_forwarded = snap.psk_forwarded;
+            st.igate_last_error = snap.last_error;
+        } else {
+            st.igate_active = Some(false);
         }
         st
     }
@@ -1485,6 +1496,7 @@ impl L2ApiServer {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1778,6 +1790,10 @@ impl L2ApiServer {
         *self.inner.ohfd_tx_fn.lock().unwrap() = Some(tx_fn);
     }
 
+    pub fn set_igate(&self, ig: Arc<ohf_igate::OhfIgate>) {
+        *self.inner.igate.lock().unwrap() = Some(ig);
+    }
+
     pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
         if let Ok(v) = serde_json::to_value(evt) {
             self.inner.broadcast(&v);
@@ -1964,6 +1980,7 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
         };
         (api, engine)
     }
@@ -2324,6 +2341,7 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(

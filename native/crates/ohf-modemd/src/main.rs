@@ -1510,6 +1510,7 @@ fn main() -> ExitCode {
         ohf_igate::OhfIgate::start(ig_cfg, psk_fwd, ig_sink).map(Arc::new)
     };
     if let Some(ref ig) = igate {
+        api.set_igate(Arc::clone(ig));
         *igate_slot.lock().unwrap() = Some(Arc::clone(ig));
         let ig_dg = Arc::clone(ig);
         engine.update_callbacks(|cbs| {

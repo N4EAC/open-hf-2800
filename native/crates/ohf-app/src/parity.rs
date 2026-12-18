@@ -32,6 +32,7 @@ pub enum UiFeature {
     CoordinatedCatQsy,
     PskReporterSpotting,
     DeepSnrOhfd,
+    IgateFanout,
 }
 
 impl UiFeature {
@@ -60,6 +61,7 @@ impl UiFeature {
         Self::CoordinatedCatQsy,
         Self::PskReporterSpotting,
         Self::DeepSnrOhfd,
+        Self::IgateFanout,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -88,6 +90,7 @@ impl UiFeature {
             Self::CoordinatedCatQsy => "Fail-Safe Coordinated CAT QSY (QSY_REQ/ACK & Rollback)",
             Self::PskReporterSpotting => "Opt-In PSKReporter Spotting (receiver-only)",
             Self::DeepSnrOhfd => "Deep-SNR OHFD30/60/120 Beacon & Telemetry (2600 Hz)",
+            Self::IgateFanout => "Opt-In iGate Fan-Out (APRS-IS, SondeHub, PSKReporter OHFD)",
         }
     }
 }
@@ -183,7 +186,8 @@ mod tests {
                 | UiFeature::RoundtableAndBulletins
                 | UiFeature::CoordinatedCatQsy
                 | UiFeature::PskReporterSpotting
-                | UiFeature::DeepSnrOhfd => seen.contains(&f),
+                | UiFeature::DeepSnrOhfd
+                | UiFeature::IgateFanout => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

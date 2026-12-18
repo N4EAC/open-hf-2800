@@ -85,6 +85,9 @@ impl FrontendParity for TuiParity {
             UiFeature::DeepSnrOhfd => {
                 FeatureSupport::Supported("Tab 7 (OHFD) zoomed slow waterfall, TX tier/beacon controls, heard table + Tab 5 Setup + /ohfd command")
             }
+            UiFeature::IgateFanout => {
+                FeatureSupport::Supported("Tab 5 Setup opt-in APRS-IS iGate, SondeHub Amateur & PSKReporter OHFD fields + /igate command")
+            }
         }
     }
 }
@@ -99,7 +102,7 @@ mod tests {
         let (supported, adapted, gui_only) = verify_frontend_parity::<TuiParity>();
         assert_eq!(supported + adapted + gui_only, UiFeature::ALL.len());
         assert_eq!(gui_only, 2, "Only visual GPU/PNG features may be GuiOnly in ohf-tui");
-        assert!(supported >= 16);
+        assert!(supported >= 17);
         assert_eq!(adapted, 1);
     }
 }

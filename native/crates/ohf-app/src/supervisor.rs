@@ -613,6 +613,29 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push("--no-ohfd".into());
     }
 
+    if cfg.aprs_igate_enabled {
+        args.push("--aprs-igate".into());
+        let host = cfg.aprs_host.trim();
+        if !host.is_empty() && host != crate::config::DEFAULT_APRS_HOST {
+            args.push(format!("--aprs-host={host}"));
+        }
+        if cfg.aprs_port != 0 && cfg.aprs_port != crate::config::DEFAULT_APRS_PORT {
+            args.push(format!("--aprs-port={}", cfg.aprs_port));
+        }
+    } else {
+        args.push("--no-aprs-igate".into());
+    }
+    if cfg.sondehub_enabled {
+        args.push("--sondehub".into());
+    } else {
+        args.push("--no-sondehub".into());
+    }
+    if cfg.pskreporter_ohfd_enabled {
+        args.push("--pskreporter-ohfd".into());
+    } else {
+        args.push("--no-pskreporter-ohfd".into());
+    }
+
     match cfg.ptt_kind {
         PttKind::Flrig => {
             args.push("--flrig-host".into());
@@ -1297,6 +1320,29 @@ mod tests {
         cfg.winlink_enabled = false;
         let args_disabled = build_daemon_args(&cfg, None);
         assert!(!args_disabled.iter().any(|a| a == "--tnc-vara-version"));
+    }
+
+    #[test]
+    fn igate_flags_default_off_and_never_emit_passcode() {
+        let mut cfg = ClientConfig::default();
+        let def = build_daemon_args(&cfg, None);
+        assert!(def.iter().any(|a| a == "--no-aprs-igate"));
+        assert!(def.iter().any(|a| a == "--no-sondehub"));
+        assert!(def.iter().any(|a| a == "--no-pskreporter-ohfd"));
+        assert!(!def.iter().any(|a| a.contains("passcode")));
+
+        cfg.aprs_igate_enabled = true;
+        cfg.aprs_host = "127.0.0.1".into();
+        cfg.aprs_port = 14581;
+        cfg.sondehub_enabled = true;
+        cfg.pskreporter_ohfd_enabled = true;
+        let on = build_daemon_args(&cfg, None);
+        assert!(on.iter().any(|a| a == "--aprs-igate"));
+        assert!(on.iter().any(|a| a == "--aprs-host=127.0.0.1"));
+        assert!(on.iter().any(|a| a == "--aprs-port=14581"));
+        assert!(on.iter().any(|a| a == "--sondehub"));
+        assert!(on.iter().any(|a| a == "--pskreporter-ohfd"));
+        assert!(!on.iter().any(|a| a.contains("passcode")));
     }
 
 }

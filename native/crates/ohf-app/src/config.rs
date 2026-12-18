@@ -253,6 +253,21 @@ pub struct ClientConfig {
     /// Center frequency (Hz) of the 200 Hz Deep-SNR `OHFD` sub-band (default `2600.0`).
     #[serde(default = "default_ohfd_center_hz")]
     pub ohfd_center_hz: f32,
+    /// Opt-in APRS-IS iGate upload (requires `OHF_APRS_PASSCODE` env var; never stored on disk).
+    #[serde(default)]
+    pub aprs_igate_enabled: bool,
+    /// APRS-IS server host (default `rotate.aprs2.net`).
+    #[serde(default = "default_aprs_host")]
+    pub aprs_host: String,
+    /// APRS-IS server port (default `14580`).
+    #[serde(default = "default_aprs_port")]
+    pub aprs_port: u16,
+    /// Opt-in SondeHub Amateur telemetry upload for schema 1 (`OHFD` balloon) frames.
+    #[serde(default)]
+    pub sondehub_enabled: bool,
+    /// Opt-in forwarding of `OHFD30/60/120` decodes to the PSKReporter IPFIX worker.
+    #[serde(default)]
+    pub pskreporter_ohfd_enabled: bool,
 }
 
 impl Default for ClientConfig {
@@ -353,6 +368,11 @@ impl Default for ClientConfig {
             rapid_qso_cq: default_rapid_qso_cq(),
             ohfd_enabled: true,
             ohfd_center_hz: default_ohfd_center_hz(),
+            aprs_igate_enabled: false,
+            aprs_host: default_aprs_host(),
+            aprs_port: default_aprs_port(),
+            sondehub_enabled: false,
+            pskreporter_ohfd_enabled: false,
         }
     }
 }
@@ -372,6 +392,24 @@ fn default_true() -> bool {
 }
 fn default_ohfd_center_hz() -> f32 {
     ohf_proto::OHFD_DEFAULT_CENTER_HZ
+}
+
+pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
+pub const DEFAULT_APRS_PORT: u16 = 14580;
+
+fn default_aprs_host() -> String {
+    DEFAULT_APRS_HOST.to_owned()
+}
+fn default_aprs_port() -> u16 {
+    DEFAULT_APRS_PORT
+}
+
+/// Returns `true` when `OHF_APRS_PASSCODE` is set and non-empty in the environment.
+/// Never exposes or logs the passcode value itself.
+pub fn aprs_passcode_env_set() -> bool {
+    std::env::var("OHF_APRS_PASSCODE")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn default_bandplan_profile_id() -> String {

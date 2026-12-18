@@ -118,6 +118,11 @@ pub enum SetupField {
     QsyAutoBands,
     OhfdEnabled,
     OhfdCenterHz,
+    AprsIgateEnabled,
+    AprsHost,
+    AprsPort,
+    SondeHubEnabled,
+    PskReporterOhfdEnabled,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -155,6 +160,11 @@ impl SetupField {
         Self::QsyAutoBands,
         Self::OhfdEnabled,
         Self::OhfdCenterHz,
+        Self::AprsIgateEnabled,
+        Self::AprsHost,
+        Self::AprsPort,
+        Self::SondeHubEnabled,
+        Self::PskReporterOhfdEnabled,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -192,6 +202,11 @@ impl SetupField {
             Self::QsyAutoBands => "QSY Auto-Bands Whitelist (e.g. 40m, 20m)",
             Self::OhfdEnabled => "Deep-SNR OHFD30/60/120 (Enter=toggle)",
             Self::OhfdCenterHz => "OHFD Sub-band Center Hz (default 2600)",
+            Self::AprsIgateEnabled => "APRS-IS iGate (Enter=toggle, env passcode)",
+            Self::AprsHost => "APRS-IS Host",
+            Self::AprsPort => "APRS-IS Port",
+            Self::SondeHubEnabled => "SondeHub Amateur Upload (Enter=toggle)",
+            Self::PskReporterOhfdEnabled => "PSKReporter OHFD Spots (Enter=toggle)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -310,6 +325,17 @@ impl SetupField {
             }
             Self::OhfdEnabled => yes_no(cfg.ohfd_enabled).into(),
             Self::OhfdCenterHz => format!("{:.0}", cfg.ohfd_center_hz),
+            Self::AprsIgateEnabled => {
+                if cfg.aprs_igate_enabled && !ohf_app::config::aprs_passcode_env_set() {
+                    "ON (OHF_APRS_PASSCODE unset)".into()
+                } else {
+                    yes_no(cfg.aprs_igate_enabled).into()
+                }
+            }
+            Self::AprsHost => cfg.aprs_host.clone(),
+            Self::AprsPort => cfg.aprs_port.to_string(),
+            Self::SondeHubEnabled => yes_no(cfg.sondehub_enabled).into(),
+            Self::PskReporterOhfdEnabled => yes_no(cfg.pskreporter_ohfd_enabled).into(),
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1264,6 +1290,18 @@ impl TuiApp {
                 self.ctrl.set_ohfd_config_live(Some(next), None, None);
                 self.setup_dirty = true;
             }
+            SetupField::AprsIgateEnabled => {
+                st.config.aprs_igate_enabled = !st.config.aprs_igate_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::SondeHubEnabled => {
+                st.config.sondehub_enabled = !st.config.sondehub_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::PskReporterOhfdEnabled => {
+                st.config.pskreporter_ohfd_enabled = !st.config.pskreporter_ohfd_enabled;
+                self.setup_dirty = true;
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1459,6 +1497,17 @@ impl TuiApp {
                         live_ohfd_center = Some(v);
                     }
                     _ => err = Some("OHFD center Hz must be 400..=3200".into()),
+                },
+                SetupField::AprsHost => {
+                    st.config.aprs_host = if trimmed.is_empty() {
+                        ohf_app::config::DEFAULT_APRS_HOST.to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    };
+                }
+                SetupField::AprsPort => match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => st.config.aprs_port = p,
+                    _ => err = Some("APRS-IS port must be 1..=65535".into()),
                 },
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
