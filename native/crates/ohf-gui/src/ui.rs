@@ -134,6 +134,9 @@ pub struct OhfGuiApp {
     ohfd_center_err: Option<String>,
     pending_ohfd_cfg_push: Option<(Option<bool>, Option<f32>)>,
     deep_snr_tab: DeepSnrTabState,
+    // Setup: opt-in iGate / reporting fan-out port validation state.
+    aprs_port_input: String,
+    aprs_port_err: Option<String>,
     // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
     cal_mode: CalibrateMode,
     cal_hold_active: bool,
@@ -175,6 +178,7 @@ impl OhfGuiApp {
             default_tg_text,
             auto_bands_text,
             ohfd_center_text,
+            aprs_port_text,
             narrow_only_init,
             cq_text_init,
         ) = {
@@ -192,6 +196,7 @@ impl OhfGuiApp {
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
                 format!("{:.0}", st.config.ohfd_center_hz),
+                st.config.aprs_port.to_string(),
                 st.config.narrow_only,
                 // Same expanded `rapid_qso_cq` text the TUI `/cq` and `/autocq` send by default.
                 format_rapid_qso_cq(
@@ -292,6 +297,8 @@ impl OhfGuiApp {
             ohfd_center_err: None,
             pending_ohfd_cfg_push: None,
             deep_snr_tab: DeepSnrTabState::default(),
+            aprs_port_input: aprs_port_text,
+            aprs_port_err: None,
             cal_mode: CalibrateMode::BurstG4,
             cal_hold_active: false,
             cal_started_at: None,
@@ -2893,6 +2900,19 @@ impl OhfGuiApp {
                     ls.ohfd_tx_count,
                 )
             });
+            let igate_status_snap = st.link_status.as_ref().map(|ls| {
+                (
+                    ls.igate_active.unwrap_or(false),
+                    ls.igate_aprs_sent,
+                    ls.igate_sondehub_sent,
+                    ls.igate_psk_forwarded,
+                    ls.igate_last_error.clone(),
+                )
+            });
+            let aprs_pass_status = ohf_app::config::aprs_passcode_status(
+                st.link_status.as_ref().and_then(|ls| ls.igate_aprs_passcode_set),
+                st.config.aprs_igate_enabled,
+            );
             // fix11: what the running daemon reports it uses (None = not connected, or a daemon older than fix11).
             let running_busy: Option<(String, f32)> = if is_connected {
                 st.link_status.as_ref().and_then(|ls| {
@@ -3194,6 +3214,95 @@ impl OhfGuiApp {
                                 open_deep_snr_clicked = true;
                             }
                         });
+                    });
+                    ui.end_row();
+
+                    ui.label("iGate / Fan-Out (opt-in):");
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut cfg.aprs_igate_enabled, "APRS-IS iGate")
+                                .on_hover_text("Upload OHFD schemas 0..=6 and StreamID.APRS TNC2 packets to APRS-IS (restart modem to apply)");
+                            ui.checkbox(&mut cfg.sondehub_enabled, "SondeHub Amateur")
+                                .on_hover_text("Upload OHFD schema 1 balloon telemetry via OS curl (restart modem to apply)");
+                            ui.checkbox(&mut cfg.pskreporter_ohfd_enabled, "PSKReporter OHFD")
+                                .on_hover_text("Forward OHFD30/60/120 spots into the opt-in PSKReporter IPFIX worker (requires PSKReporter enabled + restart)");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("APRS Host:");
+                            let host_resp = ui.add(
+                                egui::TextEdit::singleline(&mut cfg.aprs_host)
+                                    .desired_width(150.0)
+                                    .hint_text("rotate.aprs2.net"),
+                            );
+                            if host_resp.changed() {
+                                cfg.aprs_host
+                                    .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                            }
+                            ui.label("Port:");
+                            let port_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.aprs_port_input)
+                                    .desired_width(54.0)
+                                    .hint_text("14580"),
+                            );
+                            if port_resp.changed() {
+                                match self.aprs_port_input.trim().parse::<u16>() {
+                                    Ok(p) if p > 0 => {
+                                        cfg.aprs_port = p;
+                                        self.aprs_port_err = None;
+                                    }
+                                    _ => self.aprs_port_err = Some("1..65535".to_owned()),
+                                }
+                            }
+                            if let Some(err) = &self.aprs_port_err {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(255, 130, 120)),
+                                );
+                            }
+                        });
+                        if cfg.aprs_igate_enabled || aprs_pass_status.1 {
+                            // Reported by the daemon: its environment, not this GUI's, holds the passcode.
+                            let (txt, problem) = aprs_pass_status;
+                            ui.label(
+                                RichText::new(format!(
+                                    "APRS-IS passcode: {txt} (never stored in config.toml or logs)"
+                                ))
+                                .size(10.5)
+                                .color(if problem {
+                                    Color32::from_rgb(245, 200, 100)
+                                } else {
+                                    Color32::from_rgb(155, 180, 205)
+                                }),
+                            );
+                        }
+                        if cfg.pskreporter_ohfd_enabled && !cfg.pskreporter_enabled {
+                            ui.label(
+                                RichText::new("PSKReporter OHFD requires 'Enable PSKReporter Spotting' above to be checked too.")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
+                        if let Some((active, aprs_n, sh_n, psk_n, last_err)) = &igate_status_snap {
+                            let txt = if *active {
+                                format!("Running: APRS {aprs_n} · SondeHub {sh_n} · PSK {psk_n} (Save & Restart after edits)")
+                            } else {
+                                "Stopped (Save & Restart after enabling sinks)".to_owned()
+                            };
+                            ui.label(
+                                RichText::new(txt)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(155, 180, 205)),
+                            );
+                            if let Some(err) = last_err {
+                                ui.label(
+                                    RichText::new(format!("iGate: {err}"))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(245, 180, 100)),
+                                );
+                            }
+                        }
                     });
                     ui.end_row();
 
@@ -3893,7 +4002,8 @@ impl OhfGuiApp {
             ui.horizontal(|ui| {
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
-                    && self.qsy_auto_bands_err.is_none();
+                    && self.qsy_auto_bands_err.is_none()
+                    && self.aprs_port_err.is_none();
                 if ui
                     .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
                     .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
@@ -6386,6 +6496,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::DeepSnrOhfd => FeatureSupport::Supported(
                 "Dedicated Deep-SNR (OHFD) tab with zoomed slow waterfall (0.78 Hz/bin, 1s/2s scroll), OHFD30/60/120 TX controls, heard table, IQ dump, Setup shortcut, and D waterfall overlay",
+            ),
+            UiFeature::IgateFanout => FeatureSupport::Supported(
+                "Setup opt-in APRS-IS iGate, SondeHub Amateur & PSKReporter OHFD toggles + host/port, env-only passcode status badge, and live counters in Setup & Deep-SNR tab",
             ),
         }
     }

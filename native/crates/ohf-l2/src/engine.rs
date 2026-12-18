@@ -5246,6 +5246,12 @@ impl EngineCore {
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
+            igate_active: None,
+            igate_aprs_sent: 0,
+            igate_sondehub_sent: 0,
+            igate_psk_forwarded: 0,
+            igate_last_error: None,
+            igate_aprs_passcode_set: None,
         }
     }
 

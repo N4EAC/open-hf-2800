@@ -46,6 +46,9 @@ struct ApiInner {
     pskreporter_active: AtomicBool,
     ohfd: Mutex<Option<Arc<crate::ohfd::OhfdService>>>,
     ohfd_tx_fn: Mutex<Option<OhfdTxFn>>,
+    igate: Mutex<Option<Arc<ohf_igate::OhfIgate>>>,
+    /// `(aprs passcode present, startup notice)` reported by the daemon for the iGate.
+    igate_daemon_status: Mutex<(Option<bool>, Option<String>)>,
 }
 
 impl ApiInner {
@@ -60,6 +63,19 @@ impl ApiInner {
             st.ohfd_last_scan_ms = snap.last_scan_ms;
             st.ohfd_last_error = snap.last_error;
             st.ohfd_log_path = snap.log_path;
+        }
+        let (pass_set, notice) = self.igate_daemon_status.lock().unwrap().clone();
+        st.igate_aprs_passcode_set = pass_set;
+        if let Some(ref ig) = *self.igate.lock().unwrap() {
+            let snap = ig.stats();
+            st.igate_active = Some(true);
+            st.igate_aprs_sent = snap.aprs_sent;
+            st.igate_sondehub_sent = snap.sondehub_sent;
+            st.igate_psk_forwarded = snap.psk_forwarded;
+            st.igate_last_error = snap.last_error.or(notice);
+        } else {
+            st.igate_active = Some(false);
+            st.igate_last_error = notice;
         }
         st
     }
@@ -1485,6 +1501,8 @@ impl L2ApiServer {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
+            igate_daemon_status: Mutex::new((None, None)),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1778,6 +1796,16 @@ impl L2ApiServer {
         *self.inner.ohfd_tx_fn.lock().unwrap() = Some(tx_fn);
     }
 
+    /// Record the daemon's own iGate configuration state: whether APRS-IS upload has a passcode
+    /// (`None` when APRS-IS is off) and why a requested sink is paused, for `LINK_STATUS`.
+    pub fn set_igate_daemon_status(&self, aprs_passcode_set: Option<bool>, notice: Option<String>) {
+        *self.inner.igate_daemon_status.lock().unwrap() = (aprs_passcode_set, notice);
+    }
+
+    pub fn set_igate(&self, ig: Arc<ohf_igate::OhfIgate>) {
+        *self.inner.igate.lock().unwrap() = Some(ig);
+    }
+
     pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
         if let Ok(v) = serde_json::to_value(evt) {
             self.inner.broadcast(&v);
@@ -1964,6 +1992,8 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
+            igate_daemon_status: Mutex::new((None, None)),
         };
         (api, engine)
     }
@@ -2042,6 +2072,22 @@ mod tests {
         assert!(r["error"].as_str().unwrap_or("").contains("link session"), "{r}");
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// PR #87 review: LINK_STATUS must carry the daemon's own APRS-IS passcode state and the
+    /// reason a requested sink is paused, so clients never guess from their own environment.
+    #[test]
+    fn link_status_reports_daemon_igate_passcode_and_pause_reason() {
+        let (api, engine) = make_test_api(false);
+        let st = api.decorate_status(engine.get_status());
+        assert_eq!(st.igate_aprs_passcode_set, None);
+        assert_eq!(st.igate_last_error, None);
+        *api.igate_daemon_status.lock().unwrap() =
+            (Some(false), Some("APRS-IS iGate paused: set OHF_APRS_PASSCODE".into()));
+        let st = api.decorate_status(engine.get_status());
+        assert_eq!(st.igate_active, Some(false));
+        assert_eq!(st.igate_aprs_passcode_set, Some(false));
+        assert!(st.igate_last_error.unwrap_or_default().contains("OHF_APRS_PASSCODE"));
     }
 
     #[test]
@@ -2324,6 +2370,8 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            igate: Mutex::new(None),
+            igate_daemon_status: Mutex::new((None, None)),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(

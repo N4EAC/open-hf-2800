@@ -118,6 +118,11 @@ pub enum SetupField {
     QsyAutoBands,
     OhfdEnabled,
     OhfdCenterHz,
+    AprsIgateEnabled,
+    AprsHost,
+    AprsPort,
+    SondeHubEnabled,
+    PskReporterOhfdEnabled,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -155,6 +160,11 @@ impl SetupField {
         Self::QsyAutoBands,
         Self::OhfdEnabled,
         Self::OhfdCenterHz,
+        Self::AprsIgateEnabled,
+        Self::AprsHost,
+        Self::AprsPort,
+        Self::SondeHubEnabled,
+        Self::PskReporterOhfdEnabled,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -192,6 +202,11 @@ impl SetupField {
             Self::QsyAutoBands => "QSY Auto-Bands Whitelist (e.g. 40m, 20m)",
             Self::OhfdEnabled => "Deep-SNR OHFD30/60/120 (Enter=toggle)",
             Self::OhfdCenterHz => "OHFD Sub-band Center Hz (default 2600)",
+            Self::AprsIgateEnabled => "APRS-IS iGate (Enter=toggle, env passcode)",
+            Self::AprsHost => "APRS-IS Host",
+            Self::AprsPort => "APRS-IS Port",
+            Self::SondeHubEnabled => "SondeHub Amateur Upload (Enter=toggle)",
+            Self::PskReporterOhfdEnabled => "PSKReporter OHFD Spots (Enter=toggle)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -310,6 +325,11 @@ impl SetupField {
             }
             Self::OhfdEnabled => yes_no(cfg.ohfd_enabled).into(),
             Self::OhfdCenterHz => format!("{:.0}", cfg.ohfd_center_hz),
+            Self::AprsIgateEnabled => yes_no(cfg.aprs_igate_enabled).into(),
+            Self::AprsHost => cfg.aprs_host.clone(),
+            Self::AprsPort => cfg.aprs_port.to_string(),
+            Self::SondeHubEnabled => yes_no(cfg.sondehub_enabled).into(),
+            Self::PskReporterOhfdEnabled => yes_no(cfg.pskreporter_ohfd_enabled).into(),
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -1264,6 +1284,18 @@ impl TuiApp {
                 self.ctrl.set_ohfd_config_live(Some(next), None, None);
                 self.setup_dirty = true;
             }
+            SetupField::AprsIgateEnabled => {
+                st.config.aprs_igate_enabled = !st.config.aprs_igate_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::SondeHubEnabled => {
+                st.config.sondehub_enabled = !st.config.sondehub_enabled;
+                self.setup_dirty = true;
+            }
+            SetupField::PskReporterOhfdEnabled => {
+                st.config.pskreporter_ohfd_enabled = !st.config.pskreporter_ohfd_enabled;
+                self.setup_dirty = true;
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1460,6 +1492,21 @@ impl TuiApp {
                     }
                     _ => err = Some("OHFD center Hz must be 400..=3200".into()),
                 },
+                SetupField::AprsHost => {
+                    let clean: String = trimmed
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+                        .collect();
+                    st.config.aprs_host = if clean.is_empty() {
+                        ohf_app::config::DEFAULT_APRS_HOST.to_owned()
+                    } else {
+                        clean
+                    };
+                }
+                SetupField::AprsPort => match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => st.config.aprs_port = p,
+                    _ => err = Some("APRS-IS port must be 1..=65535".into()),
+                },
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
             }
@@ -1492,7 +1539,16 @@ impl TuiApp {
     /// STREAM_ABORT) is newer than the command's own banner and wins.
     pub(crate) fn run_command(&mut self, line: &str) -> (CommandOutcome, u64) {
         let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
-        (execute_input_line(line, &self.ctrl, self.active_slot_hz()), seq_before)
+        let outcome = execute_input_line(line, &self.ctrl, self.active_slot_hz());
+        let trimmed = line.trim_start();
+        if matches!(outcome, CommandOutcome::Notice(_))
+            && (trimmed.starts_with("/igate aprs")
+                || trimmed.starts_with("/igate sondehub")
+                || trimmed.starts_with("/igate psk"))
+        {
+            self.setup_dirty = true;
+        }
+        (outcome, seq_before)
     }
 
     /// Show a command's banner while letting notices raised since `seq_before` supersede it.

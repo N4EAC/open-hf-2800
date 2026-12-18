@@ -319,6 +319,14 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N1 @1700Hz]>
 - **systemd & `ohf-tui`:** On Linux systemd monitors, add the flags to `EXTRA_ARGS` in `/etc/open-hf-2800/modemd.env` (see `packaging/linux/modemd.env.example`; status lines appear in `journalctl -u ohf-modemd -f`). In `ohf-tui`, the **Setup** tab exposes the same **PSKReporter Spotting** toggle and **Antenna** / **Rig** rows.
 - For full details on SNR normalization, deduplication, `BACKEND=udp` behavior, and log verification, see the **PSKReporter Spotting (Opt-In)** section in `docs/16-gui-operator-guide.md`.
 
+### H. Optional Deep-SNR iGate Fan-Out (APRS-IS, SondeHub Amateur, PSKReporter OHFD)
+- **Opt-in and receive-only.** Each sink is off by default and never transmits on RF:
+  - `--aprs-igate` (or `--no-aprs-igate`) uploads decoded `OHFD` schemas 0–6 and `StreamID.APRS` datagrams to APRS-IS (`--aprs-host` / `--aprs-port`, default `rotate.aprs2.net:14580`). Sources APRS-IS rejects (portable `/P` calls, more than 9 characters) and Mic-E frames are skipped.
+  - `--sondehub` (or `--no-sondehub`) uploads `OHFD` schema 1 balloon telemetry to SondeHub Amateur through the system `curl`.
+  - `--pskreporter-ohfd` (or `--no-pskreporter-ohfd`) also spots `OHFD30/60/120` decodes to PSKReporter; it requires `--pskreporter`.
+- **APRS-IS passcode.** Set `OHF_APRS_PASSCODE` in the environment of `ohf-modemd` itself; `--aprs-passcode` also works but is visible in `ps`. For systemd, add `OHF_APRS_PASSCODE=<code>` to `/etc/open-hf-2800/modemd.env` (keep it `chmod 600`). When the GUI or TUI starts the daemon, set the variable in the environment that launches the GUI/TUI. The passcode is never written to `config.toml` or the logs.
+- **Status.** The daemon reports whether it has a passcode and why a requested sink is paused in `LINK_STATUS`; `ohf-gui` shows it under **Setup → iGate / Fan-Out** and `ohf-tui` with `/igate status`.
+
 ---
 
 ## 6. Recommended Operating Frequencies & Regional Bandplan Profiles

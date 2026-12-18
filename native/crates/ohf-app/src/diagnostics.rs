@@ -243,6 +243,18 @@ pub fn capture_diagnostics_snapshot(
             "winlink_enabled": state.config.winlink_enabled,
             "ohfd_enabled": state.config.ohfd_enabled,
             "ohfd_center_hz": state.config.ohfd_center_hz,
+            "aprs_igate_enabled": state.config.aprs_igate_enabled,
+            "sondehub_enabled": state.config.sondehub_enabled,
+            "pskreporter_ohfd_enabled": state.config.pskreporter_ohfd_enabled,
+        },
+        "igate": {
+            "active": state.link_status.as_ref().and_then(|s| s.igate_active),
+            "aprs_host": state.config.aprs_host,
+            "aprs_port": state.config.aprs_port,
+            "aprs_sent": state.link_status.as_ref().map(|s| s.igate_aprs_sent).unwrap_or(0),
+            "sondehub_sent": state.link_status.as_ref().map(|s| s.igate_sondehub_sent).unwrap_or(0),
+            "psk_forwarded": state.link_status.as_ref().map(|s| s.igate_psk_forwarded).unwrap_or(0),
+            "last_error": state.link_status.as_ref().and_then(|s| s.igate_last_error.clone()),
         },
         "ohfd": {
             "enabled": state.link_status.as_ref().and_then(|s| s.ohfd_enabled),

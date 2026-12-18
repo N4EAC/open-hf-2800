@@ -3144,6 +3144,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohf-igate"
+version = "0.5.4-beta.1"
+dependencies = [
+ "chrono",
+ "ohf-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ohf-l2"
 version = "0.5.4-beta.1"
 dependencies = [
@@ -3171,6 +3181,7 @@ dependencies = [
  "directories",
  "libc",
  "num-complex",
+ "ohf-igate",
  "ohf-l2",
  "ohf-phy",
  "ohf-proto",

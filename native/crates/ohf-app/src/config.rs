@@ -253,6 +253,21 @@ pub struct ClientConfig {
     /// Center frequency (Hz) of the 200 Hz Deep-SNR `OHFD` sub-band (default `2600.0`).
     #[serde(default = "default_ohfd_center_hz")]
     pub ohfd_center_hz: f32,
+    /// Opt-in APRS-IS iGate upload (requires `OHF_APRS_PASSCODE` env var; never stored on disk).
+    #[serde(default)]
+    pub aprs_igate_enabled: bool,
+    /// APRS-IS server host (default `rotate.aprs2.net`).
+    #[serde(default = "default_aprs_host")]
+    pub aprs_host: String,
+    /// APRS-IS server port (default `14580`).
+    #[serde(default = "default_aprs_port")]
+    pub aprs_port: u16,
+    /// Opt-in SondeHub Amateur telemetry upload for schema 1 (`OHFD` balloon) frames.
+    #[serde(default)]
+    pub sondehub_enabled: bool,
+    /// Opt-in forwarding of `OHFD30/60/120` decodes to the PSKReporter IPFIX worker.
+    #[serde(default)]
+    pub pskreporter_ohfd_enabled: bool,
 }
 
 impl Default for ClientConfig {
@@ -353,6 +368,11 @@ impl Default for ClientConfig {
             rapid_qso_cq: default_rapid_qso_cq(),
             ohfd_enabled: true,
             ohfd_center_hz: default_ohfd_center_hz(),
+            aprs_igate_enabled: false,
+            aprs_host: default_aprs_host(),
+            aprs_port: default_aprs_port(),
+            sondehub_enabled: false,
+            pskreporter_ohfd_enabled: false,
         }
     }
 }
@@ -372,6 +392,33 @@ fn default_true() -> bool {
 }
 fn default_ohfd_center_hz() -> f32 {
     ohf_proto::OHFD_DEFAULT_CENTER_HZ
+}
+
+pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
+pub const DEFAULT_APRS_PORT: u16 = 14580;
+
+fn default_aprs_host() -> String {
+    DEFAULT_APRS_HOST.to_owned()
+}
+fn default_aprs_port() -> u16 {
+    DEFAULT_APRS_PORT
+}
+
+/// The APRS-IS passcode lives only in the *daemon's* environment (`OHF_APRS_PASSCODE`, e.g. in
+/// `modemd.env` for systemd) or its `--aprs-passcode`, so the client must not check its own
+/// environment: it can differ (remote daemon, systemd unit, desktop launcher). This reads the
+/// daemon-reported `LinkStatus::igate_aprs_passcode_set` instead and is shared by GUI and TUI.
+/// Returns `(short label, is_problem)`.
+pub fn aprs_passcode_status(
+    daemon_passcode_set: Option<bool>,
+    aprs_igate_enabled: bool,
+) -> (&'static str, bool) {
+    match daemon_passcode_set {
+        Some(true) => ("set in the daemon environment", false),
+        Some(false) => ("MISSING: set OHF_APRS_PASSCODE for ohf-modemd", true),
+        None if aprs_igate_enabled => ("unknown until the modem restarts with APRS-IS on", false),
+        None => ("not used (APRS-IS off)", false),
+    }
 }
 
 fn default_bandplan_profile_id() -> String {
@@ -752,6 +799,19 @@ impl ClientConfig {
 
 #[cfg(test)]
 mod tests {
+
+    /// PR #87 review: the passcode badge must reflect what the *daemon* reports, not this
+    /// client's environment (which differs for systemd, remote, or desktop-launched daemons).
+    #[test]
+    fn aprs_passcode_status_uses_daemon_report_not_client_env() {
+        let (txt, problem) = aprs_passcode_status(Some(false), true);
+        assert!(problem && txt.contains("MISSING"), "{txt}");
+        assert!(!aprs_passcode_status(Some(true), true).1);
+        let (txt, problem) = aprs_passcode_status(None, true);
+        assert!(!problem && txt.contains("unknown"), "{txt}");
+        assert!(!aprs_passcode_status(None, false).1);
+    }
+
     use super::*;
 
     #[test]

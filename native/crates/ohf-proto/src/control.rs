@@ -699,6 +699,26 @@ pub struct LinkStatus {
     /// Active durable `OHFD` JSONL decode log path, when logging is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ohfd_log_path: Option<String>,
+    /// Whether the `ohf-igate` reporting fan-out worker is active (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igate_active: Option<bool>,
+    /// Total APRS-IS packets uploaded by `ohf-igate` since daemon startup.
+    #[serde(default)]
+    pub igate_aprs_sent: u64,
+    /// Total SondeHub Amateur telemetry uploads since daemon startup.
+    #[serde(default)]
+    pub igate_sondehub_sent: u64,
+    /// Total `OHFD` spots forwarded to PSKReporter since daemon startup.
+    #[serde(default)]
+    pub igate_psk_forwarded: u64,
+    /// Most recent `ohf-igate` error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igate_last_error: Option<String>,
+    /// Whether the daemon itself has an APRS-IS passcode (`--aprs-passcode` / its own
+    /// `OHF_APRS_PASSCODE`); `None` when APRS-IS upload is off or on older daemons. Clients must
+    /// use this rather than their own environment, which may not be the daemon's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igate_aprs_passcode_set: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -935,6 +955,9 @@ pub enum ServerEvent {
     /// Decoded Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` beacon or telemetry frame.
     OhfdRx {
         ts_utc: String,
+        /// Estimated UTC start of the transmitted frame, rounded to the second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_start_utc: Option<String>,
         tier: String,
         src: String,
         ssid: u8,

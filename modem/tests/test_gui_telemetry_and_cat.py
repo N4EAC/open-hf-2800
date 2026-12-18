@@ -749,6 +749,21 @@ def test_python_daemon_accepts_supervisor_ohfd_flags():
     assert build_daemon_parser().parse_args(["--no-ohfd"]).ohfd is False
     assert build_daemon_parser().parse_args([]).ohfd is False
 
+    ig = build_daemon_parser().parse_args([
+        "--aprs-igate", "--aprs-host", "127.0.0.1", "--aprs-port", "14581",
+        "--sondehub", "--sondehub-url", "http://127.0.0.1:8080/telemetry",
+        "--pskreporter-ohfd",
+    ])
+    assert ig.aprs_igate is True
+    assert ig.aprs_host == "127.0.0.1"
+    assert ig.aprs_port == 14581
+    assert ig.sondehub is True
+    assert ig.pskreporter_ohfd is True
+    ig_off = build_daemon_parser().parse_args(["--aprs-igate", "--no-aprs-igate", "--sondehub", "--no-sondehub", "--pskreporter-ohfd", "--no-pskreporter-ohfd"])
+    assert ig_off.aprs_igate is False
+    assert ig_off.sondehub is False
+    assert ig_off.pskreporter_ohfd is False
+
 
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()

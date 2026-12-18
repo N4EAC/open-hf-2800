@@ -413,6 +413,21 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-ohfd", dest="ohfd", action="store_false")
     p.add_argument("--ohfd-center-hz", type=float, default=2600.0, help=argparse.SUPPRESS)
     p.add_argument("--ohfd-save-captures", action="store_true", help=argparse.SUPPRESS)
+    # ohf-igate fan-out sinks (APRS-IS, SondeHub Amateur, PSKReporter OHFD) live in ohf-modemd only.
+    p.add_argument("--aprs-igate", dest="aprs_igate", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-aprs-igate", dest="aprs_igate", action="store_false")
+    p.add_argument("--aprs-host", default="rotate.aprs2.net", help=argparse.SUPPRESS)
+    p.add_argument("--aprs-port", type=int, default=14580, help=argparse.SUPPRESS)
+    p.add_argument("--aprs-passcode", default="", help=argparse.SUPPRESS)
+    p.add_argument("--sondehub", dest="sondehub", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-sondehub", dest="sondehub", action="store_false")
+    p.add_argument("--sondehub-url", default="https://api.v2.sondehub.org/amateur/telemetry",
+                   help=argparse.SUPPRESS)
+    p.add_argument("--pskreporter-ohfd", dest="pskreporter_ohfd", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-pskreporter-ohfd", dest="pskreporter_ohfd", action="store_false")
     return p
 
 
