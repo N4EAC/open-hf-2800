@@ -370,6 +370,16 @@ def smoke_test_sdk(stage_root: Path, target: str, static_libs: list[str]) -> Non
                 )
 
 
+def sdk_archive_stem(version: str, target: str) -> str:
+    """Archive / top-level folder name, e.g. `open-hf-2800-0.5.4-linux-x86_64-sdk`.
+
+    `-sdk` must come last: update helpers (and the in-app updater) pick the runtime archive by
+    suffix (`-linux-x86_64.tar.gz`, `-macos-arm64.tar.gz`, ...), and the old
+    `...-sdk-linux-x86_64.tar.gz` name matched that suffix too (issue #84).
+    """
+    return f"open-hf-2800-{version}-{target}-sdk"
+
+
 def archive_sdk(stage_root: Path, out_dir: Path, stem: str, is_zip: bool) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     if is_zip:
@@ -435,7 +445,7 @@ def main() -> int:
         static_libs = fallback_static_libs(args.target)
     print(f"[sdk] static link system libs: {' '.join(static_libs)}", flush=True)
 
-    stem = f"open-hf-2800-{args.version}-{args.target}-sdk"
+    stem = sdk_archive_stem(args.version, args.target)
     stage_root = REPO_ROOT / "dist" / "sdk" / stem
     build_dir = NATIVE_DIR / "target" / "release"
     stage_sdk(args.version, args.target, stage_root, build_dir, static_libs)
