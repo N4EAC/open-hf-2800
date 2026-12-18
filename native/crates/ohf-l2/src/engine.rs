@@ -5251,6 +5251,7 @@ impl EngineCore {
             igate_sondehub_sent: 0,
             igate_psk_forwarded: 0,
             igate_last_error: None,
+            igate_aprs_passcode_set: None,
         }
     }
 

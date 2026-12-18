@@ -444,6 +444,7 @@ winlink_enabled = true
             igate_sondehub_sent: 0,
             igate_psk_forwarded: 0,
             igate_last_error: None,
+            igate_aprs_passcode_set: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -603,6 +604,7 @@ winlink_enabled = true
             igate_sondehub_sent: 0,
             igate_psk_forwarded: 0,
             igate_last_error: None,
+            igate_aprs_passcode_set: None,
             }
         }
 
@@ -978,6 +980,7 @@ winlink_enabled = true
             igate_sondehub_sent: 0,
             igate_psk_forwarded: 0,
             igate_last_error: None,
+            igate_aprs_passcode_set: None,
         };
         st.link_status = Some(ls);
 
@@ -1527,6 +1530,7 @@ winlink_enabled = true
             igate_sondehub_sent: 0,
             igate_psk_forwarded: 0,
             igate_last_error: None,
+            igate_aprs_passcode_set: None,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {

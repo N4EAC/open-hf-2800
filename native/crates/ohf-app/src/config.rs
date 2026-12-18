@@ -404,12 +404,21 @@ fn default_aprs_port() -> u16 {
     DEFAULT_APRS_PORT
 }
 
-/// Returns `true` when `OHF_APRS_PASSCODE` is set and non-empty in the environment.
-/// Never exposes or logs the passcode value itself.
-pub fn aprs_passcode_env_set() -> bool {
-    std::env::var("OHF_APRS_PASSCODE")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
+/// The APRS-IS passcode lives only in the *daemon's* environment (`OHF_APRS_PASSCODE`, e.g. in
+/// `modemd.env` for systemd) or its `--aprs-passcode`, so the client must not check its own
+/// environment: it can differ (remote daemon, systemd unit, desktop launcher). This reads the
+/// daemon-reported `LinkStatus::igate_aprs_passcode_set` instead and is shared by GUI and TUI.
+/// Returns `(short label, is_problem)`.
+pub fn aprs_passcode_status(
+    daemon_passcode_set: Option<bool>,
+    aprs_igate_enabled: bool,
+) -> (&'static str, bool) {
+    match daemon_passcode_set {
+        Some(true) => ("set in the daemon environment", false),
+        Some(false) => ("MISSING: set OHF_APRS_PASSCODE for ohf-modemd", true),
+        None if aprs_igate_enabled => ("unknown until the modem restarts with APRS-IS on", false),
+        None => ("not used (APRS-IS off)", false),
+    }
 }
 
 fn default_bandplan_profile_id() -> String {
@@ -790,6 +799,19 @@ impl ClientConfig {
 
 #[cfg(test)]
 mod tests {
+
+    /// PR #87 review: the passcode badge must reflect what the *daemon* reports, not this
+    /// client's environment (which differs for systemd, remote, or desktop-launched daemons).
+    #[test]
+    fn aprs_passcode_status_uses_daemon_report_not_client_env() {
+        let (txt, problem) = aprs_passcode_status(Some(false), true);
+        assert!(problem && txt.contains("MISSING"), "{txt}");
+        assert!(!aprs_passcode_status(Some(true), true).1);
+        let (txt, problem) = aprs_passcode_status(None, true);
+        assert!(!problem && txt.contains("unknown"), "{txt}");
+        assert!(!aprs_passcode_status(None, false).1);
+    }
+
     use super::*;
 
     #[test]

@@ -58,7 +58,12 @@ pub fn format_sondehub_payload(
     obj.insert("modulation".into(), json!(ev.mode));
     obj.insert("time_received".into(), json!(ev.ts_utc));
     obj.insert("payload_callsign".into(), json!(payload_call));
-    obj.insert("datetime".into(), json!(ev.ts_utc));
+    // SondeHub merges uploads from many receivers on (payload_callsign, datetime): use the frame's
+    // own start time, which every receiver estimates alike, not this station's decode time.
+    obj.insert(
+        "datetime".into(),
+        json!(ev.frame_start_utc.as_deref().unwrap_or(&ev.ts_utc)),
+    );
     obj.insert("lat".into(), json!(lat));
     obj.insert("lon".into(), json!(lon));
     obj.insert("alt".into(), json!(alt_m as f64));
@@ -171,6 +176,7 @@ mod tests {
     fn sondehub_payload_emits_only_for_schema1_with_position_and_altitude() {
         let mut ev = OhfdDecodeEvent {
             ts_utc: "2026-12-18T20:00:00Z".into(),
+            frame_start_utc: None,
             reporter_callsign: "K7RX".into(),
             reporter_grid: "CN85".into(),
             mode: "OHFD60".into(),
@@ -203,6 +209,12 @@ mod tests {
         assert_eq!(item["batt"], 4.1);
         assert_eq!(item["modulation"], "OHFD60");
         assert!((item["frequency"].as_f64().unwrap() - 14.074).abs() < 1e-6);
+
+        assert_eq!(item["datetime"], "2026-12-18T20:00:00Z", "falls back to decode time");
+        ev.frame_start_utc = Some("2026-12-18T19:58:47Z".into());
+        let arr = format_sondehub_payload(&ev, "K7RX", "CN85", "0.6.0").unwrap();
+        assert_eq!(arr[0]["datetime"], "2026-12-18T19:58:47Z", "PR #87: frame time, not decode time");
+        assert_eq!(arr[0]["time_received"], "2026-12-18T20:00:00Z");
 
         // Non-balloon schema -> None
         ev.schema = 0;

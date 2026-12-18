@@ -325,13 +325,7 @@ impl SetupField {
             }
             Self::OhfdEnabled => yes_no(cfg.ohfd_enabled).into(),
             Self::OhfdCenterHz => format!("{:.0}", cfg.ohfd_center_hz),
-            Self::AprsIgateEnabled => {
-                if cfg.aprs_igate_enabled && !ohf_app::config::aprs_passcode_env_set() {
-                    "ON (OHF_APRS_PASSCODE unset)".into()
-                } else {
-                    yes_no(cfg.aprs_igate_enabled).into()
-                }
-            }
+            Self::AprsIgateEnabled => yes_no(cfg.aprs_igate_enabled).into(),
             Self::AprsHost => cfg.aprs_host.clone(),
             Self::AprsPort => cfg.aprs_port.to_string(),
             Self::SondeHubEnabled => yes_no(cfg.sondehub_enabled).into(),

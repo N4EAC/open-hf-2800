@@ -592,13 +592,12 @@ pub fn execute_input_line(
                             )
                         })
                         .unwrap_or((false, 0, 0, 0, None));
-                    let pass_txt = if ohf_app::config::aprs_passcode_env_set() {
-                        "set"
-                    } else {
-                        "unset"
-                    };
+                    let (pass_txt, _) = ohf_app::config::aprs_passcode_status(
+                        st.link_status.as_ref().and_then(|ls| ls.igate_aprs_passcode_set),
+                        st.config.aprs_igate_enabled,
+                    );
                     let mut msg = format!(
-                        "iGate {} | APRS {} ({aprs_n}) SH {} ({sh_n}) PSK-OHFD {} ({psk_n}) | OHF_APRS_PASSCODE={pass_txt}",
+                        "iGate {} | APRS {} ({aprs_n}) SH {} ({sh_n}) PSK-OHFD {} ({psk_n}) | APRS passcode: {pass_txt}",
                         if active { "ON" } else { "OFF" },
                         if st.config.aprs_igate_enabled { "on" } else { "off" },
                         if st.config.sondehub_enabled { "on" } else { "off" },

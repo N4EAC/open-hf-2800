@@ -2909,7 +2909,10 @@ impl OhfGuiApp {
                     ls.igate_last_error.clone(),
                 )
             });
-            let aprs_pass_set = ohf_app::config::aprs_passcode_env_set();
+            let aprs_pass_status = ohf_app::config::aprs_passcode_status(
+                st.link_status.as_ref().and_then(|ls| ls.igate_aprs_passcode_set),
+                st.config.aprs_igate_enabled,
+            );
             // fix11: what the running daemon reports it uses (None = not connected, or a daemon older than fix11).
             let running_busy: Option<(String, f32)> = if is_connected {
                 st.link_status.as_ref().and_then(|ls| {
@@ -3258,17 +3261,19 @@ impl OhfGuiApp {
                                 );
                             }
                         });
-                        if aprs_pass_set {
+                        if cfg.aprs_igate_enabled || aprs_pass_status.1 {
+                            // Reported by the daemon: its environment, not this GUI's, holds the passcode.
+                            let (txt, problem) = aprs_pass_status;
                             ui.label(
-                                RichText::new("OHF_APRS_PASSCODE env var is set (never saved to disk or logs).")
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(120, 225, 150)),
-                            );
-                        } else if cfg.aprs_igate_enabled {
-                            ui.label(
-                                RichText::new("Set OHF_APRS_PASSCODE in your environment to enable APRS-IS upload (never stored in config.toml).")
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(245, 200, 100)),
+                                RichText::new(format!(
+                                    "APRS-IS passcode: {txt} (never stored in config.toml or logs)"
+                                ))
+                                .size(10.5)
+                                .color(if problem {
+                                    Color32::from_rgb(245, 200, 100)
+                                } else {
+                                    Color32::from_rgb(155, 180, 205)
+                                }),
                             );
                         }
                         if cfg.pskreporter_ohfd_enabled && !cfg.pskreporter_enabled {

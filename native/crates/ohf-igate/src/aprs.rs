@@ -4,11 +4,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use crate::model::{clean_callsign, grid_to_lat_lon, sanitize_aprs_text, OhfdDecodeEvent};
+use crate::model::{aprs_is_callsign, grid_to_lat_lon, sanitize_aprs_text, OhfdDecodeEvent};
 
 pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
 pub const DEFAULT_APRS_PORT: u16 = 14580;
 pub const APRS_TOCALL: &str = "APOHF1";
+/// APRS-IS servers send a `# keepalive` comment about every 20 s; a verified connection that has
+/// been silent for this long is treated as dead and re-established before the next packet.
+const APRS_IS_RX_SILENCE_LIMIT: Duration = Duration::from_secs(90);
 
 /// Returns `true` for the public APRS-IS tier-2 network (blocked under simulated `--backend udp`).
 pub fn is_public_aprs_host(host: &str) -> bool {
@@ -92,10 +95,11 @@ fn common_comment(ev: &OhfdDecodeEvent) -> String {
 }
 
 /// Convert a decoded [`OhfdDecodeEvent`] into an APRS-IS TNC2 packet line (without CRLF),
-/// or `None` if the frame should not be injected (e.g., invalid callsign or opaque schema `7`).
+/// or `None` if the frame should not be injected (e.g., a source APRS-IS would reject, such as a
+/// portable `/P` or >9-character call, or opaque schema `7`).
 pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option<String> {
-    let src = clean_callsign(&ev.full_callsign)?;
-    let igate = clean_callsign(igate_call)?;
+    let src = aprs_is_callsign(&ev.full_callsign)?;
+    let igate = aprs_is_callsign(igate_call)?;
     // Receive-only RF->IS IGate uses qAO (no TCPIP*, which marks internet-originated frames).
     let path = format!("qAO,{igate}");
     let base_cmt = common_comment(ev);
@@ -241,16 +245,8 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             let cat = ev.payload.get("category").and_then(|v| v.as_u64()).unwrap_or(0);
             format!(">{base_cmt} [c{cat}] {txt}")
         }
-        // Schema 5: ExtendedCall
-        5 => {
-            let suf = ev
-                .payload
-                .get("call_suffix")
-                .and_then(|v| v.as_str())
-                .map(|s| sanitize_aprs_text(s, 8))
-                .unwrap_or_default();
-            format!(">{src}{suf} {base_cmt}")
-        }
+        // Schema 5: ExtendedCall (`full_callsign` already includes the suffix)
+        5 => format!(">{src} {base_cmt}"),
         // Schema 6: PrecisionPos (6-char coarse grid + sub-square offsets)
         6 => {
             let g_raw = ev.grid.as_deref()?.trim();
@@ -275,7 +271,19 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
             let (la, lo) = format_aprs_lat_lon(lat_adj, lon_adj);
             let course = (ev.payload.get("course_deg6").and_then(|v| v.as_u64()).unwrap_or(0) * 6).min(360);
             let spd = ev.payload.get("speed_kt").and_then(|v| v.as_u64()).unwrap_or(0).min(999);
-            format!("!{la}/{lo}>{course:03}/{spd:03} {base_cmt}")
+            let mut extras = Vec::new();
+            if let Some(tc) = ev.payload.get("temp_c").and_then(|v| v.as_i64()) {
+                extras.push(format!("{tc}C"));
+            }
+            if let Some(mv) = ev.payload.get("voltage_mv").and_then(|v| v.as_u64()) {
+                extras.push(format!("{:.2}V", mv as f64 / 1000.0));
+            }
+            let cmt = if extras.is_empty() {
+                base_cmt
+            } else {
+                format!("{} {base_cmt}", extras.join(" "))
+            };
+            format!("!{la}/{lo}>{course:03}/{spd:03} {cmt}")
         }
         // Schema 7 (Raw opaque bits) stays off APRS-IS
         _ => return None,
@@ -285,23 +293,24 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
 }
 
 /// Sanitize and re-path an incoming `StreamId::Aprs` TNC2 payload for RF->IS APRS-IS injection.
-/// Rejects empty, oversized, self-originated, or third-party (`}`) smuggled frames.
+/// Rejects empty, oversized, self-originated, or third-party (`}`) smuggled frames, sources
+/// APRS-IS would reject, and Mic-E frames (see below).
 pub fn format_tnc2_relay_packet(src_call: &str, raw_payload: &[u8], igate_call: &str) -> Option<String> {
-    let src = clean_callsign(src_call)?;
-    let igate = clean_callsign(igate_call)?;
-    if src.len() > 9 {
-        return None;
-    }
+    let src = aprs_is_callsign(src_call)?;
+    let igate = aprs_is_callsign(igate_call)?;
     let info_raw = std::str::from_utf8(raw_payload).ok()?;
     let info = sanitize_aprs_text(info_raw.trim(), 256);
     if info.is_empty() || info.starts_with('}') {
         return None;
     }
     // Require a recognized APRS Data Type Identifier (position, status, message, telemetry, object, etc.).
+    // Mic-E (`` ` `` / `'`) is excluded: it encodes latitude, N/S, E/W and message bits in the
+    // AX.25 destination, which `StreamId::Aprs` does not carry and this relay replaces with
+    // `APOHF1`, so a relayed Mic-E frame would be undecodable or plot a bogus position.
     let first = info.as_bytes()[0];
     let valid_dti = matches!(
         first,
-        b'!' | b'/' | b'=' | b'@' | b'>' | b':' | b';' | b')' | b'T' | b'_' | b'`' | b'\'' | b'$'
+        b'!' | b'/' | b'=' | b'@' | b'>' | b':' | b';' | b')' | b'T' | b'_' | b'$'
     );
     if !valid_dti {
         return None;
@@ -312,6 +321,8 @@ pub fn format_tnc2_relay_packet(src_call: &str, raw_payload: &[u8], igate_call: 
 /// Transport abstraction for APRS-IS (enables offline loopback testing).
 pub trait AprsIsTransport: Send {
     fn send_packet(&mut self, packet_line: &str) -> Result<(), String>;
+    /// Update the APRS-IS login callsign (no-op for transports without a login).
+    fn set_login_callsign(&mut self, _callsign: &str) {}
     fn close(&mut self) {}
 }
 
@@ -324,6 +335,8 @@ pub struct TcpAprsIsTransport {
     app_ver: String,
     stream: Option<TcpStream>,
     next_retry_at: Option<Instant>,
+    /// Last time any byte (banner, logresp, keepalive) arrived on the current connection.
+    last_rx: Instant,
 }
 
 impl TcpAprsIsTransport {
@@ -336,6 +349,39 @@ impl TcpAprsIsTransport {
             app_ver,
             stream: None,
             next_retry_at: None,
+            last_rx: Instant::now(),
+        }
+    }
+
+    /// Change the login callsign (e.g. after a live `MYCALL`); forces a fresh login.
+    pub fn set_login_callsign(&mut self, callsign: &str) {
+        if !self.callsign.eq_ignore_ascii_case(callsign.trim()) {
+            self.callsign = callsign.trim().to_owned();
+            self.stream = None;
+        }
+    }
+
+    /// Discard everything the server has sent since the last call (keepalives) and report whether
+    /// the connection still looks alive. A FIN/RST or a long silence drops the stream, so the next
+    /// packet goes out on a fresh login instead of into a dead socket where it would be lost.
+    fn drain_server_lines(&mut self) {
+        let Some(s) = self.stream.as_mut() else { return };
+        let mut alive = s.set_nonblocking(true).is_ok();
+        let mut buf = [0u8; 2048];
+        while alive {
+            match s.read(&mut buf) {
+                Ok(0) => alive = false,
+                Ok(_) => self.last_rx = Instant::now(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => alive = false,
+            }
+        }
+        if alive && s.set_nonblocking(false).is_err() {
+            alive = false;
+        }
+        if !alive || self.last_rx.elapsed() > APRS_IS_RX_SILENCE_LIMIT {
+            self.stream = None;
         }
     }
 
@@ -346,13 +392,32 @@ impl TcpAprsIsTransport {
                     return Err("APRS-IS login backoff active".to_owned());
                 }
             }
-            let addr = (self.host.as_str(), self.port)
+            let addrs: Vec<_> = (self.host.as_str(), self.port)
                 .to_socket_addrs()
                 .map_err(|e| format!("APRS-IS DNS error: {e}"))?
-                .next()
-                .ok_or_else(|| "APRS-IS DNS returned no addresses".to_owned())?;
-            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-                .map_err(|e| format!("APRS-IS connect failed: {e}"))?;
+                .collect();
+            if addrs.is_empty() {
+                return Err("APRS-IS DNS returned no addresses".to_owned());
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let mut s = connected.ok_or_else(|| {
+                format!(
+                    "APRS-IS connect failed: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "no reachable address".to_owned())
+                )
+            })?;
             let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(8)));
             let login = format_aprs_login(&self.callsign, &self.passcode, "open-hf-2800", &self.app_ver, None);
@@ -388,6 +453,7 @@ impl TcpAprsIsTransport {
                 return Err("APRS-IS did not send # logresp after login".to_owned());
             }
             self.next_retry_at = None;
+            self.last_rx = Instant::now();
             self.stream = Some(s);
         }
         Ok(self.stream.as_mut().unwrap())
@@ -395,11 +461,16 @@ impl TcpAprsIsTransport {
 }
 
 impl AprsIsTransport for TcpAprsIsTransport {
+    fn set_login_callsign(&mut self, callsign: &str) {
+        TcpAprsIsTransport::set_login_callsign(self, callsign);
+    }
+
     fn send_packet(&mut self, packet_line: &str) -> Result<(), String> {
         let clean = sanitize_aprs_text(packet_line, 510);
         if clean.is_empty() {
             return Ok(());
         }
+        self.drain_server_lines();
         let s = self.ensure_connected()?;
         let wire = format!("{clean}\r\n");
         if let Err(e) = s.write_all(wire.as_bytes()).and_then(|()| s.flush()) {
@@ -422,6 +493,7 @@ mod tests {
     fn sample_event(schema: u8, payload: serde_json::Value) -> OhfdDecodeEvent {
         OhfdDecodeEvent {
             ts_utc: "2026-12-18T20:00:00Z".into(),
+            frame_start_utc: None,
             reporter_callsign: "K7RX".into(),
             reporter_grid: "CN85".into(),
             mode: "OHFD60".into(),
@@ -487,12 +559,10 @@ mod tests {
         assert!(!p4.contains('\r') && !p4.contains('\n'));
         assert!(p4.contains("HITEST"));
 
-        let p5 = format_ohfd_aprs_packet(
-            &sample_event(5, json!({"kind":"extended_call","call_suffix":"/P"})),
-            "K7RX",
-        )
-        .unwrap();
-        assert!(p5.contains("NT7S-11/P"));
+        let mut ev5 = sample_event(5, json!({"kind":"extended_call","call_suffix":"ABC"}));
+        ev5.full_callsign = "NT7SABC-1".into();
+        let p5 = format_ohfd_aprs_packet(&ev5, "K7RX").unwrap();
+        assert!(p5.starts_with("NT7SABC-1>APOHF1,qAO,K7RX:>NT7SABC-1 OHFD60"), "{p5}");
 
         let p6 = format_ohfd_aprs_packet(
             &sample_event(6, json!({"kind":"precision_pos","lat_sub7":64,"lon_sub7":64,"course_deg6":15,"speed_kt":12})),
@@ -543,5 +613,79 @@ mod tests {
         assert!(format_tnc2_relay_packet("AA", b">status", "K7RX").is_none());
         let ok = format_tnc2_relay_packet("W7AW-9", b">hello", "K7RX").unwrap();
         assert_eq!(ok, "W7AW-9>APOHF1,qAO,K7RX:>hello");
+    }
+
+    /// PR #87 review: a server-side close must be noticed before the next packet is written,
+    /// so that packet goes out on a fresh login instead of into the dead socket (lost but
+    /// reported as sent).
+    #[test]
+    fn tcp_transport_reconnects_after_server_close_without_losing_the_next_packet() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, got_rx) = mpsc::channel::<(usize, String)>();
+        let server = std::thread::spawn(move || {
+            for conn_idx in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap(); // login
+                w.write_all(b"# logresp K7RX verified, server T2TEST\r\n").unwrap();
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) > 0 {
+                    got_tx.send((conn_idx, line.trim().to_owned())).unwrap();
+                }
+                // Connection 0: drop it after one packet (server restart / rotation).
+            }
+        });
+        let mut t = TcpAprsIsTransport::new(
+            "127.0.0.1".into(),
+            port,
+            "K7RX".into(),
+            "12345".into(),
+            "test".into(),
+        );
+        t.send_packet("K7RX>APOHF1:>one").unwrap();
+        assert_eq!(got_rx.recv_timeout(Duration::from_secs(5)).unwrap(), (0, "K7RX>APOHF1:>one".into()));
+        std::thread::sleep(Duration::from_millis(200)); // let the FIN arrive
+        t.send_packet("K7RX>APOHF1:>two").unwrap();
+        assert_eq!(
+            got_rx.recv_timeout(Duration::from_secs(5)).expect("packet after server close was lost"),
+            (1, "K7RX>APOHF1:>two".into())
+        );
+        server.join().unwrap();
+    }
+
+    /// PR #87 review: APRS-IS drops sources with `/` or more than 9 characters, so they must
+    /// never be formatted (and counted as sent). ExtendedCall `full_callsign` carries the suffix.
+    #[test]
+    fn aprs_sources_aprs_is_would_reject_are_skipped() {
+        for bad in ["NT7S/P-11", "W1AB/P", "VP2E/W1AB", "VK2FABCDE-1"] {
+            let mut ev = sample_event(0, json!({"kind":"beacon","caps":0,"tag":""}));
+            ev.full_callsign = bad.into();
+            assert!(format_ohfd_aprs_packet(&ev, "K7RX").is_none(), "OHFD source {bad}");
+            assert!(format_tnc2_relay_packet(bad, b">status", "K7RX").is_none(), "TNC2 source {bad}");
+        }
+        let mut ev5 = sample_event(5, json!({"kind":"extended_call","call_suffix":"/P"}));
+        ev5.full_callsign = "NT7S/P-11".into();
+        assert!(format_ohfd_aprs_packet(&ev5, "K7RX").is_none());
+        // Portable igate call cannot appear in a qAO path either.
+        let ev = sample_event(0, json!({"kind":"beacon","caps":0,"tag":""}));
+        assert!(format_ohfd_aprs_packet(&ev, "K7RX/P").is_none());
+        // 9-character alphanumeric calls are fine.
+        let mut ok = sample_event(0, json!({"kind":"beacon","caps":0,"tag":""}));
+        ok.full_callsign = "VK2FAB-11".into();
+        assert!(format_ohfd_aprs_packet(&ok, "K7RX").is_some());
+    }
+
+    /// PR #87 review: Mic-E keeps its latitude in the AX.25 destination, which the relay
+    /// replaces with `APOHF1`, so Mic-E info fields must not be relayed.
+    #[test]
+    fn mic_e_tnc2_frames_are_not_relayed() {
+        assert!(format_tnc2_relay_packet("W7AW-9", b"`c]Sl!.>/]\"4(}=", "K7RX").is_none());
+        assert!(format_tnc2_relay_packet("W7AW-9", b"'c]Sl!.>/]", "K7RX").is_none());
+        assert!(format_tnc2_relay_packet("W7AW-9", b"!4530.00N/12240.00W>x", "K7RX").is_some());
     }
 }

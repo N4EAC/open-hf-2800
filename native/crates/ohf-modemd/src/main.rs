@@ -268,7 +268,7 @@ struct Cli {
     aprs_host: String,
     #[arg(long, default_value_t = ohf_igate::DEFAULT_APRS_PORT)]
     aprs_port: u16,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     aprs_passcode: String,
 
     /// Opt-in SondeHub Amateur telemetry uploader for `OHFD` schema 1 (high-altitude balloon) frames.
@@ -1253,6 +1253,8 @@ fn main() -> ExitCode {
         let igate_ev = Arc::clone(&igate_slot);
         let rep_call = engine.local_callsign();
         let rep_grid = cli.grid.clone();
+        // The station callsign can change live (TNC `MYCALL`), so read it per decode.
+        let eng_call = Arc::clone(&engine);
         match ohfd::OhfdService::start(
             ohfd_enabled,
             cli.ohfd_center_hz as f64,
@@ -1264,6 +1266,7 @@ fn main() -> ExitCode {
             Arc::new(move |evt| {
                 if let ohf_proto::ServerEvent::OhfdRx {
                     ts_utc,
+                    frame_start_utc,
                     tier,
                     full_callsign,
                     grid,
@@ -1306,7 +1309,8 @@ fn main() -> ExitCode {
                     if let Some(ref ig) = *igate_ev.lock().unwrap() {
                         ig.submit_ohfd(ohf_igate::OhfdDecodeEvent {
                             ts_utc: ts_utc.clone(),
-                            reporter_callsign: rep_call.clone(),
+                            frame_start_utc: frame_start_utc.clone(),
+                            reporter_callsign: eng_call.local_callsign(),
                             reporter_grid: rep_grid.clone(),
                             mode: tier.clone(),
                             rf_freq_hz: *rf_freq_hz,
@@ -1476,6 +1480,20 @@ fn main() -> ExitCode {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
+        let mut notices = Vec::new();
+        if aprs_on && pass_opt.is_none() {
+            notices.push("APRS-IS iGate paused: set OHF_APRS_PASSCODE (or --aprs-passcode) for ohf-modemd");
+        }
+        if psk_ohfd_on && pskreporter.is_none() {
+            notices.push("PSKReporter OHFD paused: --pskreporter-ohfd requires --pskreporter");
+        }
+        api.set_igate_daemon_status(
+            aprs_on.then_some(pass_opt.is_some()),
+            (!notices.is_empty()).then(|| notices.join("; ")),
+        );
+        for n in &notices {
+            eprintln!("[ohf-modemd] {n}");
+        }
         let psk_fwd: Option<ohf_igate::PskForwardFn> = pskreporter.as_ref().map(|p| {
             let p_c = Arc::clone(p);
             Arc::new(move |ev: &ohf_igate::OhfdDecodeEvent| {
@@ -1506,6 +1524,10 @@ fn main() -> ExitCode {
             pskreporter_ohfd_enabled: psk_ohfd_on,
             min_dedupe_sec: ohf_igate::DEFAULT_DEDUPE_SEC,
             simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+            callsign_source: {
+                let eng_cs = Arc::clone(&engine);
+                Some(Arc::new(move || eng_cs.local_callsign()) as ohf_igate::CallsignSourceFn)
+            },
         };
         ohf_igate::OhfIgate::start(ig_cfg, psk_fwd, ig_sink).map(Arc::new)
     };
@@ -1554,6 +1576,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref psk) = pskreporter {
         banner.push_str(&format!(" | PSKReporter={}", psk.target_summary()));
+    }
+    if igate.is_some() {
+        banner.push_str(" | iGate=active");
     }
     if let Some(ref d) = rx_dir {
         banner.push_str(&format!(" | Inbox={}", d.display()));
@@ -1816,6 +1841,9 @@ mod tests {
 
         let off = Cli::try_parse_from(["ohf-modemd", "--aprs-igate", "--no-aprs-igate"]).unwrap();
         assert!(!(off.aprs_igate && !off.no_aprs_igate));
+
+        let ro = Cli::try_parse_from(["ohf-modemd", "--aprs-passcode", "-1"]).unwrap();
+        assert_eq!(ro.aprs_passcode, "-1");
     }
 
     #[test]

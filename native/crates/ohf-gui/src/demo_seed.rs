@@ -176,6 +176,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         igate_sondehub_sent: 0,
         igate_psk_forwarded: 0,
         igate_last_error: None,
+        igate_aprs_passcode_set: None,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

@@ -810,6 +810,49 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
 - Every new daemon CLI flag that `build_daemon_args` emits needs a matching (possibly ignored)
   entry in `modem/open_hf_l2/cli.py`.
 
+## v0.6.0 iGate fan-out (`ohf-igate`, PR #87, `feat/v0.6.0-igate`)
+
+### Claude's review fixes (2026-12-18)
+
+1. **APRS-IS sources must be APRS-IS-valid.** `aprs_is_callsign` (alphanumerics and `-`, 9
+   characters at most) is used for OHFD sources, TNC2 relay sources and the igate's `qAO` call.
+   Portable (`NT7S/P-11`) and long calls are skipped instead of being sent, dropped by the server
+   and still counted. ExtendedCall status text uses `full_callsign`, which already has the suffix.
+   Test: `aprs_sources_aprs_is_would_reject_are_skipped`.
+2. **No Mic-E relay.** `StreamId::Aprs` carries only the info field and the relay writes
+   `APOHF1` as the destination, so `` ` `` / `'` frames are rejected. Test:
+   `mic_e_tnc2_frames_are_not_relayed`.
+3. **`TcpAprsIsTransport` drains server lines before each send.** EOF, a read error, or more
+   than 90 s of silence drops the connection, so the next packet goes out on a fresh login. Test:
+   `tcp_transport_reconnects_after_server_close_without_losing_the_next_packet`.
+4. **Fan-out dedup is per sink and includes `seq`.** The key is `(sink, call, schema, seq,
+   band)`. Distinct balloon frames inside 120 s are all delivered, and a sink that failed is
+   retried even if another sink accepted the frame. Tests:
+   `distinct_seq_frames_inside_window_are_all_delivered`,
+   `failed_sink_is_retried_even_when_another_sink_accepted`.
+5. **Live callsign.** `IgateConfig::callsign_source` (the engine's `local_callsign`) is read per
+   message, and a change re-logs APRS-IS (`AprsIsTransport::set_login_callsign`). The OHFD
+   reporter callsign is also read per decode. Test: `live_callsign_change_updates_login_and_qao_path`.
+6. **SondeHub `datetime` is the frame start.** `ServerEvent::OhfdRx` / `OhfdDecodeEvent` gained
+   `frame_start_utc`, estimated from `start_sec` and the scan window end and rounded to the
+   second. `time_received` stays the decode time. Tests: `frame_start_utc_backs_off_from_window_end_and_rounds_to_second`
+   and the SondeHub payload test.
+7. **The passcode status comes from the daemon.** `LinkStatus::igate_aprs_passcode_set` and an
+   igate pause notice in `igate_last_error` are set by `L2ApiServer::set_igate_daemon_status`.
+   GUI and TUI use `ohf_app::config::aprs_passcode_status`, and `aprs_passcode_env_set`, which read
+   the client's environment, is gone. `OHF_APRS_PASSCODE` and the flags are documented in
+   `modemd.env.example` and `docs/08-operator-setup-guide.md` (section H). Tests:
+   `link_status_reports_daemon_igate_passcode_and_pause_reason`,
+   `aprs_passcode_status_uses_daemon_report_not_client_env`.
+
+**Rules for `ohf-igate`:**
+- Never count an upload as sent if the destination will reject it. Validate it against that
+  network's rules before sending.
+- Anything that depends on the station callsign must read it live, because it changes with TNC
+  `MYCALL`.
+- Secrets live only in the daemon's environment. Clients learn their state from `LINK_STATUS`,
+  never from their own environment.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

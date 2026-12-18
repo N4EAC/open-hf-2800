@@ -7,7 +7,12 @@ use serde_json::Value;
 /// and `ServerEvent::OhfdRx`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OhfdDecodeEvent {
+    /// When this receiver decoded the frame (differs between receivers and scans).
     pub ts_utc: String,
+    /// Estimated UTC start of the transmitted frame, rounded to the second (`None` from older
+    /// logs). Shared by every receiver of one frame, so SondeHub can merge their uploads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_start_utc: Option<String>,
     #[serde(default)]
     pub reporter_callsign: String,
     #[serde(default)]
@@ -137,6 +142,19 @@ pub(crate) fn clean_callsign(raw: &str) -> Option<String> {
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'/')
     {
+        return None;
+    }
+    Some(full)
+}
+
+/// Validate a callsign for use as an APRS-IS TNC2 source or path element.
+///
+/// APRS-IS servers (aprsc / javAPRSSrvr) drop packets whose source is longer than 9 characters
+/// or contains anything but `[A-Z0-9-]`, so portable / extended calls such as `NT7S/P-11` or
+/// `VK2FABCDE-1` must be skipped rather than sent (and counted) only to be discarded upstream.
+pub(crate) fn aprs_is_callsign(raw: &str) -> Option<String> {
+    let full = clean_callsign(raw)?;
+    if full.len() > 9 || !full.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
     Some(full)

@@ -118,9 +118,11 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 fn now_utc_parts() -> (i32, u32, u32, u32, u32, u32, u32, u32) {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    utc_parts_at(SystemTime::now())
+}
+
+fn utc_parts_at(t: SystemTime) -> (i32, u32, u32, u32, u32, u32, u32, u32) {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
     let days = total_secs.div_euclid(86_400);
     let sod = total_secs.rem_euclid(86_400) as u32;
@@ -134,6 +136,19 @@ fn now_utc_parts() -> (i32, u32, u32, u32, u32, u32, u32, u32) {
 fn utc_rfc3339_ms() -> String {
     let (y, mo, d, hh, mm, ss, ms, _) = now_utc_parts();
     format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{ms:03}Z")
+}
+
+/// Estimated UTC start of a frame found at `start_sec` in a scan window of `window_sec` whose
+/// last sample arrived at `window_end`, rounded to the whole second (RFC 3339, no fraction).
+fn frame_start_utc(window_end: SystemTime, window_sec: f64, start_sec: f64) -> Option<String> {
+    let back = window_sec - start_sec;
+    if !back.is_finite() || back < 0.0 {
+        return None;
+    }
+    let t = window_end.checked_sub(Duration::from_secs_f64(back))?;
+    let rounded = t.checked_add(Duration::from_millis(500))?;
+    let (y, mo, d, hh, mm, ss, _, _) = utc_parts_at(rounded);
+    Some(format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
 
 fn utc_day_string() -> String {
@@ -593,6 +608,9 @@ impl OhfdService {
                     last_scan = Instant::now();
 
                     let buf: Vec<Complex64> = ring.iter().copied().collect();
+                    // Wall time of the newest sample in `buf` (the ring is fed in real time).
+                    let window_end = SystemTime::now();
+                    let window_sec = buf.len() as f64 / OHFD_BASEBAND_FS_HZ;
                     let dial_hz = dial_freq_fn();
                     {
                         let mut st = shared_bg.lock().unwrap();
@@ -709,6 +727,7 @@ impl OhfdService {
                         // 3. Push live ServerEvent::OhfdRx to connected GUI/TUI clients
                         event_sink(ServerEvent::OhfdRx {
                             ts_utc,
+                            frame_start_utc: frame_start_utc(window_end, window_sec, res.start_sec),
                             tier: res.tier.mode_name().to_owned(),
                             src: res.frame.callsign.clone(),
                             ssid: res.frame.ssid,
@@ -1144,6 +1163,22 @@ mod tests {
         svc.close();
         let _ = fs::remove_dir_all(&dir);
         assert!(found > 0, "save_captures produced no capture in ohfd_debug/");
+    }
+
+    /// PR #87 review: SondeHub needs the frame's own start time (shared by all receivers), not
+    /// the moment this station's scan decoded it.
+    #[test]
+    fn frame_start_utc_backs_off_from_window_end_and_rounds_to_second() {
+        // 2026-12-18T20:00:00Z = 1_797_624_000 s since the epoch.
+        let end = UNIX_EPOCH + Duration::from_secs(1_797_624_000);
+        // 130 s window, frame found 40.6 s in -> started 89.4 s before the window end.
+        assert_eq!(
+            frame_start_utc(end, 130.0, 40.6).as_deref(),
+            Some("2026-12-18T19:58:31Z")
+        );
+        assert_eq!(frame_start_utc(end, 30.0, 30.0).as_deref(), Some("2026-12-18T20:00:00Z"));
+        assert!(frame_start_utc(end, 30.0, 31.0).is_none(), "start after window end");
+        assert!(frame_start_utc(end, f64::NAN, 1.0).is_none());
     }
 
     #[test]

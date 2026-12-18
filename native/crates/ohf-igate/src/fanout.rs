@@ -27,6 +27,17 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 pub type IgateEventSink = Arc<dyn Fn(Map<String, Value>) + Send + Sync>;
 /// Returns `true` when the spot was accepted into the PSKReporter queue.
 pub type PskForwardFn = Arc<dyn Fn(&OhfdDecodeEvent) -> bool + Send + Sync>;
+/// Returns the station's current callsign (it can change live, e.g. via the TNC `MYCALL`).
+pub type CallsignSourceFn = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Destination of one fan-out delivery; duplicates are tracked per sink so a frame one sink
+/// accepted is still retried on a sink that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sink {
+    Psk,
+    Aprs,
+    SondeHub,
+}
 
 #[derive(Clone)]
 pub struct IgateConfig {
@@ -44,6 +55,9 @@ pub struct IgateConfig {
     pub min_dedupe_sec: u64,
     /// Block live public APRS-IS / SondeHub hosts when running simulated `--backend udp`.
     pub simulated_udp_block: bool,
+    /// Live callsign source; when set it overrides `local_callsign` for every event (APRS-IS
+    /// login and `qAO` path, self-skip, SondeHub uploader).
+    pub callsign_source: Option<CallsignSourceFn>,
 }
 
 impl std::fmt::Debug for IgateConfig {
@@ -61,6 +75,7 @@ impl std::fmt::Debug for IgateConfig {
             .field("pskreporter_ohfd_enabled", &self.pskreporter_ohfd_enabled)
             .field("min_dedupe_sec", &self.min_dedupe_sec)
             .field("simulated_udp_block", &self.simulated_udp_block)
+            .field("callsign_source", &self.callsign_source.as_ref().map(|_| "<fn>"))
             .finish()
     }
 }
@@ -80,6 +95,7 @@ impl Default for IgateConfig {
             pskreporter_ohfd_enabled: false,
             min_dedupe_sec: DEFAULT_DEDUPE_SEC,
             simulated_udp_block: false,
+            callsign_source: None,
         }
     }
 }
@@ -157,14 +173,34 @@ impl OhfIgate {
         psk_forward: Option<PskForwardFn>,
         event_sink: Option<IgateEventSink>,
     ) -> Option<Self> {
+        let aprs_udp_blocked =
+            cfg.aprs_enabled && cfg.simulated_udp_block && is_public_aprs_host(&cfg.aprs_host);
+        let sondehub_udp_blocked =
+            cfg.sondehub_enabled && cfg.simulated_udp_block && is_public_sondehub_url(&cfg.sondehub_url);
+        if aprs_udp_blocked {
+            eprintln!("[ohf-igate] APRS-IS skipped: --backend udp blocks public APRS-IS hosts");
+            if let Some(ref sink) = event_sink {
+                let mut m = Map::new();
+                m.insert("event".into(), json!("aprs_skipped_udp"));
+                m.insert("host".into(), json!(cfg.aprs_host));
+                sink(m);
+            }
+        }
+        if sondehub_udp_blocked {
+            eprintln!("[ohf-igate] SondeHub skipped: --backend udp blocks public SondeHub API");
+            if let Some(ref sink) = event_sink {
+                let mut m = Map::new();
+                m.insert("event".into(), json!("sondehub_skipped_udp"));
+                sink(m);
+            }
+        }
         let aprs_live = cfg.aprs_enabled
             && cfg
                 .aprs_passcode
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty())
-            && !(cfg.simulated_udp_block && is_public_aprs_host(&cfg.aprs_host));
-        let sondehub_live = cfg.sondehub_enabled
-            && !(cfg.simulated_udp_block && is_public_sondehub_url(&cfg.sondehub_url));
+            && !aprs_udp_blocked;
+        let sondehub_live = cfg.sondehub_enabled && !sondehub_udp_blocked;
         let psk_live = cfg.pskreporter_ohfd_enabled && psk_forward.is_some();
 
         if !aprs_live && !sondehub_live && !psk_live {
@@ -237,14 +273,27 @@ impl OhfIgate {
         let worker = thread::Builder::new()
             .name("ohf-igate".into())
             .spawn(move || {
-                let mut dedup: HashMap<(String, u8, String), Instant> = HashMap::new();
+                // Keyed per sink on (call, schema, seq, band): OHFD RX already drops repeat decodes
+                // of one frame, so this only suppresses re-reports, never distinct telemetry.
+                let mut dedup: HashMap<(Sink, String, u8, u8, String), Instant> = HashMap::new();
                 let mut tnc2_dedup: HashMap<(String, Vec<u8>), Instant> = HashMap::new();
+                let mut login_call = cfg.local_callsign.clone();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let msg = match rx.recv_timeout(Duration::from_millis(250)) {
                         Ok(m) => m,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
+                    if let Some(ref src_fn) = cfg.callsign_source {
+                        let cur = src_fn().trim().to_ascii_uppercase();
+                        if !cur.is_empty() && cur != login_call {
+                            login_call = cur;
+                            if let Some(ref mut a) = aprs {
+                                a.set_login_callsign(&login_call);
+                            }
+                        }
+                    }
+                    let local_call = login_call.clone();
                     match msg {
                         IgateMsg::Shutdown => break,
                         IgateMsg::Ohfd(ev) => {
@@ -257,36 +306,42 @@ impl OhfIgate {
                                         .map(|f| format!("{}mhz", (f / 1_000_000.0) as u32))
                                         .unwrap_or_default()
                                 });
-                            let key = (ev.full_callsign.to_ascii_uppercase(), ev.schema, band_key);
                             let now = Instant::now();
-                            if let Some(prev) = dedup.get(&key) {
-                                if now.duration_since(*prev) < dedupe_dur {
-                                    continue;
-                                }
+                            if dedup.len() > 2048 {
+                                dedup.retain(|_, ts| now.duration_since(*ts) < dedupe_dur);
                             }
-                            let mut any_delivered = false;
+                            let key = |sink: Sink| {
+                                (sink, ev.full_callsign.to_ascii_uppercase(), ev.schema, ev.seq, band_key.clone())
+                            };
+                            let fresh = |dedup: &HashMap<(Sink, String, u8, u8, String), Instant>, sink: Sink| {
+                                dedup
+                                    .get(&key(sink))
+                                    .is_none_or(|prev| now.duration_since(*prev) >= dedupe_dur)
+                            };
 
                             // 1. PSKReporter fan-out (propagation spot)
                             if let Some(ref fwd) = psk_forward {
-                                if fwd(&ev) {
+                                if fresh(&dedup, Sink::Psk) && fwd(&ev) {
                                     stats_bg.psk_forwarded.fetch_add(1, Ordering::Relaxed);
-                                    any_delivered = true;
+                                    dedup.insert(key(Sink::Psk), now);
                                 }
                             }
 
                             // 2. APRS-IS fan-out (Beacon / Balloon / WX / T# / Text / Ext / Pos)
                             if let Some(ref mut a) = aprs {
-                                if let Some(pkt) = format_ohfd_aprs_packet(&ev, &cfg.local_callsign) {
-                                    match a.send_packet(&pkt) {
-                                        Ok(()) => {
-                                            stats_bg.aprs_sent.fetch_add(1, Ordering::Relaxed);
-                                            any_delivered = true;
-                                            emit_event(&event_sink, "aprs_sent", &ev.full_callsign, &ev.mode, None);
-                                        }
-                                        Err(e) => {
-                                            stats_bg.aprs_errors.fetch_add(1, Ordering::Relaxed);
-                                            stats_bg.set_err(e.clone());
-                                            emit_event(&event_sink, "aprs_error", &ev.full_callsign, &ev.mode, Some(&e));
+                                if fresh(&dedup, Sink::Aprs) {
+                                    if let Some(pkt) = format_ohfd_aprs_packet(&ev, &local_call) {
+                                        match a.send_packet(&pkt) {
+                                            Ok(()) => {
+                                                stats_bg.aprs_sent.fetch_add(1, Ordering::Relaxed);
+                                                dedup.insert(key(Sink::Aprs), now);
+                                                emit_event(&event_sink, "aprs_sent", &ev.full_callsign, &ev.mode, None);
+                                            }
+                                            Err(e) => {
+                                                stats_bg.aprs_errors.fetch_add(1, Ordering::Relaxed);
+                                                stats_bg.set_err(e.clone());
+                                                emit_event(&event_sink, "aprs_error", &ev.full_callsign, &ev.mode, Some(&e));
+                                            }
                                         }
                                     }
                                 }
@@ -294,38 +349,32 @@ impl OhfIgate {
 
                             // 3. SondeHub Amateur fan-out (Schema 1 Balloon)
                             if let Some(ref mut sh) = sondehub {
-                                if let Some(body) = format_sondehub_payload(
-                                    &ev,
-                                    &cfg.local_callsign,
-                                    &cfg.local_grid,
-                                    &cfg.software_version,
-                                ) {
-                                    let body_s = body.to_string();
-                                    match sh.put_json(&cfg.sondehub_url, &body_s) {
-                                        Ok(()) => {
-                                            stats_bg.sondehub_sent.fetch_add(1, Ordering::Relaxed);
-                                            any_delivered = true;
-                                            emit_event(&event_sink, "sondehub_sent", &ev.full_callsign, &ev.mode, None);
-                                        }
-                                        Err(e) => {
-                                            stats_bg.sondehub_errors.fetch_add(1, Ordering::Relaxed);
-                                            stats_bg.set_err(e.clone());
-                                            emit_event(&event_sink, "sondehub_error", &ev.full_callsign, &ev.mode, Some(&e));
+                                if fresh(&dedup, Sink::SondeHub) {
+                                    if let Some(body) = format_sondehub_payload(
+                                        &ev,
+                                        &local_call,
+                                        &cfg.local_grid,
+                                        &cfg.software_version,
+                                    ) {
+                                        let body_s = body.to_string();
+                                        match sh.put_json(&cfg.sondehub_url, &body_s) {
+                                            Ok(()) => {
+                                                stats_bg.sondehub_sent.fetch_add(1, Ordering::Relaxed);
+                                                dedup.insert(key(Sink::SondeHub), now);
+                                                emit_event(&event_sink, "sondehub_sent", &ev.full_callsign, &ev.mode, None);
+                                            }
+                                            Err(e) => {
+                                                stats_bg.sondehub_errors.fetch_add(1, Ordering::Relaxed);
+                                                stats_bg.set_err(e.clone());
+                                                emit_event(&event_sink, "sondehub_error", &ev.full_callsign, &ev.mode, Some(&e));
+                                            }
                                         }
                                     }
                                 }
                             }
-
-                            // Only suppress duplicates when at least one sink accepted the frame.
-                            if any_delivered {
-                                dedup.insert(key, now);
-                                if dedup.len() > 2048 {
-                                    dedup.retain(|_, ts| now.duration_since(*ts) < dedupe_dur * 2);
-                                }
-                            }
                         }
                         IgateMsg::Tnc2 { src, payload } => {
-                            if same_base_call(&src, &cfg.local_callsign) {
+                            if same_base_call(&src, &local_call) {
                                 continue;
                             }
                             if let Some(ref mut a) = aprs {
@@ -336,7 +385,7 @@ impl OhfIgate {
                                         continue;
                                     }
                                 }
-                                if let Some(pkt) = format_tnc2_relay_packet(&src, &payload, &cfg.local_callsign) {
+                                if let Some(pkt) = format_tnc2_relay_packet(&src, &payload, &local_call) {
                                     match a.send_packet(&pkt) {
                                         Ok(()) => {
                                             stats_bg.aprs_sent.fetch_add(1, Ordering::Relaxed);
@@ -489,6 +538,7 @@ mod tests {
 
         let ev = OhfdDecodeEvent {
             ts_utc: "2026-12-18T20:00:00Z".into(),
+            frame_start_utc: None,
             reporter_callsign: "K7RX".into(),
             reporter_grid: "CN85".into(),
             mode: "OHFD60".into(),
@@ -574,6 +624,7 @@ mod tests {
         );
         let ev = OhfdDecodeEvent {
             ts_utc: "2026-12-18T20:00:00Z".into(),
+            frame_start_utc: None,
             reporter_callsign: "K7RX".into(),
             reporter_grid: "CN85".into(),
             mode: "OHFD30".into(),
@@ -602,5 +653,142 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 2);
         assert_eq!(igate.stats().aprs_errors, 1);
         assert_eq!(igate.stats().aprs_sent, 2);
+    }
+
+    fn balloon_event(seq: u8) -> OhfdDecodeEvent {
+        OhfdDecodeEvent {
+            ts_utc: "2026-12-18T20:00:00Z".into(),
+            frame_start_utc: None,
+            reporter_callsign: "K7RX".into(),
+            reporter_grid: "CN85".into(),
+            mode: "OHFD30".into(),
+            rf_freq_hz: Some(14_074_000.0),
+            carrier_hz: 2600.0,
+            snr_2500_db: -20.0,
+            drift_hz_per_min: 0.0,
+            decoder_stage: "BP".into(),
+            full_callsign: "NT7S-11".into(),
+            grid: Some("CN85kb".into()),
+            power_dbm: Some(10),
+            seq,
+            schema: 1,
+            payload: json!({"kind":"balloon","altitude_m":1000 + u64::from(seq) * 100}),
+            raw_hex: "00".repeat(15),
+        }
+    }
+
+    /// PR #87 review: consecutive balloon frames (new seq, new telemetry) inside the dedupe
+    /// window must all be delivered; only a re-report of the same frame is suppressed.
+    #[test]
+    fn distinct_seq_frames_inside_window_are_all_delivered() {
+        let sh_out = Arc::new(Mutex::new(Vec::new()));
+        let cfg = IgateConfig {
+            local_callsign: "K7RX".into(),
+            sondehub_enabled: true,
+            ..Default::default()
+        };
+        let igate = OhfIgate::start_with_transports(
+            cfg,
+            None,
+            Some(Box::new(MockHttp(Arc::clone(&sh_out)))),
+            None,
+            None,
+        );
+        for seq in [0u8, 1, 2, 3, 3] {
+            igate.submit_ohfd(balloon_event(seq));
+        }
+        thread::sleep(Duration::from_millis(150));
+        igate.stop();
+        assert_eq!(sh_out.lock().unwrap().len(), 4, "seq 0..=3 delivered once each");
+    }
+
+    /// PR #87 review: when PSKReporter accepts a frame but APRS-IS fails, the APRS-IS upload
+    /// must still be retried on the next report (duplicates are tracked per sink).
+    #[test]
+    fn failed_sink_is_retried_even_when_another_sink_accepted() {
+        struct FailOnce {
+            failed: bool,
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+        impl AprsIsTransport for FailOnce {
+            fn send_packet(&mut self, line: &str) -> Result<(), String> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err("down".into());
+                }
+                self.sent.lock().unwrap().push(line.to_owned());
+                Ok(())
+            }
+        }
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let psk_n = Arc::new(AtomicU64::new(0));
+        let psk_c = Arc::clone(&psk_n);
+        let cfg = IgateConfig {
+            local_callsign: "K7RX".into(),
+            aprs_enabled: true,
+            pskreporter_ohfd_enabled: true,
+            ..Default::default()
+        };
+        let igate = OhfIgate::start_with_transports(
+            cfg,
+            Some(Box::new(FailOnce { failed: false, sent: Arc::clone(&sent) })),
+            None,
+            Some(Arc::new(move |_ev| {
+                psk_c.fetch_add(1, Ordering::SeqCst);
+                true
+            })),
+            None,
+        );
+        let mut ev = balloon_event(5);
+        ev.schema = 0;
+        ev.payload = json!({"kind":"beacon","caps":0,"tag":""});
+        igate.submit_ohfd(ev.clone());
+        igate.submit_ohfd(ev);
+        thread::sleep(Duration::from_millis(150));
+        igate.stop();
+        assert_eq!(psk_n.load(Ordering::SeqCst), 1, "PSKReporter gets the frame once");
+        assert_eq!(sent.lock().unwrap().len(), 1, "APRS-IS retried after its own failure");
+    }
+
+    /// PR #87 review: a live callsign change (e.g. TNC `MYCALL`) must reach the APRS-IS login
+    /// and the `qAO` path instead of the startup callsign.
+    #[test]
+    fn live_callsign_change_updates_login_and_qao_path() {
+        struct Rec {
+            logins: Arc<Mutex<Vec<String>>>,
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+        impl AprsIsTransport for Rec {
+            fn send_packet(&mut self, line: &str) -> Result<(), String> {
+                self.sent.lock().unwrap().push(line.to_owned());
+                Ok(())
+            }
+            fn set_login_callsign(&mut self, c: &str) {
+                self.logins.lock().unwrap().push(c.to_owned());
+            }
+        }
+        let logins = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let live = Arc::new(Mutex::new("N0CALL-10".to_owned()));
+        let live_c = Arc::clone(&live);
+        let cfg = IgateConfig {
+            local_callsign: "N0CALL-10".into(),
+            aprs_enabled: true,
+            callsign_source: Some(Arc::new(move || live_c.lock().unwrap().clone())),
+            ..Default::default()
+        };
+        let igate = OhfIgate::start_with_transports(
+            cfg,
+            Some(Box::new(Rec { logins: Arc::clone(&logins), sent: Arc::clone(&sent) })),
+            None,
+            None,
+            None,
+        );
+        *live.lock().unwrap() = "NT7S-10".into();
+        igate.submit_tnc2("W7AW", b">hello");
+        thread::sleep(Duration::from_millis(150));
+        igate.stop();
+        assert_eq!(*logins.lock().unwrap(), vec!["NT7S-10".to_owned()]);
+        assert_eq!(sent.lock().unwrap()[0], "W7AW>APOHF1,qAO,NT7S-10:>hello");
     }
 }

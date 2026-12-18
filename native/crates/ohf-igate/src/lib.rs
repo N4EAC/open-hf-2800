@@ -20,7 +20,7 @@ pub use aprs::{
     AprsIsTransport, TcpAprsIsTransport, DEFAULT_APRS_HOST, DEFAULT_APRS_PORT,
 };
 pub use fanout::{
-    IgateConfig, IgateEventSink, IgateStatsSnapshot, OhfIgate, PskForwardFn,
+    CallsignSourceFn, IgateConfig, IgateEventSink, IgateStatsSnapshot, OhfIgate, PskForwardFn,
     DEFAULT_DEDUPE_SEC,
 };
 pub use model::{aprs_passcode, grid_to_lat_lon, OhfdDecodeEvent};
