@@ -164,6 +164,13 @@ pub fn seed_demo_state(st: &mut AppState) {
         qsy_auto_same_band: true,
         qsy_auto_bands: vec!["40m".into(), "20m".into()],
         pskreporter_active: Some(true),
+        ohfd_enabled: Some(true),
+        ohfd_center_hz: Some(2600.0),
+        ohfd_rx_count: 0,
+        ohfd_tx_count: 0,
+        ohfd_last_scan_ms: Some(12.0),
+        ohfd_last_error: None,
+        ohfd_log_path: None,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

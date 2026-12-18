@@ -31,6 +31,7 @@ pub enum UiFeature {
     RoundtableAndBulletins,
     CoordinatedCatQsy,
     PskReporterSpotting,
+    DeepSnrOhfd,
 }
 
 impl UiFeature {
@@ -58,6 +59,7 @@ impl UiFeature {
         Self::RoundtableAndBulletins,
         Self::CoordinatedCatQsy,
         Self::PskReporterSpotting,
+        Self::DeepSnrOhfd,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -85,6 +87,7 @@ impl UiFeature {
             Self::RoundtableAndBulletins => "#TALKGROUP Roundtable, 1-Hop Relay & FLAMP Bulletins",
             Self::CoordinatedCatQsy => "Fail-Safe Coordinated CAT QSY (QSY_REQ/ACK & Rollback)",
             Self::PskReporterSpotting => "Opt-In PSKReporter Spotting (receiver-only)",
+            Self::DeepSnrOhfd => "Deep-SNR OHFD30/60/120 Beacon & Telemetry (2600 Hz)",
         }
     }
 }
@@ -179,7 +182,8 @@ mod tests {
                 | UiFeature::BandplanProfiles
                 | UiFeature::RoundtableAndBulletins
                 | UiFeature::CoordinatedCatQsy
-                | UiFeature::PskReporterSpotting => seen.contains(&f),
+                | UiFeature::PskReporterSpotting
+                | UiFeature::DeepSnrOhfd => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

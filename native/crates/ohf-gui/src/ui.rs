@@ -21,6 +21,7 @@ use ohf_proto::{
     CallingPreset, ProfileSource, StreamId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ,
 };
 
+use crate::deep_snr_tab::{show_deep_snr_tab, DeepSnrTabState};
 use crate::rf_deck::show_rf_deck;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub enum ActiveTab {
     ChatFiles,
     RapidQso,
     Roundtable,
+    DeepSnr,
     Winlink,
     Setup,
 }
@@ -127,6 +129,11 @@ pub struct OhfGuiApp {
     pending_qsy_cfg_push: Option<(Option<bool>, Option<Vec<String>>)>,
     qsy_auto_bands_input: String,
     qsy_auto_bands_err: Option<String>,
+    // Setup & Deep-SNR tab: OHFD30/60/120 center frequency input, deferred live actions & tab state.
+    ohfd_center_input: String,
+    ohfd_center_err: Option<String>,
+    pending_ohfd_cfg_push: Option<(Option<bool>, Option<f32>)>,
+    deep_snr_tab: DeepSnrTabState,
     // Setup Step 4: live/momentary TX calibration & real-time Digital TX Gain streaming.
     cal_mode: CalibrateMode,
     cal_hold_active: bool,
@@ -167,6 +174,7 @@ impl OhfGuiApp {
             tx_expire_text,
             default_tg_text,
             auto_bands_text,
+            ohfd_center_text,
             narrow_only_init,
             cq_text_init,
         ) = {
@@ -183,6 +191,7 @@ impl OhfGuiApp {
                 ohf_app::config::format_tx_expire_input(st.config.effective_tx_expire_sec()),
                 ohf_app::config::format_default_talkgroups(&st.config.default_talkgroups),
                 ohf_app::config::format_auto_bands(&st.config.qsy_auto_bands),
+                format!("{:.0}", st.config.ohfd_center_hz),
                 st.config.narrow_only,
                 // Same expanded `rapid_qso_cq` text the TUI `/cq` and `/autocq` send by default.
                 format_rapid_qso_cq(
@@ -279,6 +288,10 @@ impl OhfGuiApp {
             pending_qsy_cfg_push: None,
             qsy_auto_bands_input: auto_bands_text,
             qsy_auto_bands_err: None,
+            ohfd_center_input: ohfd_center_text,
+            ohfd_center_err: None,
+            pending_ohfd_cfg_push: None,
+            deep_snr_tab: DeepSnrTabState::default(),
             cal_mode: CalibrateMode::BurstG4,
             cal_hold_active: false,
             cal_started_at: None,
@@ -2870,7 +2883,16 @@ impl OhfGuiApp {
 
         egui::ScrollArea::vertical().id_salt("setup_scroll").show(ui, |ui| {
             let mut refresh_clicked = false;
+            let mut open_deep_snr_clicked = false;
             let mut st = self.ctrl.state.lock().unwrap();
+            let ohfd_status_snap = st.link_status.as_ref().map(|ls| {
+                (
+                    ls.ohfd_enabled.unwrap_or(st.config.ohfd_enabled),
+                    ls.ohfd_center_hz.unwrap_or(st.config.ohfd_center_hz),
+                    ls.ohfd_rx_count,
+                    ls.ohfd_tx_count,
+                )
+            });
             // fix11: what the running daemon reports it uses (None = not connected, or a daemon older than fix11).
             let running_busy: Option<(String, f32)> = if is_connected {
                 st.link_status.as_ref().and_then(|ls| {
@@ -3101,6 +3123,77 @@ impl OhfGuiApp {
                                     .color(Color32::from_rgb(245, 200, 100)),
                             );
                         }
+                    });
+                    ui.end_row();
+
+                    ui.label("Deep-SNR (OHFD):");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let en_resp = ui.checkbox(
+                                &mut cfg.ohfd_enabled,
+                                "Listen on OHFD30/60/120 (200 Hz async sub-band)",
+                            );
+                            if en_resp.changed() {
+                                let hz = self.pending_ohfd_cfg_push.take().and_then(|(_, h)| h);
+                                self.pending_ohfd_cfg_push = Some((Some(cfg.ohfd_enabled), hz));
+                            }
+                            ui.label("Center (Hz):");
+                            let hz_resp = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ohfd_center_input)
+                                        .desired_width(64.0)
+                                        .hint_text("2600"),
+                                )
+                                .on_hover_text(
+                                    "Center audio frequency for the 200 Hz OHFD sub-band (default 2600 Hz = 2500–2700 Hz, clear of narrow slots S1–S4).",
+                                );
+                            if hz_resp.changed() {
+                                match self.ohfd_center_input.trim().parse::<f32>() {
+                                    Ok(v) if v.is_finite() && (400.0..=3_200.0).contains(&v) => {
+                                        cfg.ohfd_center_hz = v;
+                                        self.ohfd_center_err = None;
+                                    }
+                                    _ => {
+                                        self.ohfd_center_err =
+                                            Some("Enter 400..3200 Hz".to_owned());
+                                    }
+                                }
+                            }
+                            if ui
+                                .small_button("Apply")
+                                .on_hover_text("Push OHFD enabled/center frequency to the running daemon")
+                                .clicked()
+                                && self.ohfd_center_err.is_none()
+                            {
+                                self.pending_ohfd_cfg_push =
+                                    Some((Some(cfg.ohfd_enabled), Some(cfg.ohfd_center_hz)));
+                            }
+                        });
+                        if let Some(err) = &self.ohfd_center_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(255, 130, 120)),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if let Some((en, hz, rx, tx)) = &ohfd_status_snap {
+                                let state_txt = if *en {
+                                    format!("RX {rx} · TX {tx} · {hz:.0} Hz")
+                                } else {
+                                    format!("OFF · RX {rx} · TX {tx}")
+                                };
+                                ui.label(
+                                    RichText::new(state_txt)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(165, 190, 210)),
+                                );
+                            }
+                            if ui.small_button("Open Deep-SNR Tab →").clicked() {
+                                open_deep_snr_clicked = true;
+                            }
+                        });
                     });
                     ui.end_row();
 
@@ -3709,6 +3802,12 @@ impl OhfGuiApp {
             }
             if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
                 self.ctrl.set_qsy_config_live(same, bands);
+            }
+            if let Some((en, hz)) = self.pending_ohfd_cfg_push.take() {
+                self.ctrl.set_ohfd_config_live(en, hz, None);
+            }
+            if open_deep_snr_clicked {
+                self.tab = ActiveTab::DeepSnr;
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
@@ -4380,6 +4479,9 @@ impl eframe::App for OhfGuiApp {
             if let Some((same, bands)) = self.pending_qsy_cfg_push.take() {
                 self.ctrl.set_qsy_config_live(same, bands);
             }
+            if let Some((en, hz)) = self.pending_ohfd_cfg_push.take() {
+                self.ctrl.set_ohfd_config_live(en, hz, None);
+            }
             let session_connected_now = {
                 let st = self.ctrl.state.lock().unwrap();
                 matches!(st.conn_state, ConnectionState::Connected { .. })
@@ -4408,6 +4510,7 @@ impl eframe::App for OhfGuiApp {
                 ui.selectable_value(&mut self.tab, ActiveTab::ChatFiles, "💬 Chat & Files");
                 ui.selectable_value(&mut self.tab, ActiveTab::RapidQso, "⚡ Rapid QSO (4-Slot)");
                 ui.selectable_value(&mut self.tab, ActiveTab::Roundtable, "🌐 Roundtable");
+                ui.selectable_value(&mut self.tab, ActiveTab::DeepSnr, "📡 Deep-SNR (OHFD)");
                 ui.selectable_value(&mut self.tab, ActiveTab::Winlink, "✉ Winlink / Pat");
                 ui.selectable_value(&mut self.tab, ActiveTab::Setup, "⚙ Setup & Calibration");
             });
@@ -4417,6 +4520,20 @@ impl eframe::App for OhfGuiApp {
                 ActiveTab::ChatFiles => self.show_chat_files_tab(ui),
                 ActiveTab::RapidQso => self.show_rapid_qso_tab(ui),
                 ActiveTab::Roundtable => self.show_roundtable_tab(ui),
+                ActiveTab::DeepSnr => {
+                    let is_conn = matches!(
+                        self.ctrl.state.lock().unwrap().conn_state,
+                        ConnectionState::Connected { .. }
+                    );
+                    show_deep_snr_tab(
+                        ui,
+                        &self.ctrl,
+                        &mut self.deep_snr_tab,
+                        &mut self.ohfd_center_input,
+                        &mut self.ohfd_center_err,
+                        is_conn,
+                    );
+                }
                 ActiveTab::Winlink => self.show_winlink_tab(ui),
                 ActiveTab::Setup => self.show_setup_tab(ui),
             }
@@ -6266,6 +6383,9 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::PskReporterSpotting => FeatureSupport::Supported(
                 "Setup & Calibration opt-in PSKReporter checkbox plus optional Antenna and Rig fields",
+            ),
+            UiFeature::DeepSnrOhfd => FeatureSupport::Supported(
+                "Dedicated Deep-SNR (OHFD) tab with zoomed slow waterfall (0.78 Hz/bin, 1s/2s scroll), OHFD30/60/120 TX controls, heard table, IQ dump, Setup shortcut, and D waterfall overlay",
             ),
         }
     }

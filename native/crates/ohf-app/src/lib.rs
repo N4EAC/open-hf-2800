@@ -48,15 +48,18 @@ pub use state::{
     dgram_state_from_link_status, format_rapid_qso_cq, format_rf_freq_mhz, sync_auto_cq_text,
     pack_file_stream_payload, rapid_qso_gear, read_bulletin_file, telemetry_wake_interval,
     AppController, AppState, AutoCqStatus, BulletinItem, ChatMessage, ChatTxStatus,
-    ConnectionState, FileTransferItem, HeardEntry, PendingQsyConfirm, PendingQsyPrompt,
-    QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
+    ConnectionState, FileTransferItem, HeardEntry, OhfdRxRecord, PendingQsyConfirm,
+    PendingQsyPrompt, QsoFeedItem, TalkgroupMessage, TelemetryWakePacer, TransferDir, NARROW_QSO_GEAR,
     SOFTWARE_RENDERER_MAX_WAKE_FPS,
 };
 pub use updater::{
     detect_install_kind, ApplyUpdateResult, InstallKind, LinuxPkgManager, ReleaseAsset,
     ReleaseInfo, UpdateCheckOutcome, UpdateState, CURRENT_VERSION, GITHUB_RELEASES_PAGE,
 };
-pub use waterfall::{WaterfallStore, WATERFALL_BINS, WATERFALL_HISTORY_ROWS};
+pub use waterfall::{
+    colormap_rgb, downsample_u8_max, OhfdWaterfallStore, StampedOhfdTag, WaterfallStore,
+    OHFD_WF_BINS, OHFD_WF_HISTORY_ROWS, WATERFALL_BINS, WATERFALL_HISTORY_ROWS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -429,6 +432,13 @@ winlink_enabled = true
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
             pskreporter_active: None,
+            ohfd_enabled: None,
+            ohfd_center_hz: None,
+            ohfd_rx_count: 0,
+            ohfd_tx_count: 0,
+            ohfd_last_scan_ms: None,
+            ohfd_last_error: None,
+            ohfd_log_path: None,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -576,6 +586,13 @@ winlink_enabled = true
                 qsy_auto_same_band: true,
                 qsy_auto_bands: vec![],
                 pskreporter_active: None,
+            ohfd_enabled: None,
+            ohfd_center_hz: None,
+            ohfd_rx_count: 0,
+            ohfd_tx_count: 0,
+            ohfd_last_scan_ms: None,
+            ohfd_last_error: None,
+            ohfd_log_path: None,
             }
         }
 
@@ -939,6 +956,13 @@ winlink_enabled = true
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
             pskreporter_active: None,
+            ohfd_enabled: None,
+            ohfd_center_hz: None,
+            ohfd_rx_count: 0,
+            ohfd_tx_count: 0,
+            ohfd_last_scan_ms: None,
+            ohfd_last_error: None,
+            ohfd_log_path: None,
         };
         st.link_status = Some(ls);
 
@@ -1194,6 +1218,30 @@ winlink_enabled = true
         }
         let second = log.lock().unwrap()[1].clone();
         assert_eq!(second["confirmed"], serde_json::json!(true));
+    }
+
+    /// Deep-SNR review: a station callsign with an SSID (`NT7S-7`) must reach `OHFD_TX` as
+    /// base callsign + native SSID; `NT7S-7` as the callsign is rejected by the OHFD encoder.
+    #[test]
+    fn ohfd_tx_splits_station_ssid_into_native_field() {
+        use crate::testkit::FakeDaemon;
+        assert_eq!(crate::state::split_callsign_ssid("nt7s-7"), ("NT7S".into(), 7));
+        assert_eq!(crate::state::split_callsign_ssid("NT7S"), ("NT7S".into(), 0));
+        assert_eq!(crate::state::split_callsign_ssid("NT7S-99"), ("NT7S-99".into(), 0));
+        let cfg = ClientConfig {
+            callsign: "NT7S-7".into(),
+            ..ClientConfig::default()
+        };
+        let ctrl = std::sync::Arc::new(crate::state::AppController::new(
+            cfg,
+            std::sync::Arc::new(|| {}),
+        ));
+        let (conn, log) = FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
+        ctrl.attach_connection_for_test(conn);
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        let cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("OHFD_TX must be sent");
+        assert_eq!(cmd["callsign"], serde_json::json!("NT7S"), "{cmd}");
+        assert_eq!(cmd["ssid"], serde_json::json!(7), "{cmd}");
     }
 
     #[test]
@@ -1452,6 +1500,13 @@ winlink_enabled = true
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
             pskreporter_active: None,
+            ohfd_enabled: None,
+            ohfd_center_hz: None,
+            ohfd_rx_count: 0,
+            ohfd_tx_count: 0,
+            ohfd_last_scan_ms: None,
+            ohfd_last_error: None,
+            ohfd_log_path: None,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {

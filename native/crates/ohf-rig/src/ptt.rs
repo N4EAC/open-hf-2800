@@ -75,10 +75,34 @@ fn lock_tolerant<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct PttWatchdog {
     inner: Arc<dyn PttDriver>,
     max_tx_sec: f64,
+    active_max_tx_bits: Arc<std::sync::atomic::AtomicU64>,
+    timeout_leases: Arc<Mutex<Vec<(u64, f64)>>>,
+    next_lease_id: AtomicU64,
     lock: Arc<Mutex<Option<Instant>>>,
     closed: Arc<AtomicBool>,
     trip_count: Arc<AtomicU64>,
     monitor_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// RAII guard releasing a temporary [`PttWatchdog`] timeout lease on drop (even on panic or
+/// out-of-order release across concurrent callers).
+pub struct WatchdogTimeoutGuard {
+    active_max_tx_bits: Arc<std::sync::atomic::AtomicU64>,
+    timeout_leases: Arc<Mutex<Vec<(u64, f64)>>>,
+    base_max_tx_sec: f64,
+    lease_id: u64,
+}
+
+impl Drop for WatchdogTimeoutGuard {
+    fn drop(&mut self) {
+        let mut leases = lock_tolerant(&self.timeout_leases);
+        leases.retain(|&(id, _)| id != self.lease_id);
+        let eff = leases
+            .iter()
+            .fold(self.base_max_tx_sec, |acc, &(_, v)| acc.max(v));
+        self.active_max_tx_bits
+            .store(eff.to_bits(), Ordering::SeqCst);
+    }
 }
 
 impl PttWatchdog {
@@ -88,7 +112,15 @@ impl PttWatchdog {
         max_tx_sec: f64,
         on_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, PttError> {
-        let max_tx = max_tx_sec.max(0.2);
+        let max_tx = if max_tx_sec.is_finite() {
+            max_tx_sec.max(0.2)
+        } else {
+            25.0
+        };
+        let active_max_tx_bits = Arc::new(std::sync::atomic::AtomicU64::new(max_tx.to_bits()));
+        let timeout_leases = Arc::new(Mutex::new(Vec::<(u64, f64)>::new()));
+        let next_lease_id = AtomicU64::new(1);
+        let active_bg = Arc::clone(&active_max_tx_bits);
         let lock = Arc::new(Mutex::new(None::<Instant>));
         let closed = Arc::new(AtomicBool::new(false));
         let trip_count = Arc::new(AtomicU64::new(0));
@@ -104,10 +136,18 @@ impl PttWatchdog {
                 while !closed_bg.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(50));
                     let mut tripped = false;
+                    let mut tripped_max = max_tx;
                     {
                         let mut guard = lock_tolerant(&lock_bg);
+                        let raw_max = f64::from_bits(active_bg.load(Ordering::SeqCst));
+                        let cur_max = if raw_max.is_finite() {
+                            raw_max.max(0.2)
+                        } else {
+                            max_tx
+                        };
                         if let Some(started) = *guard {
-                            if started.elapsed().as_secs_f64() >= max_tx {
+                            if started.elapsed().as_secs_f64() >= cur_max {
+                                tripped_max = cur_max;
                                 *guard = None;
                                 tripped = true;
                                 if let Some(ref cb) = on_timeout {
@@ -127,7 +167,7 @@ impl PttWatchdog {
                     if tripped {
                         eprintln!(
                             "[WATCHDOG] TX exceeded {:.1}s limit — FORCED PTT OFF! (trips={})",
-                            max_tx,
+                            tripped_max,
                             trips_bg.load(Ordering::SeqCst)
                         );
                     }
@@ -137,11 +177,43 @@ impl PttWatchdog {
         Ok(Self {
             inner,
             max_tx_sec: max_tx,
+            active_max_tx_bits,
+            timeout_leases,
+            next_lease_id,
             lock,
             closed,
             trip_count,
             monitor_thread: Mutex::new(Some(handle)),
         })
+    }
+
+    /// Temporarily extend the watchdog TOT (to at most `125.0` s, never below `max_tx_sec`) for a single
+    /// bounded deep-SNR beacon transmission (`OHFD30`/`OHFD60`/`OHFD120`). Tracks concurrent
+    /// leases so out-of-order drops always restore back to `max_tx_sec`. Non-finite inputs
+    /// fall back to `max_tx_sec` so the TOT can never be disabled.
+    pub fn with_extended_timeout(&self, temp_max_sec: f64) -> WatchdogTimeoutGuard {
+        let clamped = if temp_max_sec.is_finite() {
+            // Not `clamp(max_tx_sec, 125.0)`: that panics when the operator's `--tx-timeout`
+            // exceeds 125 s. Cap the extension at 125 s, but never shorten the configured TOT.
+            temp_max_sec.min(125.0).max(self.max_tx_sec)
+        } else {
+            self.max_tx_sec
+        };
+        let lease_id = self.next_lease_id.fetch_add(1, Ordering::SeqCst);
+        let mut leases = lock_tolerant(&self.timeout_leases);
+        leases.push((lease_id, clamped));
+        let eff = leases
+            .iter()
+            .fold(self.max_tx_sec, |acc, &(_, v)| acc.max(v));
+        self.active_max_tx_bits
+            .store(eff.to_bits(), Ordering::SeqCst);
+        drop(leases);
+        WatchdogTimeoutGuard {
+            active_max_tx_bits: Arc::clone(&self.active_max_tx_bits),
+            timeout_leases: Arc::clone(&self.timeout_leases),
+            base_max_tx_sec: self.max_tx_sec,
+            lease_id,
+        }
     }
 
     pub fn max_tx_sec(&self) -> f64 {
@@ -1398,5 +1470,57 @@ mod tests {
         for bad in [0.0, 99_999.0, 1_500_000_001.0, f64::NAN] {
             assert!(format_kenwood_fa_set(bad).is_err(), "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn watchdog_extended_timeout_handles_nan_and_out_of_order_drops() {
+        let wd = PttWatchdog::new(Arc::new(VoxPtt), 25.0, None).unwrap();
+        // NaN / Inf must never disable the TOT.
+        {
+            let _g_nan = wd.with_extended_timeout(f64::NAN);
+            let cur = f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst));
+            assert_eq!(cur, 25.0);
+        }
+        {
+            let _g_inf = wd.with_extended_timeout(f64::INFINITY);
+            let cur = f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst));
+            assert_eq!(cur, 25.0);
+        }
+        // Out-of-order release: OHFD120 (115s) starts first, OHFD30 (35s) starts second,
+        // OHFD120 drops first, OHFD30 drops second -> MUST restore to 25.0s, never stick at 115s.
+        let g120 = wd.with_extended_timeout(115.0);
+        let g30 = wd.with_extended_timeout(35.0);
+        assert_eq!(
+            f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)),
+            115.0
+        );
+        drop(g120);
+        assert_eq!(
+            f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)),
+            35.0
+        );
+        drop(g30);
+        assert_eq!(
+            f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)),
+            25.0
+        );
+        wd.close();
+    }
+
+    /// Deep-SNR review: an operator `--tx-timeout` above 125 s must not panic (`f64::clamp`
+    /// with min > max) and must not be shortened by an OHFD beacon lease.
+    #[test]
+    fn watchdog_extended_timeout_with_tot_above_125s_keeps_configured_tot() {
+        let wd = PttWatchdog::new(Arc::new(VoxPtt), 180.0, None).unwrap();
+        {
+            let _g = wd.with_extended_timeout(40.0);
+            assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
+        }
+        {
+            let _g = wd.with_extended_timeout(300.0);
+            assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
+        }
+        assert_eq!(f64::from_bits(wd.active_max_tx_bits.load(Ordering::SeqCst)), 180.0);
+        wd.close();
     }
 }

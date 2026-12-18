@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod deep_snr_tab;
 mod demo_seed;
 mod rf_deck;
 mod ui;

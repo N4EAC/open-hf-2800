@@ -8,7 +8,9 @@ use eframe::egui_wgpu;
 use ohf_app::{
     summarize_channel_health, AppController, ColormapKind, HealthLevel, PassbandEdgeStats,
 };
-use ohf_proto::{q12_to_f32, state_flags, GearId, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
+use ohf_proto::{
+    q12_to_f32, state_flags, GearId, DEFAULT_NARROW_SLOTS_HZ, OHFD_SUBBAND_BW_HZ, USB_CARRIER_HZ,
+};
 
 use crate::waterfall_gpu::WaterfallPaintCallback;
 
@@ -60,6 +62,8 @@ fn show_spectrum_and_waterfall(
         peak_hold,
         narrow_only,
         slots_active,
+        ohfd_active,
+        ohfd_center_hz,
         active_slot,
         total_rows,
         tags,
@@ -71,6 +75,13 @@ fn show_spectrum_and_waterfall(
         let slots_active = match st.link_status.as_ref() {
             Some(ls) => !ls.narrow_slots_hz.is_empty(),
             None => st.config.narrow_slots_enabled,
+        };
+        let (ohfd_active, ohfd_center_hz) = match st.link_status.as_ref() {
+            Some(ls) => (
+                ls.ohfd_enabled.unwrap_or(st.config.ohfd_enabled),
+                ls.ohfd_center_hz.unwrap_or(st.config.ohfd_center_hz),
+            ),
+            None => (st.config.ohfd_enabled, st.config.ohfd_center_hz),
         };
         let narrow_only = st
             .link_status
@@ -86,6 +97,8 @@ fn show_spectrum_and_waterfall(
             st.config.peak_hold,
             narrow_only,
             slots_active,
+            ohfd_active,
+            ohfd_center_hz,
             st.active_slot_hz,
             st.waterfall.total_rows,
             st.waterfall.tags.clone(),
@@ -148,8 +161,20 @@ fn show_spectrum_and_waterfall(
         );
     }
 
-    // Passband / 4-Slot overlay on spectrum
-    draw_slot_overlays(&sp, spec_rect, max_hz, narrow_only, slots_active, active_slot, true);
+    // Passband / 4-Slot / Deep-SNR OHFD overlay on spectrum
+    draw_slot_overlays(
+        &sp,
+        spec_rect,
+        SlotOverlayOpts {
+            max_hz,
+            narrow_only,
+            slots_active,
+            ohfd_active,
+            ohfd_center_hz,
+            active_slot_hz: active_slot,
+            show_labels: true,
+        },
+    );
 
     // Peak-hold & live spectrum traces
     if spec_db.len() >= 2 {
@@ -204,7 +229,19 @@ fn show_spectrum_and_waterfall(
     ));
 
     let wp = ui.painter_at(wf_rect);
-    draw_slot_overlays(&wp, wf_rect, max_hz, narrow_only, slots_active, active_slot, false);
+    draw_slot_overlays(
+        &wp,
+        wf_rect,
+        SlotOverlayOpts {
+            max_hz,
+            narrow_only,
+            slots_active,
+            ohfd_active,
+            ohfd_center_hz,
+            active_slot_hz: active_slot,
+            show_labels: false,
+        },
+    );
 
     // Draw scrolling decoded callsign tags anchored to `row_seq`
     for stamped in &tags {
@@ -348,15 +385,26 @@ fn show_spectrum_and_waterfall(
     });
 }
 
-fn draw_slot_overlays(
-    p: &egui::Painter,
-    rect: Rect,
+struct SlotOverlayOpts {
     max_hz: f32,
     narrow_only: bool,
     slots_active: bool,
+    ohfd_active: bool,
+    ohfd_center_hz: f32,
     active_slot_hz: f32,
     show_labels: bool,
-) {
+}
+
+fn draw_slot_overlays(p: &egui::Painter, rect: Rect, opts: SlotOverlayOpts) {
+    let SlotOverlayOpts {
+        max_hz,
+        narrow_only,
+        slots_active,
+        ohfd_active,
+        ohfd_center_hz,
+        active_slot_hz,
+        show_labels,
+    } = opts;
     let hz_to_x = |hz: f32| rect.left() + (hz / max_hz.max(1.0)).clamp(0.0, 1.0) * rect.width();
 
     if !narrow_only {
@@ -420,6 +468,32 @@ fn draw_slot_overlays(
                     Color32::from_rgba_unmultiplied(160, 185, 200, 150)
                 },
             );
+        }
+    }
+
+    // Deep-SNR OHFD30/60/120 asynchronous sub-band (default 2500..2700 Hz, clear of S1..S4).
+    if ohfd_active {
+        let half_bw = 0.5 * OHFD_SUBBAND_BW_HZ;
+        let x0 = hz_to_x(ohfd_center_hz - half_bw);
+        let x1 = hz_to_x(ohfd_center_hz + half_bw);
+        if x1 > x0 + 1.0 {
+            let r = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+            p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(245, 185, 65, 18));
+            p.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(245, 185, 65, 110)),
+                egui::StrokeKind::Inside,
+            );
+            if show_labels {
+                p.text(
+                    Pos2::new(hz_to_x(ohfd_center_hz), rect.bottom() - 3.0),
+                    Align2::CENTER_BOTTOM,
+                    "D",
+                    FontId::monospace(9.5),
+                    Color32::from_rgb(245, 195, 85),
+                );
+            }
         }
     }
 }

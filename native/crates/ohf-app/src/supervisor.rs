@@ -606,6 +606,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         }
     }
 
+    if cfg.ohfd_enabled {
+        args.push("--ohfd".into());
+        args.push(format!("--ohfd-center-hz={:.1}", cfg.ohfd_center_hz));
+    } else {
+        args.push("--no-ohfd".into());
+    }
+
     match cfg.ptt_kind {
         PttKind::Flrig => {
             args.push("--flrig-host".into());
@@ -1100,6 +1107,20 @@ mod tests {
         assert!(outs.is_empty());
         assert_eq!(ports.len(), 1);
         assert_eq!(ports[0].port, "COM5");
+    }
+
+    /// The Python reference daemon (`modem/open_hf_l2/cli.py`) accepts exactly these OHFD tokens
+    /// (`test_python_daemon_accepts_supervisor_ohfd_flags`); keep both sides in step.
+    #[test]
+    fn build_daemon_args_ohfd_tokens_match_python_parser() {
+        let mut cfg = ClientConfig::default();
+        let on = build_daemon_args(&cfg, None);
+        assert!(on.iter().any(|a| a == "--ohfd"), "{on:?}");
+        assert!(on.iter().any(|a| a == "--ohfd-center-hz=2600.0"), "{on:?}");
+        cfg.ohfd_enabled = false;
+        let off = build_daemon_args(&cfg, None);
+        assert!(off.iter().any(|a| a == "--no-ohfd"), "{off:?}");
+        assert!(!off.iter().any(|a| a.starts_with("--ohfd")), "{off:?}");
     }
 
     #[test]

@@ -27,16 +27,18 @@ pub enum TuiTab {
     QueueLogs = 3,
     Setup = 4,
     Help = 5,
+    DeepSnr = 6,
 }
 
 impl TuiTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ChatFiles,
         Self::RapidQso,
         Self::Roundtable,
         Self::QueueLogs,
         Self::Setup,
         Self::Help,
+        Self::DeepSnr,
     ];
 
     pub const fn title(self) -> &'static str {
@@ -47,17 +49,19 @@ impl TuiTab {
             Self::QueueLogs => "4:Queue",
             Self::Setup => "5:Setup",
             Self::Help => "6:Help",
+            Self::DeepSnr => "7:OHFD",
         }
     }
 
     pub const fn from_index(idx: usize) -> Self {
-        match idx % 6 {
+        match idx % 7 {
             0 => Self::ChatFiles,
             1 => Self::RapidQso,
             2 => Self::Roundtable,
             3 => Self::QueueLogs,
             4 => Self::Setup,
-            _ => Self::Help,
+            5 => Self::Help,
+            _ => Self::DeepSnr,
         }
     }
 
@@ -66,7 +70,7 @@ impl TuiTab {
     }
 
     pub const fn prev(self) -> Self {
-        Self::from_index((self as usize + 5) % 6)
+        Self::from_index((self as usize + 6) % 7)
     }
 }
 
@@ -112,6 +116,8 @@ pub enum SetupField {
     DefaultTalkgroups,
     QsyAutoSameBand,
     QsyAutoBands,
+    OhfdEnabled,
+    OhfdCenterHz,
     WinlinkEnabled,
     KissEnabled,
     RxDir,
@@ -147,6 +153,8 @@ impl SetupField {
         Self::DefaultTalkgroups,
         Self::QsyAutoSameBand,
         Self::QsyAutoBands,
+        Self::OhfdEnabled,
+        Self::OhfdCenterHz,
         Self::WinlinkEnabled,
         Self::KissEnabled,
         Self::RxDir,
@@ -182,6 +190,8 @@ impl SetupField {
             Self::DefaultTalkgroups => "Auto-Join Talkgroups (#GRP, ...)",
             Self::QsyAutoSameBand => "QSY Auto-Accept Same-Band (Enter=toggle)",
             Self::QsyAutoBands => "QSY Auto-Bands Whitelist (e.g. 40m, 20m)",
+            Self::OhfdEnabled => "Deep-SNR OHFD30/60/120 (Enter=toggle)",
+            Self::OhfdCenterHz => "OHFD Sub-band Center Hz (default 2600)",
             Self::WinlinkEnabled => "Winlink TNC Shim (Enter=toggle)",
             Self::KissEnabled => "KISS-over-TCP (Enter=toggle)",
             Self::RxDir => "Received Files Inbox Dir",
@@ -298,6 +308,8 @@ impl SetupField {
                     ohf_app::config::format_auto_bands(&cfg.qsy_auto_bands)
                 }
             }
+            Self::OhfdEnabled => yes_no(cfg.ohfd_enabled).into(),
+            Self::OhfdCenterHz => format!("{:.0}", cfg.ohfd_center_hz),
             Self::WinlinkEnabled => format!(
                 "{} (:{}/:{})",
                 yes_no(cfg.winlink_enabled),
@@ -419,6 +431,10 @@ pub struct TuiApp {
     pub conn_edits: ConnEdits,
     /// A radio-affecting single-key action waiting for its confirming second press.
     pub pending_confirm: Option<(char, Instant)>,
+    /// Selected row index in Tab 7 (`OHFD`) heard list (0 = newest).
+    pub ohfd_selected: usize,
+    /// Selected TX tier index in Tab 7 (`OHFD`): 0=OHFD30, 1=OHFD60, 2=OHFD120.
+    pub ohfd_tier_idx: usize,
 }
 
 impl TuiApp {
@@ -447,6 +463,8 @@ impl TuiApp {
             saved_conn,
             conn_edits: ConnEdits::default(),
             pending_confirm: None,
+            ohfd_selected: 0,
+            ohfd_tier_idx: 0,
         }
     }
 
@@ -510,7 +528,7 @@ impl TuiApp {
         }
 
         if alt_mod {
-            if let KeyCode::Char(c @ '1'..='6') = key.code {
+            if let KeyCode::Char(c @ '1'..='7') = key.code {
                 let idx = (c as usize) - ('1' as usize);
                 self.active_tab = TuiTab::from_index(idx);
                 if self.input_mode == InputMode::SetupEdit {
@@ -730,6 +748,10 @@ impl TuiApp {
                 self.active_tab = TuiTab::Help;
                 return true;
             }
+            KeyCode::Char('7') => {
+                self.active_tab = TuiTab::DeepSnr;
+                return true;
+            }
             KeyCode::Tab => {
                 self.active_tab = self.active_tab.next();
                 return true;
@@ -793,7 +815,79 @@ impl TuiApp {
             TuiTab::RapidQso => self.handle_rapid_qso_key(key),
             TuiTab::QueueLogs => self.handle_queue_logs_key(key),
             TuiTab::Setup => self.handle_setup_key(key),
+            TuiTab::DeepSnr => self.handle_deep_snr_key(key),
             TuiTab::Help | TuiTab::Roundtable => false,
+        }
+    }
+
+    fn handle_deep_snr_key(&mut self, key: KeyEvent) -> bool {
+        const TIERS: [&str; 3] = ["OHFD30", "OHFD60", "OHFD120"];
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.ohfd_selected = self.ohfd_selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = self.ctrl.state.lock().unwrap().ohfd_rx_log.len();
+                if len > 0 {
+                    self.ohfd_selected = (self.ohfd_selected + 1).min(len - 1);
+                }
+                true
+            }
+            KeyCode::Char('t') => {
+                self.ohfd_tier_idx = (self.ohfd_tier_idx + 1) % TIERS.len();
+                let t = TIERS[self.ohfd_tier_idx];
+                self.set_notice(format!("OHFD TX tier set to {t}."), false);
+                true
+            }
+            KeyCode::Char('v') => {
+                let next = {
+                    let mut st = self.ctrl.state.lock().unwrap();
+                    let next = if st.ohfd_waterfall.slow_factor == 1 { 2 } else { 1 };
+                    st.ohfd_waterfall.set_slow_factor(next);
+                    next
+                };
+                self.set_notice(format!("OHFD waterfall scroll set to {next} s/row."), false);
+                true
+            }
+            KeyCode::Char('e') => {
+                let next = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    !st.link_status
+                        .as_ref()
+                        .and_then(|ls| ls.ohfd_enabled)
+                        .unwrap_or(st.config.ohfd_enabled)
+                };
+                self.ctrl.set_ohfd_config_live(Some(next), None, None);
+                self.set_notice(
+                    format!("OHFD background RX {}.", if next { "enabled" } else { "disabled" }),
+                    false,
+                );
+                true
+            }
+            KeyCode::Char('b') => {
+                let tier = TIERS[self.ohfd_tier_idx % TIERS.len()];
+                if self.confirm_or_arm(
+                    'b',
+                    &format!("Press b again within 3 s to transmit {tier} beacon."),
+                ) {
+                    self.ctrl.send_ohfd_beacon(tier, None);
+                    self.set_notice(format!("Queued {tier} beacon transmission..."), false);
+                }
+                true
+            }
+            KeyCode::Char('d') => {
+                self.ctrl.dump_ohfd_capture();
+                self.set_notice("Requested rolling 800 Hz OHFD IQ capture dump...", false);
+                true
+            }
+            KeyCode::Char('c') => {
+                self.ctrl.clear_ohfd_rx_log();
+                self.ohfd_selected = 0;
+                self.set_notice("Cleared OHFD heard list.", false);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1164,6 +1258,12 @@ impl TuiApp {
                 self.ctrl.set_qsy_config_live(Some(next), None);
                 self.setup_dirty = true;
             }
+            SetupField::OhfdEnabled => {
+                let next = !st.config.ohfd_enabled;
+                drop(st);
+                self.ctrl.set_ohfd_config_live(Some(next), None, None);
+                self.setup_dirty = true;
+            }
             SetupField::WinlinkEnabled => {
                 st.config.winlink_enabled = !st.config.winlink_enabled;
                 self.setup_dirty = true;
@@ -1244,6 +1344,7 @@ impl TuiApp {
         let mut live_busy: Option<(String, f32)> = None;
         let mut live_expire: Option<Option<f32>> = None;
         let mut live_qsy_bands: Option<Vec<String>> = None;
+        let mut live_ohfd_center: Option<f32> = None;
         let mut err: Option<String> = None;
         {
             let mut st = self.ctrl.state.lock().unwrap();
@@ -1352,6 +1453,13 @@ impl TuiApp {
                         Err(e) => err = Some(e),
                     }
                 }
+                SetupField::OhfdCenterHz => match trimmed.parse::<f32>() {
+                    Ok(v) if v.is_finite() && (400.0..=3_200.0).contains(&v) => {
+                        st.config.ohfd_center_hz = v;
+                        live_ohfd_center = Some(v);
+                    }
+                    _ => err = Some("OHFD center Hz must be 400..=3200".into()),
+                },
                 SetupField::RxDir => st.config.rx_dir = trimmed.to_owned(),
                 _ => {}
             }
@@ -1372,6 +1480,9 @@ impl TuiApp {
         }
         if let Some(bands) = live_qsy_bands {
             self.ctrl.set_qsy_config_live(None, Some(bands));
+        }
+        if let Some(hz) = live_ohfd_center {
+            self.ctrl.set_ohfd_config_live(None, Some(hz), None);
         }
     }
 

@@ -247,6 +247,12 @@ pub struct ClientConfig {
     /// Editable Rapid QSO CQ template (supports `{CALL}` and `{GRID}` placeholders, or literal text).
     #[serde(default = "default_rapid_qso_cq")]
     pub rapid_qso_cq: String,
+    /// Parallel Deep-SNR `OHFD30/60/120` receiver (on by default at 2600 Hz, clear of slots 1-4).
+    #[serde(default = "default_true")]
+    pub ohfd_enabled: bool,
+    /// Center frequency (Hz) of the 200 Hz Deep-SNR `OHFD` sub-band (default `2600.0`).
+    #[serde(default = "default_ohfd_center_hz")]
+    pub ohfd_center_hz: f32,
 }
 
 impl Default for ClientConfig {
@@ -345,6 +351,8 @@ impl Default for ClientConfig {
             pskreporter_mode: default_pskreporter_mode(),
             pskreporter_include_hdr_only: false,
             rapid_qso_cq: default_rapid_qso_cq(),
+            ohfd_enabled: true,
+            ohfd_center_hz: default_ohfd_center_hz(),
         }
     }
 }
@@ -359,9 +367,11 @@ fn sanitize_profile(name: &str) -> String {
 fn default_busy_sensitivity() -> String {
     "normal".to_string()
 }
-
 fn default_true() -> bool {
     true
+}
+fn default_ohfd_center_hz() -> f32 {
+    ohf_proto::OHFD_DEFAULT_CENTER_HZ
 }
 
 fn default_bandplan_profile_id() -> String {

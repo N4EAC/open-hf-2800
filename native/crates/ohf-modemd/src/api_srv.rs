@@ -29,6 +29,8 @@ struct ClientEntry {
 }
 
 pub type ShutdownCb = Arc<dyn Fn(&str) + Send + Sync>;
+/// Returns `true` if the TX backend actually keyed and emitted the OHFD audio frame.
+pub type OhfdTxFn = Arc<dyn Fn(&[f64]) -> bool + Send + Sync>;
 
 struct ApiInner {
     engine: Arc<OpenHFLinkEngine>,
@@ -42,11 +44,23 @@ struct ApiInner {
     status_cache: Mutex<(Option<String>, Instant)>,
     busy_watch: Mutex<(Option<bool>, Instant)>,
     pskreporter_active: AtomicBool,
+    ohfd: Mutex<Option<Arc<crate::ohfd::OhfdService>>>,
+    ohfd_tx_fn: Mutex<Option<OhfdTxFn>>,
 }
 
 impl ApiInner {
     fn decorate_status(&self, mut st: LinkStatus) -> LinkStatus {
         st.pskreporter_active = Some(self.pskreporter_active.load(Ordering::Relaxed));
+        if let Some(ref svc) = *self.ohfd.lock().unwrap() {
+            let snap = svc.status();
+            st.ohfd_enabled = Some(snap.enabled);
+            st.ohfd_center_hz = Some(snap.center_hz);
+            st.ohfd_rx_count = snap.rx_count;
+            st.ohfd_tx_count = snap.tx_count;
+            st.ohfd_last_scan_ms = snap.last_scan_ms;
+            st.ohfd_last_error = snap.last_error;
+            st.ohfd_log_path = snap.log_path;
+        }
         st
     }
     fn broadcast(&self, msg: &JsonValue) {
@@ -1165,6 +1179,195 @@ impl ApiInner {
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
             }
+            "SET_OHFD_CONFIG" => {
+                let enabled = req_opt_bool!("enabled");
+                let center_hz = match req_opt_f64!("center_hz") {
+                    Some(v) if v.is_finite() && (400.0..=3_200.0).contains(&v) => Some(v as f32),
+                    Some(_) => {
+                        return json!({"ok": false, "cmd": cmd, "error": "'center_hz' must be finite in 400..=3200"});
+                    }
+                    None => None,
+                };
+                let save_captures = req_opt_bool!("save_captures");
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                svc.set_config(enabled, center_hz, save_captures);
+                let snap = svc.status();
+                self.broadcast_status(None);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "enabled": snap.enabled,
+                    "center_hz": snap.center_hz,
+                })
+            }
+            "OHFD_DUMP_CAPTURE" => {
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                match svc.dump_capture() {
+                    Ok(path) => json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "path": path.display().to_string(),
+                    }),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "OHFD_TX" => {
+                // Cheap early refusals; the full gate (`check_ohfd_tx_allowed`) runs once the
+                // carrier is known, just before keying.
+                if self.engine.is_unattended() {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD_TX refused in unattended mode"});
+                }
+                if self.engine.is_tx_held() {
+                    return json!({"ok": false, "cmd": cmd, "error": "TX Hold is active"});
+                }
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                if svc.is_tx_running() {
+                    return json!({"ok": false, "cmd": cmd, "error": "an OHFD transmission is already active"});
+                }
+                let Some(tx_fn) = self.ohfd_tx_fn.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "no OHFD TX backend attached"});
+                };
+                let tier_s = match req.get("tier") {
+                    None | Some(JsonValue::Null) => "OHFD30",
+                    Some(JsonValue::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'tier' must be a string, got {other}")});
+                    }
+                };
+                let tier = match crate::ohfd::parse_ohfd_tier(tier_s) {
+                    Ok(t) => t,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                };
+                // The frame's `callsign` + native `ssid` come from `BASE-SSID` (so `NT7S-7` works);
+                // an explicit `ssid` field overrides the parsed one.
+                let addr = match req.get("callsign") {
+                    None | Some(JsonValue::Null) => self.engine.local_address(),
+                    Some(JsonValue::String(s)) if s.trim().is_empty() => self.engine.local_address(),
+                    Some(JsonValue::String(s)) => match ohf_l2::CallsignAddress::parse(s) {
+                        Ok(a) if !a.broadcast => a,
+                        _ => {
+                            return json!({"ok": false, "cmd": cmd, "error": format!("invalid callsign {s:?}")});
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'callsign' must be a string, got {other}")});
+                    }
+                };
+                let ssid = req_opt_u8!("ssid").unwrap_or(addr.ssid);
+                if ssid > 15 {
+                    return json!({"ok": false, "cmd": cmd, "error": "'ssid' must be 0..=15"});
+                }
+                let callsign = addr.callsign;
+                let grid = match req.get("grid") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    }
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'grid' must be a string, got {other}")});
+                    }
+                };
+                let power_dbm = match req.get("power_dbm") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Number(n)) => match n.as_i64() {
+                        Some(v) if (-30..=60).contains(&v) => Some(v as i8),
+                        _ => {
+                            return json!({"ok": false, "cmd": cmd, "error": "'power_dbm' must be -30..=60"})
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'power_dbm' must be integer, got {other}")})
+                    }
+                };
+                let seq = req_opt_u8!("seq").map(|s| s & 0x07).unwrap_or_else(|| svc.next_tx_seq());
+                let schema = req_opt_u8!("schema").unwrap_or(0);
+                let payload_val = match req.get("payload") {
+                    None | Some(JsonValue::Null) => json!({}),
+                    Some(obj @ JsonValue::Object(_)) => obj.clone(),
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'payload' must be an object, got {other}")});
+                    }
+                };
+                let payload = match crate::ohfd::ohfd_payload_from_json(schema, &payload_val) {
+                    Ok(p) => p,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                };
+                let max_off = (90.0 - tier.bandwidth_hz()).max(-90.0);
+                let offset_hz = match req_opt_f64!("offset_hz") {
+                    Some(v) if v.is_finite() && (-90.0..=max_off).contains(&v) => Some(v as f32),
+                    Some(_) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'offset_hz' must be in -90..={max_off:.1} for {}", tier.mode_name())
+                        });
+                    }
+                    None => None,
+                };
+                // §97.119: the frame may only identify as this station (or a registered alias).
+                let mut identity = callsign.clone();
+                if let ohf_phy::OhfdPayload::ExtendedCall { call_suffix, .. } = &payload {
+                    identity.push_str(call_suffix);
+                }
+                if !self.engine.is_own_base_callsign(&identity) {
+                    return json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": format!("OHFD_TX may only identify as this station ({}), not {identity}", self.engine.local_callsign())
+                    });
+                }
+                let frame = ohf_phy::OhfdFrame {
+                    callsign,
+                    ssid,
+                    grid,
+                    power_dbm,
+                    seq,
+                    payload,
+                };
+                let center_hz = svc.center_hz();
+                let (audio, tone0_hz, dur_sec) =
+                    match crate::ohfd::OhfdService::build_tx_audio(&frame, tier, center_hz, offset_hz) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            svc.record_error(e.clone());
+                            return json!({"ok": false, "cmd": cmd, "error": e});
+                        }
+                    };
+                if let Err(e) = self.engine.check_ohfd_tx_allowed(tone0_hz + 0.5 * tier.bandwidth_hz()) {
+                    return json!({"ok": false, "cmd": cmd, "error": e});
+                }
+                let svc_bg = Arc::clone(&svc);
+                match thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
+                    if tx_fn(&audio) {
+                        svc_bg.record_tx();
+                    } else {
+                        svc_bg.record_error("OHFD TX skipped (rig busy, held, or no TX backend)".to_owned());
+                    }
+                }) {
+                    Ok(handle) => svc.set_tx_thread(handle),
+                    Err(e) => {
+                        let msg = format!("failed to spawn OHFD TX thread: {e}");
+                        svc.record_error(msg.clone());
+                        return json!({"ok": false, "cmd": cmd, "error": msg});
+                    }
+                }
+                self.broadcast_status(None);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "tier": tier.mode_name(),
+                    "tone0_hz": tone0_hz,
+                    "duration_sec": dur_sec,
+                    "seq": seq,
+                })
+            }
             "SHUTDOWN" => {
                 if let Some(ref cb) = self.on_shutdown {
                     let cb_c = Arc::clone(cb);
@@ -1280,6 +1483,8 @@ impl L2ApiServer {
             status_cache: Mutex::new((None, Instant::now() - Duration::from_secs(10))),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1568,6 +1773,17 @@ impl L2ApiServer {
         self.inner.pskreporter_active.store(active, Ordering::Relaxed);
     }
 
+    pub fn set_ohfd(&self, svc: Arc<crate::ohfd::OhfdService>, tx_fn: OhfdTxFn) {
+        *self.inner.ohfd.lock().unwrap() = Some(svc);
+        *self.inner.ohfd_tx_fn.lock().unwrap() = Some(tx_fn);
+    }
+
+    pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
+        if let Ok(v) = serde_json::to_value(evt) {
+            self.inner.broadcast(&v);
+        }
+    }
+
     fn accept_loop(listener: TcpListener, inner: Arc<ApiInner>) {
         while inner.running.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -1746,8 +1962,86 @@ mod tests {
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         };
         (api, engine)
+    }
+
+    /// Attach an idle OHFD service whose TX backend only counts calls.
+    fn attach_counting_ohfd(api: &ApiInner) -> (Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ohfd_api_test_{}_{}",
+            std::process::id(),
+            api.next_client_id.fetch_add(1000, Ordering::SeqCst)
+        ));
+        let svc = crate::ohfd::OhfdService::start(
+            false,
+            2600.0,
+            false,
+            &dir,
+            "N0UNIT".into(),
+            String::new(),
+            Arc::new(|| None),
+            Arc::new(|_ev| {}),
+            None,
+        )
+        .expect("start OHFD service");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_c = Arc::clone(&sent);
+        *api.ohfd.lock().unwrap() = Some(Arc::new(svc));
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64]| {
+            sent_c.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        (sent, dir)
+    }
+
+    fn wait_ohfd_tx_idle(api: &ApiInner) {
+        let svc = api.ohfd.lock().unwrap().clone().unwrap();
+        let t0 = Instant::now();
+        while svc.is_tx_running() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "OHFD TX thread never finished");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Deep-SNR review: OHFD_TX must only identify as this station (§97.119), must accept the
+    /// station's own `BASE-SSID` form, and must not key over an active link session.
+    #[test]
+    fn ohfd_tx_identifies_only_as_own_station_and_requires_idle_link() {
+        let (api, engine) = make_test_api(false);
+        engine.set_registered_callsigns(&["N0UNIT-7", "N0ALT"]);
+        let (sent, dir) = attach_counting_ohfd(&api);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        for foreign in ["W1AW", "W1AW-7", "CQ"] {
+            let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "callsign": foreign}));
+            assert_eq!(r["ok"], json!(false), "must refuse {foreign}: {r}");
+        }
+        // ExtendedCall must not smuggle another call in via the suffix.
+        let r = call(json!({"cmd": "OHFD_TX", "callsign": "N0UNIT", "schema": 5,
+                             "payload": {"kind": "extended_call", "call_suffix": "XYZ"}}));
+        assert_eq!(r["ok"], json!(false), "N0UNITXYZ is not this station: {r}");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing may be keyed for a foreign call");
+
+        // Default (engine's own `N0UNIT-7`) and an alias both transmit, with the SSID split off.
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(true), "own BASE-SSID callsign must be accepted: {r}");
+        wait_ohfd_tx_idle(&api);
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "callsign": "n0alt-3"}));
+        assert_eq!(r["ok"], json!(true), "registered alias must be accepted: {r}");
+        wait_ohfd_tx_idle(&api);
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+
+        // A link session in progress: a 30-110 s beacon must not key over it.
+        engine.connect("N0PEER", None, None).expect("connect");
+        assert_ne!(engine.link_state(), ohf_l2::LinkState::Idle);
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(false), "must refuse during a link session: {r}");
+        assert!(r["error"].as_str().unwrap_or("").contains("link session"), "{r}");
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2028,6 +2322,8 @@ mod tests {
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(

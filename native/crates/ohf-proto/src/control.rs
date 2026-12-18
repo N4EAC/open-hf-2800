@@ -294,6 +294,38 @@ pub enum ControlCmd {
         #[serde(skip_serializing_if = "Option::is_none")]
         data_port: Option<u16>,
     },
+    /// Configure the parallel Deep-SNR `OHFD30/60/120` receive engine live.
+    SetOhfdConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_hz: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_captures: Option<bool>,
+    },
+    /// Transmit a single Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` beacon or telemetry frame.
+    OhfdTx {
+        #[serde(default = "default_ohfd_tier")]
+        tier: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callsign: Option<String>,
+        #[serde(default)]
+        ssid: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power_dbm: Option<i8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u8>,
+        #[serde(default)]
+        schema: u8,
+        #[serde(default)]
+        payload: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_hz: Option<f32>,
+    },
+    /// Dump the latest rolling 800 Hz `OHFD` IQ window to `<log_dir>/ohfd_debug/` for diagnostics.
+    OhfdDumpCapture,
     Shutdown,
 }
 
@@ -311,6 +343,9 @@ fn default_stream_abort_side() -> String {
 }
 fn default_carrier_hz() -> f32 {
     1500.0
+}
+fn default_ohfd_tier() -> String {
+    "OHFD30".to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +678,27 @@ pub struct LinkStatus {
     /// even if reporting is paused for a missing grid / invalid callsign (`None` on older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pskreporter_active: Option<bool>,
+    /// Whether the parallel Deep-SNR `OHFD30/60/120` receiver is active (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ohfd_enabled: Option<bool>,
+    /// Configured `OHFD` sub-band center frequency in Hz (default `2600.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ohfd_center_hz: Option<f32>,
+    /// Total unique `OHFD` frames decoded since daemon startup.
+    #[serde(default)]
+    pub ohfd_rx_count: u64,
+    /// Total `OHFD` frames transmitted since daemon startup.
+    #[serde(default)]
+    pub ohfd_tx_count: u64,
+    /// Wall-clock duration (ms) of the most recent `OHFD` 3-tier scan pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ohfd_last_scan_ms: Option<f32>,
+    /// Most recent `OHFD` error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ohfd_last_error: Option<String>,
+    /// Active durable `OHFD` JSONL decode log path, when logging is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ohfd_log_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -875,6 +931,35 @@ pub enum ServerEvent {
         advisory: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Decoded Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` beacon or telemetry frame.
+    OhfdRx {
+        ts_utc: String,
+        tier: String,
+        src: String,
+        ssid: u8,
+        full_callsign: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power_dbm: Option<i8>,
+        seq: u8,
+        schema: u8,
+        payload: Value,
+        carrier_hz: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rf_freq_hz: Option<f64>,
+        snr_2500_db: f32,
+        drift_hz_per_min: f32,
+        decoder_stage: String,
+        raw_hex: String,
+    },
+    /// Slow, zoomed fine-resolution FFT row covering the `OHFD` sub-band (default `2500..2700 Hz`).
+    OhfdWaterfallRow {
+        center_hz: f32,
+        span_hz: f32,
+        row_sec: f32,
+        bins_u8: Vec<u8>,
     },
 }
 

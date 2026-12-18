@@ -737,6 +737,19 @@ def test_python_daemon_accepts_supervisor_pskreporter_flags():
     assert build_daemon_parser().parse_args([]).pskreporter is False
 
 
+def test_python_daemon_accepts_supervisor_ohfd_flags():
+    """ohf-gui's build_daemon_args always emits --ohfd/--ohfd-center-hz or --no-ohfd (Deep-SNR,
+    ohf-modemd only). The Python reference daemon must accept them or it exits at startup."""
+    from open_hf_l2.cli import build_daemon_parser
+
+    on = build_daemon_parser().parse_args(["--ohfd", "--ohfd-center-hz=2600.0", "--ohfd-save-captures"])
+    assert on.ohfd is True
+    assert on.ohfd_center_hz == 2600.0
+    assert on.ohfd_save_captures is True
+    assert build_daemon_parser().parse_args(["--no-ohfd"]).ohfd is False
+    assert build_daemon_parser().parse_args([]).ohfd is False
+
+
 if __name__ == "__main__":
     test_override_busy_broadcasts_link_status()
     print("[PASS] Override BUSY broadcasts LINK_STATUS")
@@ -754,6 +767,8 @@ if __name__ == "__main__":
     print("[PASS] Audio device parser & isolated --list-serial-json probe (#18, #21)")
     test_python_daemon_accepts_supervisor_pskreporter_flags()
     print("[PASS] Python daemon accepts the supervisor's --pskreporter* flags (PR #66)")
+    test_python_daemon_accepts_supervisor_ohfd_flags()
+    print("[PASS] Python daemon accepts the supervisor's --ohfd* flags (Deep-SNR)")
     test_tnc_mycall_alias_pending_and_ping_pong()
     print("[PASS] TCP 8300 TNC MYCALL alias, PENDING, CONNECTED, and PING/PONG (#22)")
     test_tnc_alias_data_transfer_and_abort_cancelpending()

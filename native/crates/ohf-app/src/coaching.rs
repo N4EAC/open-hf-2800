@@ -970,6 +970,13 @@ mod tests {
             qsy_auto_same_band: true,
             qsy_auto_bands: vec![],
             pskreporter_active: None,
+            ohfd_enabled: None,
+            ohfd_center_hz: None,
+            ohfd_rx_count: 0,
+            ohfd_tx_count: 0,
+            ohfd_last_scan_ms: None,
+            ohfd_last_error: None,
+            ohfd_log_path: None,
         }
     }
 
