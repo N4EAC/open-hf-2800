@@ -14,7 +14,7 @@ use crate::aprs::{
     format_ohfd_aprs_packet, format_tnc2_relay_packet, is_public_aprs_host, AprsIsTransport,
     TcpAprsIsTransport, DEFAULT_APRS_HOST, DEFAULT_APRS_PORT,
 };
-use crate::model::OhfdDecodeEvent;
+use crate::model::{same_base_call, OhfdDecodeEvent};
 use crate::sondehub::{
     format_sondehub_payload, is_public_sondehub_url, CurlHttpPutTransport, HttpPutTransport,
     DEFAULT_SONDEHUB_URL,
@@ -25,9 +25,10 @@ const CHANNEL_CAP: usize = 256;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type IgateEventSink = Arc<dyn Fn(Map<String, Value>) + Send + Sync>;
-pub type PskForwardFn = Arc<dyn Fn(&OhfdDecodeEvent) + Send + Sync>;
+/// Returns `true` when the spot was accepted into the PSKReporter queue.
+pub type PskForwardFn = Arc<dyn Fn(&OhfdDecodeEvent) -> bool + Send + Sync>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IgateConfig {
     pub local_callsign: String,
     pub local_grid: String,
@@ -43,6 +44,25 @@ pub struct IgateConfig {
     pub min_dedupe_sec: u64,
     /// Block live public APRS-IS / SondeHub hosts when running simulated `--backend udp`.
     pub simulated_udp_block: bool,
+}
+
+impl std::fmt::Debug for IgateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IgateConfig")
+            .field("local_callsign", &self.local_callsign)
+            .field("local_grid", &self.local_grid)
+            .field("software_version", &self.software_version)
+            .field("aprs_enabled", &self.aprs_enabled)
+            .field("aprs_host", &self.aprs_host)
+            .field("aprs_port", &self.aprs_port)
+            .field("aprs_passcode", &self.aprs_passcode.as_ref().map(|_| "<redacted>"))
+            .field("sondehub_enabled", &self.sondehub_enabled)
+            .field("sondehub_url", &self.sondehub_url)
+            .field("pskreporter_ohfd_enabled", &self.pskreporter_ohfd_enabled)
+            .field("min_dedupe_sec", &self.min_dedupe_sec)
+            .field("simulated_udp_block", &self.simulated_udp_block)
+            .finish()
+    }
 }
 
 impl Default for IgateConfig {
@@ -155,8 +175,22 @@ impl OhfIgate {
                     m.insert("reason".into(), json!("missing OHF_APRS_PASSCODE / --aprs-passcode"));
                     sink(m);
                 }
+                if cfg.pskreporter_ohfd_enabled && psk_forward.is_none() {
+                    let mut m = Map::new();
+                    m.insert("event".into(), json!("psk_ohfd_paused"));
+                    m.insert("reason".into(), json!("--pskreporter-ohfd requires --pskreporter to be enabled"));
+                    sink(m);
+                }
             }
             return None;
+        }
+        if cfg.pskreporter_ohfd_enabled && psk_forward.is_none() {
+            if let Some(ref sink) = event_sink {
+                let mut m = Map::new();
+                m.insert("event".into(), json!("psk_ohfd_paused"));
+                m.insert("reason".into(), json!("--pskreporter-ohfd requires --pskreporter to be enabled"));
+                sink(m);
+            }
         }
 
         let aprs_tx: Option<Box<dyn AprsIsTransport>> = if aprs_live {
@@ -204,6 +238,7 @@ impl OhfIgate {
             .name("ohf-igate".into())
             .spawn(move || {
                 let mut dedup: HashMap<(String, u8, String), Instant> = HashMap::new();
+                let mut tnc2_dedup: HashMap<(String, Vec<u8>), Instant> = HashMap::new();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let msg = match rx.recv_timeout(Duration::from_millis(250)) {
                         Ok(m) => m,
@@ -215,8 +250,13 @@ impl OhfIgate {
                         IgateMsg::Ohfd(ev) => {
                             let band_key = ev
                                 .rf_freq_hz
-                                .map(|f| format!("{}", (f / 1_000_000.0).round() as u32))
-                                .unwrap_or_default();
+                                .and_then(ohf_proto::amateur_band_for_freq_hz)
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| {
+                                    ev.rf_freq_hz
+                                        .map(|f| format!("{}mhz", (f / 1_000_000.0) as u32))
+                                        .unwrap_or_default()
+                                });
                             let key = (ev.full_callsign.to_ascii_uppercase(), ev.schema, band_key);
                             let now = Instant::now();
                             if let Some(prev) = dedup.get(&key) {
@@ -224,15 +264,14 @@ impl OhfIgate {
                                     continue;
                                 }
                             }
-                            dedup.insert(key, now);
-                            if dedup.len() > 2048 {
-                                dedup.retain(|_, ts| now.duration_since(*ts) < dedupe_dur * 2);
-                            }
+                            let mut any_delivered = false;
 
                             // 1. PSKReporter fan-out (propagation spot)
                             if let Some(ref fwd) = psk_forward {
-                                fwd(&ev);
-                                stats_bg.psk_forwarded.fetch_add(1, Ordering::Relaxed);
+                                if fwd(&ev) {
+                                    stats_bg.psk_forwarded.fetch_add(1, Ordering::Relaxed);
+                                    any_delivered = true;
+                                }
                             }
 
                             // 2. APRS-IS fan-out (Beacon / Balloon / WX / T# / Text / Ext / Pos)
@@ -241,6 +280,7 @@ impl OhfIgate {
                                     match a.send_packet(&pkt) {
                                         Ok(()) => {
                                             stats_bg.aprs_sent.fetch_add(1, Ordering::Relaxed);
+                                            any_delivered = true;
                                             emit_event(&event_sink, "aprs_sent", &ev.full_callsign, &ev.mode, None);
                                         }
                                         Err(e) => {
@@ -264,6 +304,7 @@ impl OhfIgate {
                                     match sh.put_json(&cfg.sondehub_url, &body_s) {
                                         Ok(()) => {
                                             stats_bg.sondehub_sent.fetch_add(1, Ordering::Relaxed);
+                                            any_delivered = true;
                                             emit_event(&event_sink, "sondehub_sent", &ev.full_callsign, &ev.mode, None);
                                         }
                                         Err(e) => {
@@ -274,13 +315,35 @@ impl OhfIgate {
                                     }
                                 }
                             }
+
+                            // Only suppress duplicates when at least one sink accepted the frame.
+                            if any_delivered {
+                                dedup.insert(key, now);
+                                if dedup.len() > 2048 {
+                                    dedup.retain(|_, ts| now.duration_since(*ts) < dedupe_dur * 2);
+                                }
+                            }
                         }
                         IgateMsg::Tnc2 { src, payload } => {
+                            if same_base_call(&src, &cfg.local_callsign) {
+                                continue;
+                            }
                             if let Some(ref mut a) = aprs {
+                                let tkey = (src.to_ascii_uppercase(), payload.clone());
+                                let now = Instant::now();
+                                if let Some(prev) = tnc2_dedup.get(&tkey) {
+                                    if now.duration_since(*prev) < dedupe_dur {
+                                        continue;
+                                    }
+                                }
                                 if let Some(pkt) = format_tnc2_relay_packet(&src, &payload, &cfg.local_callsign) {
                                     match a.send_packet(&pkt) {
                                         Ok(()) => {
                                             stats_bg.aprs_sent.fetch_add(1, Ordering::Relaxed);
+                                            tnc2_dedup.insert(tkey, now);
+                                            if tnc2_dedup.len() > 1024 {
+                                                tnc2_dedup.retain(|_, ts| now.duration_since(*ts) < dedupe_dur * 2);
+                                            }
                                             emit_event(&event_sink, "aprs_tnc2_sent", &src, "APRS", None);
                                         }
                                         Err(e) => {
@@ -417,7 +480,10 @@ mod tests {
             cfg,
             Some(Box::new(MockAprs(Arc::clone(&aprs_out)))),
             Some(Box::new(MockHttp(Arc::clone(&sh_out)))),
-            Some(Arc::new(move |ev| psk_c.lock().unwrap().push(ev.full_callsign.clone()))),
+            Some(Arc::new(move |ev| {
+                psk_c.lock().unwrap().push(ev.full_callsign.clone());
+                true
+            })),
             None,
         );
 
@@ -463,5 +529,78 @@ mod tests {
             ..Default::default()
         };
         assert!(OhfIgate::start(cfg, None, None).is_none());
+    }
+
+    #[test]
+    fn fanout_redacts_passcode_dedups_tnc2_skips_self_and_retries_on_error() {
+        let cfg_dbg = IgateConfig {
+            aprs_passcode: Some("98765".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg_dbg:?}");
+        assert!(!dbg.contains("98765") && dbg.contains("<redacted>"));
+
+        struct FlakyAprs {
+            fail_first: bool,
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+        impl AprsIsTransport for FlakyAprs {
+            fn send_packet(&mut self, packet_line: &str) -> Result<(), String> {
+                if self.fail_first {
+                    self.fail_first = false;
+                    return Err("transient".into());
+                }
+                self.sent.lock().unwrap().push(packet_line.to_owned());
+                Ok(())
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let cfg = IgateConfig {
+            local_callsign: "K7RX".into(),
+            aprs_enabled: true,
+            min_dedupe_sec: 120,
+            ..Default::default()
+        };
+        let igate = OhfIgate::start_with_transports(
+            cfg,
+            Some(Box::new(FlakyAprs {
+                fail_first: true,
+                sent: Arc::clone(&sent),
+            })),
+            None,
+            None,
+            None,
+        );
+        let ev = OhfdDecodeEvent {
+            ts_utc: "2026-12-18T20:00:00Z".into(),
+            reporter_callsign: "K7RX".into(),
+            reporter_grid: "CN85".into(),
+            mode: "OHFD30".into(),
+            rf_freq_hz: Some(7_074_000.0),
+            carrier_hz: 2600.0,
+            snr_2500_db: -20.0,
+            drift_hz_per_min: 0.0,
+            decoder_stage: "BP".into(),
+            full_callsign: "NT7S".into(),
+            grid: Some("CN85kb".into()),
+            power_dbm: Some(20),
+            seq: 1,
+            schema: 0,
+            payload: json!({"kind":"beacon","caps":0,"tag":""}),
+            raw_hex: "00".repeat(15),
+        };
+        // First fails transiently -> must NOT be suppressed in dedup; second succeeds!
+        igate.submit_ohfd(ev.clone());
+        igate.submit_ohfd(ev);
+        // Self-originated TNC2 skipped; duplicate remote TNC2 sent only once.
+        igate.submit_tnc2("K7RX-1", b">self");
+        igate.submit_tnc2("W7AW", b">remote");
+        igate.submit_tnc2("W7AW", b">remote");
+        thread::sleep(Duration::from_millis(120));
+        igate.stop();
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(igate.stats().aprs_errors, 1);
+        assert_eq!(igate.stats().aprs_sent, 2);
     }
 }

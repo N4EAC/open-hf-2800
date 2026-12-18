@@ -249,6 +249,8 @@ pub fn capture_diagnostics_snapshot(
         },
         "igate": {
             "active": state.link_status.as_ref().and_then(|s| s.igate_active),
+            "aprs_host": state.config.aprs_host,
+            "aprs_port": state.config.aprs_port,
             "aprs_sent": state.link_status.as_ref().map(|s| s.igate_aprs_sent).unwrap_or(0),
             "sondehub_sent": state.link_status.as_ref().map(|s| s.igate_sondehub_sent).unwrap_or(0),
             "psk_forwarded": state.link_status.as_ref().map(|s| s.igate_psk_forwarded).unwrap_or(0),

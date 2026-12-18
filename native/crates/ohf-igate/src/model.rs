@@ -123,22 +123,34 @@ pub(crate) fn sanitize_aprs_text(s: &str, max_len: usize) -> String {
         .collect()
 }
 
-/// Validate a callsign token safe for APRS-IS header emission (`A-Z`, `0-9`, `-`, `/`, 2..=15 chars).
+/// Validate a callsign token safe for APRS-IS / SondeHub emission, reusing `ohf-proto`'s strict
+/// amateur callsign validator (plus APRS-IS/AX.25 9-char cap for TNC2 source headers).
 pub(crate) fn clean_callsign(raw: &str) -> Option<String> {
-    let up = raw.trim().to_ascii_uppercase();
-    if up.len() < 2 || up.len() > 15 {
+    let (full, base) = ohf_proto::pskreporter::extract_base_call(raw)?;
+    if !ohf_proto::pskreporter::is_valid_callsign(&base) {
         return None;
     }
-    if up == "N0CALL" || up.starts_with("N0CALL-") {
+    if full.len() > 15 {
         return None;
     }
-    if !up
+    if !full
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'/')
     {
         return None;
     }
-    Some(up)
+    Some(full)
+}
+
+/// Returns `true` when `a` and `b` share the same base callsign (ignoring `-SSID`).
+pub(crate) fn same_base_call(a: &str, b: &str) -> bool {
+    match (
+        ohf_proto::pskreporter::extract_base_call(a),
+        ohf_proto::pskreporter::extract_base_call(b),
+    ) {
+        (Some((_, ba)), Some((_, bb))) => ba == bb,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

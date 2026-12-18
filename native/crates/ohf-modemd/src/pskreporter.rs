@@ -1238,7 +1238,8 @@ impl PskReporter {
 
     /// Filter and enqueue a decoded Deep-SNR `OHFD30/60/120` spot, preserving the spot's own
     /// `mode` string instead of overriding it with `--pskreporter-mode`.
-    pub fn submit_ohfd_spot_json(&self, spot: &JsonValue) {
+    /// Returns `true` if the spot passed filtering and was accepted into the bounded queue.
+    pub fn submit_ohfd_spot_json(&self, spot: &JsonValue) -> bool {
         if let Some(cand) = filter_spot_json(
             spot,
             &self.local_callsign,
@@ -1246,7 +1247,9 @@ impl PskReporter {
             false,
             unix_now_secs(),
         ) {
-            let _ = self.tx.try_send(ReporterMsg::Spot(cand));
+            self.tx.try_send(ReporterMsg::Spot(cand)).is_ok()
+        } else {
+            false
         }
     }
 

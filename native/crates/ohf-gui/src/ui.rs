@@ -3226,11 +3226,15 @@ impl OhfGuiApp {
                         });
                         ui.horizontal(|ui| {
                             ui.label("APRS Host:");
-                            ui.add(
+                            let host_resp = ui.add(
                                 egui::TextEdit::singleline(&mut cfg.aprs_host)
                                     .desired_width(150.0)
                                     .hint_text("rotate.aprs2.net"),
                             );
+                            if host_resp.changed() {
+                                cfg.aprs_host
+                                    .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                            }
                             ui.label("Port:");
                             let port_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.aprs_port_input)
@@ -3263,6 +3267,13 @@ impl OhfGuiApp {
                         } else if cfg.aprs_igate_enabled {
                             ui.label(
                                 RichText::new("Set OHF_APRS_PASSCODE in your environment to enable APRS-IS upload (never stored in config.toml).")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
+                        if cfg.pskreporter_ohfd_enabled && !cfg.pskreporter_enabled {
+                            ui.label(
+                                RichText::new("PSKReporter OHFD requires 'Enable PSKReporter Spotting' above to be checked too.")
                                     .size(10.5)
                                     .color(Color32::from_rgb(245, 200, 100)),
                             );
@@ -3986,7 +3997,8 @@ impl OhfGuiApp {
             ui.horizontal(|ui| {
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
-                    && self.qsy_auto_bands_err.is_none();
+                    && self.qsy_auto_bands_err.is_none()
+                    && self.aprs_port_err.is_none();
                 if ui
                     .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
                     .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")

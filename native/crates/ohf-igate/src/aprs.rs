@@ -1,8 +1,8 @@
 //! Pure APRS-IS TNC2 packet formatters + blocking TCP transport with timeouts.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model::{clean_callsign, grid_to_lat_lon, sanitize_aprs_text, OhfdDecodeEvent};
 
@@ -12,8 +12,8 @@ pub const APRS_TOCALL: &str = "APOHF1";
 
 /// Returns `true` for the public APRS-IS tier-2 network (blocked under simulated `--backend udp`).
 pub fn is_public_aprs_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    h.ends_with(".aprs2.net") || h == "aprs2.net" || h.ends_with(".aprs.net")
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "aprs2.net" || h.ends_with(".aprs2.net") || h == "aprs.net" || h.ends_with(".aprs.net")
 }
 
 /// Format an APRS-IS login line (`user CALL pass CODE vers APP VER`).
@@ -24,7 +24,7 @@ pub fn format_aprs_login(
     app_ver: &str,
     filter: Option<&str>,
 ) -> String {
-    let call = callsign.trim().to_ascii_uppercase();
+    let call = sanitize_aprs_text(&callsign.trim().to_ascii_uppercase(), 15);
     let pass = sanitize_aprs_text(passcode.trim(), 16);
     let app = sanitize_aprs_text(app_name, 32);
     let ver = sanitize_aprs_text(app_ver, 32);
@@ -39,16 +39,26 @@ pub fn format_aprs_login(
 
 fn format_aprs_lat_lon(lat: f64, lon: f64) -> (String, String) {
     let lat_hem = if lat >= 0.0 { 'N' } else { 'S' };
-    let lat_abs = lat.abs().min(90.0);
-    let lat_deg = lat_abs.floor() as u32;
-    let lat_min = (lat_abs - lat_deg as f64) * 60.0;
-    let lat_s = format!("{lat_deg:02}{lat_min:05.2}{lat_hem}");
+    let lat_abs = if lat.is_finite() { lat.abs().min(90.0) } else { 0.0 };
+    let lat_total = (lat_abs * 6000.0).round() as u32;
+    let lat_deg = (lat_total / 6000).min(90);
+    let lat_min_h = if lat_deg == 90 { 0 } else { lat_total % 6000 };
+    let lat_s = format!(
+        "{lat_deg:02}{:02}.{:02}{lat_hem}",
+        lat_min_h / 100,
+        lat_min_h % 100
+    );
 
     let lon_hem = if lon >= 0.0 { 'E' } else { 'W' };
-    let lon_abs = lon.abs().min(180.0);
-    let lon_deg = lon_abs.floor() as u32;
-    let lon_min = (lon_abs - lon_deg as f64) * 60.0;
-    let lon_s = format!("{lon_deg:03}{lon_min:05.2}{lon_hem}");
+    let lon_abs = if lon.is_finite() { lon.abs().min(180.0) } else { 0.0 };
+    let lon_total = (lon_abs * 6000.0).round() as u32;
+    let lon_deg = (lon_total / 6000).min(180);
+    let lon_min_h = if lon_deg == 180 { 0 } else { lon_total % 6000 };
+    let lon_s = format!(
+        "{lon_deg:03}{:02}.{:02}{lon_hem}",
+        lon_min_h / 100,
+        lon_min_h % 100
+    );
     (lat_s, lon_s)
 }
 
@@ -86,7 +96,8 @@ fn common_comment(ev: &OhfdDecodeEvent) -> String {
 pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option<String> {
     let src = clean_callsign(&ev.full_callsign)?;
     let igate = clean_callsign(igate_call)?;
-    let path = format!("TCPIP*,qAR,{igate}");
+    // Receive-only RF->IS IGate uses qAO (no TCPIP*, which marks internet-originated frames).
+    let path = format!("qAO,{igate}");
     let base_cmt = common_comment(ev);
 
     let info = match ev.schema {
@@ -112,6 +123,10 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
         }
         // Schema 1: Balloon (8-char grid refinement + altitude in ft + temp/V/kt)
         1 => {
+            // Skip stale/pre-GPS-lock positions so APRS-IS doesn't plot an old fix as live.
+            if ev.payload.get("gps_live").and_then(|v| v.as_bool()) == Some(false) {
+                return None;
+            }
             let grid_s = expand_grid_with_suffix(ev)?;
             let (lat, lon) = grid_to_lat_lon(&grid_s)?;
             let (la, lo) = format_aprs_lat_lon(lat, lon);
@@ -171,7 +186,16 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
                 .payload
                 .get("humidity_pct")
                 .and_then(|v| v.as_u64())
-                .map(|h| if h >= 100 { "00".to_owned() } else { format!("{h:02}") })
+                .map(|h| {
+                    if h >= 100 {
+                        "00".to_owned()
+                    } else if h == 0 {
+                        // In APRS 1.01 Ch. 12, h00 means 100% RH; report unavailable instead.
+                        "..".to_owned()
+                    } else {
+                        format!("{h:02}")
+                    }
+                })
                 .unwrap_or_else(|| "..".to_owned());
             let baro = ev
                 .payload
@@ -227,11 +251,25 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
                 .unwrap_or_default();
             format!(">{src}{suf} {base_cmt}")
         }
-        // Schema 6: PrecisionPos (coarse grid + sub-square offsets)
+        // Schema 6: PrecisionPos (6-char coarse grid + sub-square offsets)
         6 => {
-            let (lat, lon) = ev.grid.as_deref().and_then(grid_to_lat_lon)?;
-            let dlat = ev.payload.get("lat_sub7").and_then(|v| v.as_f64()).unwrap_or(64.0);
-            let dlon = ev.payload.get("lon_sub7").and_then(|v| v.as_f64()).unwrap_or(64.0);
+            let g_raw = ev.grid.as_deref()?.trim();
+            if g_raw.len() != 6 {
+                return None;
+            }
+            let (lat, lon) = grid_to_lat_lon(g_raw)?;
+            let dlat = ev
+                .payload
+                .get("lat_sub7")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(64.0);
+            let dlon = ev
+                .payload
+                .get("lon_sub7")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(64.0);
             let lat_adj = (lat - 1.0 / 48.0 + (dlat / 128.0) * (1.0 / 24.0)).clamp(-90.0, 90.0);
             let lon_adj = (lon - 1.0 / 24.0 + (dlon / 128.0) * (2.0 / 24.0)).clamp(-180.0, 180.0);
             let (la, lo) = format_aprs_lat_lon(lat_adj, lon_adj);
@@ -246,16 +284,29 @@ pub fn format_ohfd_aprs_packet(ev: &OhfdDecodeEvent, igate_call: &str) -> Option
     Some(format!("{src}>{APRS_TOCALL},{path}:{info}"))
 }
 
-/// Sanitize and re-path an incoming `StreamId::Aprs` TNC2 payload for APRS-IS injection.
+/// Sanitize and re-path an incoming `StreamId::Aprs` TNC2 payload for RF->IS APRS-IS injection.
+/// Rejects empty, oversized, self-originated, or third-party (`}`) smuggled frames.
 pub fn format_tnc2_relay_packet(src_call: &str, raw_payload: &[u8], igate_call: &str) -> Option<String> {
     let src = clean_callsign(src_call)?;
     let igate = clean_callsign(igate_call)?;
-    let info_raw = std::str::from_utf8(raw_payload).ok()?;
-    let info = sanitize_aprs_text(info_raw.trim(), 256);
-    if info.is_empty() {
+    if src.len() > 9 {
         return None;
     }
-    Some(format!("{src}>{APRS_TOCALL},TCPIP*,qAR,{igate}:{info}"))
+    let info_raw = std::str::from_utf8(raw_payload).ok()?;
+    let info = sanitize_aprs_text(info_raw.trim(), 256);
+    if info.is_empty() || info.starts_with('}') {
+        return None;
+    }
+    // Require a recognized APRS Data Type Identifier (position, status, message, telemetry, object, etc.).
+    let first = info.as_bytes()[0];
+    let valid_dti = matches!(
+        first,
+        b'!' | b'/' | b'=' | b'@' | b'>' | b':' | b';' | b')' | b'T' | b'_' | b'`' | b'\'' | b'$'
+    );
+    if !valid_dti {
+        return None;
+    }
+    Some(format!("{src}>{APRS_TOCALL},qAO,{igate}:{info}"))
 }
 
 /// Transport abstraction for APRS-IS (enables offline loopback testing).
@@ -272,6 +323,7 @@ pub struct TcpAprsIsTransport {
     passcode: String,
     app_ver: String,
     stream: Option<TcpStream>,
+    next_retry_at: Option<Instant>,
 }
 
 impl TcpAprsIsTransport {
@@ -283,11 +335,17 @@ impl TcpAprsIsTransport {
             passcode,
             app_ver,
             stream: None,
+            next_retry_at: None,
         }
     }
 
     fn ensure_connected(&mut self) -> Result<&mut TcpStream, String> {
         if self.stream.is_none() {
+            if let Some(until) = self.next_retry_at {
+                if Instant::now() < until {
+                    return Err("APRS-IS login backoff active".to_owned());
+                }
+            }
             let addr = (self.host.as_str(), self.port)
                 .to_socket_addrs()
                 .map_err(|e| format!("APRS-IS DNS error: {e}"))?
@@ -301,24 +359,35 @@ impl TcpAprsIsTransport {
             s.write_all(login.as_bytes())
                 .map_err(|e| format!("APRS-IS login write failed: {e}"))?;
             let _ = s.flush();
-            // Consume banner / logresp without stalling indefinitely if server is quiet.
+            // Bound each banner/logresp line to 512 bytes so a hostile endpoint cannot OOM the daemon.
             let mut reader = BufReader::new(s.try_clone().map_err(|e| format!("APRS-IS clone failed: {e}"))?);
-            let mut line = String::new();
-            for _ in 0..4 {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if line.contains("logresp") {
-                            if line.contains("unverified") {
-                                return Err("APRS-IS login returned unverified (check OHF_APRS_PASSCODE)".to_owned());
-                            }
-                            break;
-                        }
+            let mut saw_logresp = false;
+            let mut buf = Vec::with_capacity(256);
+            for _ in 0..8 {
+                buf.clear();
+                let n = (&mut reader)
+                    .take(512)
+                    .read_until(b'\n', &mut buf)
+                    .map_err(|e| format!("APRS-IS login read failed: {e}"))?;
+                if n == 0 {
+                    self.next_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    return Err("APRS-IS closed connection before logresp".to_owned());
+                }
+                let line = String::from_utf8_lossy(&buf);
+                if line.starts_with("# logresp ") {
+                    if line.contains(" unverified") {
+                        self.next_retry_at = Some(Instant::now() + Duration::from_secs(120));
+                        return Err("APRS-IS login returned unverified (check OHF_APRS_PASSCODE)".to_owned());
                     }
-                    Err(_) => break,
+                    saw_logresp = true;
+                    break;
                 }
             }
+            if !saw_logresp {
+                self.next_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                return Err("APRS-IS did not send # logresp after login".to_owned());
+            }
+            self.next_retry_at = None;
             self.stream = Some(s);
         }
         Ok(self.stream.as_mut().unwrap())
@@ -378,7 +447,8 @@ mod tests {
             "K7RX",
         )
         .unwrap();
-        assert!(p0.starts_with("NT7S-11>APOHF1,TCPIP*,qAR,K7RX:!45"));
+        assert!(p0.starts_with("NT7S-11>APOHF1,qAO,K7RX:!45"));
+        assert!(!p0.contains("TCPIP*"));
         assert!(p0.contains("POTA OHFD60 -23.5dB +10dBm"));
 
         let p1 = format_ohfd_aprs_packet(
@@ -432,5 +502,46 @@ mod tests {
         assert!(p6.contains(">090/012"));
 
         assert!(format_ohfd_aprs_packet(&sample_event(7, json!({"kind":"raw","bits38_hex":"0x1"})), "K7RX").is_none());
+    }
+
+    #[test]
+    fn aprs_security_and_protocol_edge_cases() {
+        // Trailing dots & bare aprs.net blocked under --backend udp
+        assert!(is_public_aprs_host("rotate.aprs2.net."));
+        assert!(is_public_aprs_host("APRS.NET."));
+        assert!(!is_public_aprs_host("127.0.0.1"));
+
+        // CRLF stripped from login callsign
+        let login = format_aprs_login("K7RX\r\nFAKE>APRS:hi", "12345", "app", "1.0", None);
+        assert_eq!(login.matches('\n').count(), 1);
+        assert!(login.ends_with("\r\n"));
+
+        // 60.00 minute carry
+        let (la, lo) = format_aprs_lat_lon(45.99999, -122.99999);
+        assert_eq!(la, "4600.00N");
+        assert_eq!(lo, "12300.00W");
+
+        // Humidity 0% -> h.. (never h00 which means 100%)
+        let wx0 = format_ohfd_aprs_packet(
+            &sample_event(2, json!({"kind":"weather","humidity_pct":0})),
+            "K7RX",
+        )
+        .unwrap();
+        assert!(wx0.contains("h.."), "got {wx0}");
+
+        // Stale balloon gps_live=false skipped
+        assert!(format_ohfd_aprs_packet(
+            &sample_event(1, json!({"kind":"balloon","altitude_m":5000,"gps_live":false})),
+            "K7RX",
+        )
+        .is_none());
+
+        // TNC2 rejects third-party smuggling, invalid calls, and non-DTI text; accepts valid qAO
+        assert!(format_tnc2_relay_packet("W7AW", b"}FORGED>APRS:boom", "K7RX").is_none());
+        assert!(format_tnc2_relay_packet("W7AW", b"plain text", "K7RX").is_none());
+        assert!(format_tnc2_relay_packet("--", b">status", "K7RX").is_none());
+        assert!(format_tnc2_relay_packet("AA", b">status", "K7RX").is_none());
+        let ok = format_tnc2_relay_packet("W7AW-9", b">hello", "K7RX").unwrap();
+        assert_eq!(ok, "W7AW-9>APOHF1,qAO,K7RX:>hello");
     }
 }

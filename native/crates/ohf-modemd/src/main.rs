@@ -1486,7 +1486,7 @@ fn main() -> ExitCode {
                     "tx_grid": ev.grid,
                     "mode": ev.mode,
                 });
-                p_c.submit_ohfd_spot_json(&spot);
+                p_c.submit_ohfd_spot_json(&spot)
             }) as ohf_igate::PskForwardFn
         });
         let ig_sink: Option<ohf_igate::IgateEventSink> = logger.as_ref().map(|l| {
@@ -1505,7 +1505,7 @@ fn main() -> ExitCode {
             sondehub_url: cli.sondehub_url.clone(),
             pskreporter_ohfd_enabled: psk_ohfd_on,
             min_dedupe_sec: ohf_igate::DEFAULT_DEDUPE_SEC,
-            simulated_udp_block: cli.backend.eq_ignore_ascii_case("udp"),
+            simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
         };
         ohf_igate::OhfIgate::start(ig_cfg, psk_fwd, ig_sink).map(Arc::new)
     };

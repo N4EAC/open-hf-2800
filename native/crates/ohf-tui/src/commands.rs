@@ -604,6 +604,9 @@ pub fn execute_input_line(
                         if st.config.sondehub_enabled { "on" } else { "off" },
                         if st.config.pskreporter_ohfd_enabled { "on" } else { "off" },
                     );
+                    if st.config.pskreporter_ohfd_enabled && !st.config.pskreporter_enabled {
+                        msg.push_str(" | WARN: enable PSKReporter spotting too");
+                    }
                     if let Some(e) = err {
                         msg.push_str(&format!(" | err: {e}"));
                     }

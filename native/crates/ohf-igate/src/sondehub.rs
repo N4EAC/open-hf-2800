@@ -30,6 +30,9 @@ pub fn format_sondehub_payload(
     if ev.schema != 1 {
         return None;
     }
+    if ev.payload.get("gps_live").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let payload_call = clean_callsign(&ev.full_callsign)?;
     let uploader_call = clean_callsign(uploader_callsign)?;
     let alt_m = ev.payload.get("altitude_m").and_then(Value::as_u64)?;
@@ -111,6 +114,9 @@ impl CurlHttpPutTransport {
 
 impl HttpPutTransport for CurlHttpPutTransport {
     fn put_json(&mut self, url: &str, body_json: &str) -> Result<(), String> {
+        if url.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
+            return Err("SondeHub URL must not contain whitespace or control characters".to_owned());
+        }
         let lower = url.to_ascii_lowercase();
         if !lower.starts_with("https://") && !lower.starts_with("http://") {
             return Err("SondeHub URL must start with https:// or http://".to_owned());
@@ -122,6 +128,10 @@ impl HttpPutTransport for CurlHttpPutTransport {
                 "-f",
                 "-X",
                 "PUT",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
                 "--max-time",
                 &self.timeout_sec.to_string(),
                 "-H",
@@ -130,6 +140,7 @@ impl HttpPutTransport for CurlHttpPutTransport {
                 &self.user_agent,
                 "--data-binary",
                 "@-",
+                "--",
                 url,
             ])
             .stdin(Stdio::piped())
@@ -138,9 +149,8 @@ impl HttpPutTransport for CurlHttpPutTransport {
             .spawn()
             .map_err(|e| format!("failed to run {}: {e}", curl.display()))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body_json.as_bytes())
-                .map_err(|e| format!("curl stdin write failed: {e}"))?;
+            // Ignore BrokenPipe here so wait_with_output() always reaps curl and reports its stderr.
+            let _ = stdin.write_all(body_json.as_bytes());
         }
         let out = child
             .wait_with_output()
@@ -200,6 +210,9 @@ mod tests {
         // Missing altitude -> None
         ev.schema = 1;
         ev.payload = json!({"kind":"balloon"});
+        assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.6.0").is_none());
+        // Stale GPS fix -> None
+        ev.payload = json!({"kind":"balloon","altitude_m":5000,"gps_live":false});
         assert!(format_sondehub_payload(&ev, "K7RX", "CN85", "0.6.0").is_none());
     }
 }

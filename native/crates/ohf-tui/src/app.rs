@@ -1499,10 +1499,14 @@ impl TuiApp {
                     _ => err = Some("OHFD center Hz must be 400..=3200".into()),
                 },
                 SetupField::AprsHost => {
-                    st.config.aprs_host = if trimmed.is_empty() {
+                    let clean: String = trimmed
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_ascii_control())
+                        .collect();
+                    st.config.aprs_host = if clean.is_empty() {
                         ohf_app::config::DEFAULT_APRS_HOST.to_owned()
                     } else {
-                        trimmed.to_owned()
+                        clean
                     };
                 }
                 SetupField::AprsPort => match trimmed.parse::<u16>() {
@@ -1541,7 +1545,16 @@ impl TuiApp {
     /// STREAM_ABORT) is newer than the command's own banner and wins.
     pub(crate) fn run_command(&mut self, line: &str) -> (CommandOutcome, u64) {
         let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
-        (execute_input_line(line, &self.ctrl, self.active_slot_hz()), seq_before)
+        let outcome = execute_input_line(line, &self.ctrl, self.active_slot_hz());
+        let trimmed = line.trim_start();
+        if matches!(outcome, CommandOutcome::Notice(_))
+            && (trimmed.starts_with("/igate aprs")
+                || trimmed.starts_with("/igate sondehub")
+                || trimmed.starts_with("/igate psk"))
+        {
+            self.setup_dirty = true;
+        }
+        (outcome, seq_before)
     }
 
     /// Show a command's banner while letting notices raised since `seq_before` supersede it.
