@@ -65,6 +65,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
         TuiTab::Setup => render_setup(frame, main_rect, app, &st),
         TuiTab::Help => render_help_and_parity(frame, main_rect),
         TuiTab::Roundtable => render_roundtable(frame, main_rect, &st),
+        TuiTab::DeepSnr => render_deep_snr(frame, main_rect, app, &st),
     }
 
     render_footer(frame, footer_rect, app, &st);
@@ -1294,6 +1295,185 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
             .border_style(Style::default().fg(Color::Green)),
     );
     frame.render_widget(parity_tbl, cols[1]);
+}
+
+fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
+    let wf = &st.ohfd_waterfall;
+    let ls = st.link_status.as_ref();
+    let enabled = ls
+        .and_then(|l| l.ohfd_enabled)
+        .unwrap_or(st.config.ohfd_enabled);
+    let center_hz = ls
+        .and_then(|l| l.ohfd_center_hz)
+        .unwrap_or(st.config.ohfd_center_hz);
+    let rx_cnt = ls.map(|l| l.ohfd_rx_count).unwrap_or(0);
+    let tx_cnt = ls.map(|l| l.ohfd_tx_count).unwrap_or(0);
+    let scan_ms = ls.and_then(|l| l.ohfd_last_scan_ms).unwrap_or(0.0);
+    let tier = match app.ohfd_tier_idx % 3 {
+        1 => "OHFD60",
+        2 => "OHFD120",
+        _ => "OHFD30",
+    };
+
+    let wf_rows_h = (area.height / 3).clamp(5, 10);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(wf_rows_h + 3),
+            Constraint::Min(5),
+        ])
+        .split(area);
+
+    // 1. Controls & status bar
+    let ctrl_line = Line::from(vec![
+        Span::styled(
+            if enabled { "RX: ON " } else { "RX: OFF" },
+            Style::default()
+                .fg(if enabled { Color::Green } else { Color::DarkGray })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "  Center: {center_hz:.0} Hz (±100)  Scroll: {:.0}s/row  TX Tier: {tier}  |  RX {rx_cnt}  TX {tx_cnt}  scan {scan_ms:.0}ms",
+            wf.effective_row_sec()
+        )),
+    ]);
+    let help_line = Line::from(Span::styled(
+        "[b] TX Beacon  [t] Tier  [e] RX On/Off  [v] Scroll 1s/2s  [d] Dump IQ  [c] Clear  |  /ohfd tx [tier] [text]",
+        Style::default().fg(Color::DarkGray),
+    ));
+    let ctrl_box = Paragraph::new(vec![ctrl_line, help_line]).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Deep-SNR Asynchronous Sub-Band (OHFD30/60/120) "),
+    );
+    frame.render_widget(ctrl_box, sections[0]);
+
+    // 2. Zoomed slow waterfall (Unicode shade intensity)
+    let inner_w = sections[1].width.saturating_sub(2) as usize;
+    let vis_rows = sections[1].height.saturating_sub(3) as usize;
+    let mut wf_lines: Vec<Line> = Vec::with_capacity(vis_rows + 1);
+    let left_hz = wf.min_hz();
+    let mid_hz = wf.center_hz;
+    let right_hz = wf.max_hz();
+    let ruler_left = format!("{left_hz:.0}");
+    let ruler_mid = format!("{mid_hz:.0} Hz");
+    let ruler_right = format!("{right_hz:.0}");
+    let pad_l = inner_w
+        .saturating_sub(ruler_left.len() + ruler_mid.len() + ruler_right.len())
+        / 2;
+    let pad_r = inner_w.saturating_sub(
+        ruler_left.len() + pad_l + ruler_mid.len() + ruler_right.len(),
+    );
+    wf_lines.push(Line::from(Span::styled(
+        format!(
+            "{ruler_left}{}{ruler_mid}{}{ruler_right}",
+            " ".repeat(pad_l),
+            " ".repeat(pad_r)
+        ),
+        Style::default().fg(Color::Yellow),
+    )));
+
+    const SHADES: [char; 6] = [' ', '·', '░', '▒', '▓', '█'];
+    let floor_db = st.config.ref_level_db - st.config.dyn_range_db.max(10.0);
+    let span_db = st.config.dyn_range_db.max(10.0);
+    for age in 0..vis_rows {
+        let mut s = String::with_capacity(inner_w);
+        if let Some(raw_row) = wf.row_by_age(age) {
+            let cols = ohf_app::downsample_u8_max(raw_row, inner_w);
+            for b in cols {
+                let db = ohf_proto::u8_to_dbfs(b);
+                let norm = ((db - floor_db) / span_db).clamp(0.0, 1.0);
+                let idx = (norm * 5.0).round() as usize;
+                s.push(SHADES[idx.min(5)]);
+            }
+        } else if age == 0 {
+            let msg = "waiting for 800 Hz OHFD sub-band rows (1 s/row)...";
+            let truncated: String = msg.chars().take(inner_w).collect();
+            s.push_str(&truncated);
+        }
+        wf_lines.push(Line::from(Span::styled(
+            s,
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    let wf_widget = Paragraph::new(wf_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!(
+                " Zoomed Waterfall ({:.0} Hz, {:.2} Hz/bin, {:.0}s/row) ",
+                wf.span_hz,
+                wf.hz_per_bin(),
+                wf.effective_row_sec()
+            )),
+    );
+    frame.render_widget(wf_widget, sections[1]);
+
+    // 3. OHFD Heard / Decodes table (newest first)
+    let header = Row::new(vec![
+        "UTC", "Tier", "Callsign", "Grid", "Pwr", "SNR", "Drift", "Stage", "Hz", "Payload",
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
+    let rows: Vec<Row> = st
+        .ohfd_rx_log
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, r)| {
+            let ts = r.ts_utc.get(11..19).unwrap_or(&r.ts_utc).to_owned();
+            let pwr = r
+                .power_dbm
+                .map(|p| format!("{p:+}"))
+                .unwrap_or_else(|| "N/A".into());
+            let style = if i == app.ohfd_selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(ts),
+                Cell::from(r.tier.clone()),
+                Cell::from(r.full_callsign.clone()),
+                Cell::from(r.grid.clone().unwrap_or_else(|| "NO_FIX".into())),
+                Cell::from(pwr),
+                Cell::from(format!("{:+.1}", r.snr_2500_db)),
+                Cell::from(format!("{:+.2}", r.drift_hz_per_min)),
+                Cell::from(r.decoder_stage.clone()),
+                Cell::from(format!("{:.1}", r.carrier_hz)),
+                Cell::from(r.payload_summary()),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(8),
+            Constraint::Length(7),
+            Constraint::Length(11),
+            Constraint::Length(6),
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Min(10),
+        ],
+    )
+    .header(header)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" OHFD Heard / Decodes ({}) ", st.ohfd_rx_log.len())),
+    );
+    frame.render_widget(table, sections[2]);
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {

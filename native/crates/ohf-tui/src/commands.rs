@@ -494,6 +494,86 @@ pub fn execute_input_line(
             CommandOutcome::Notice("Cancelling active coordinated QSY...".into())
         }
 
+        "/ohfd" => {
+            let sub = rest.first().copied().unwrap_or("").to_ascii_lowercase();
+            match sub.as_str() {
+                "" | "status" | "log" => {
+                    let st = ctrl.state.lock().unwrap();
+                    let (en, hz, rx, tx, scan_ms) = st
+                        .link_status
+                        .as_ref()
+                        .map(|ls| {
+                            (
+                                ls.ohfd_enabled.unwrap_or(st.config.ohfd_enabled),
+                                ls.ohfd_center_hz.unwrap_or(st.config.ohfd_center_hz),
+                                ls.ohfd_rx_count,
+                                ls.ohfd_tx_count,
+                                ls.ohfd_last_scan_ms.unwrap_or(0.0),
+                            )
+                        })
+                        .unwrap_or((st.config.ohfd_enabled, st.config.ohfd_center_hz, 0, 0, 0.0));
+                    let recent: Vec<String> = st
+                        .ohfd_rx_log
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .map(|r| r.short_summary())
+                        .collect();
+                    let mut msg = format!(
+                        "OHFD {} @ {hz:.0} Hz | RX {rx} TX {tx} | scan {scan_ms:.0} ms",
+                        if en { "ON" } else { "OFF" }
+                    );
+                    if !recent.is_empty() {
+                        msg.push_str(" | ");
+                        msg.push_str(&recent.join(" ; "));
+                    }
+                    CommandOutcome::Notice(msg)
+                }
+                "on" | "1" | "true" => {
+                    ctrl.set_ohfd_config_live(Some(true), None, None);
+                    CommandOutcome::Notice("OHFD30/60/120 background decoder enabled.".into())
+                }
+                "off" | "0" | "false" => {
+                    ctrl.set_ohfd_config_live(Some(false), None, None);
+                    CommandOutcome::Notice("OHFD30/60/120 background decoder disabled.".into())
+                }
+                "freq" => {
+                    let Some(val) = rest.get(1) else {
+                        return CommandOutcome::Error("Usage: /ohfd freq <400..3200>".into());
+                    };
+                    match val.parse::<f32>() {
+                        Ok(hz) if hz.is_finite() && (400.0..=3_200.0).contains(&hz) => {
+                            ctrl.set_ohfd_config_live(None, Some(hz), None);
+                            CommandOutcome::Notice(format!("OHFD sub-band center set to {hz:.0} Hz."))
+                        }
+                        _ => CommandOutcome::Error("Usage: /ohfd freq <400..3200>".into()),
+                    }
+                }
+                "tx" => {
+                    let (tier, note_start) = match rest.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
+                        Some("OHFD30" | "D30" | "30") => ("OHFD30", 2),
+                        Some("OHFD60" | "D60" | "60") => ("OHFD60", 2),
+                        Some("OHFD120" | "D120" | "120") => ("OHFD120", 2),
+                        _ => ("OHFD30", 1),
+                    };
+                    let note = if rest.len() > note_start {
+                        Some(rest[note_start..].join(" "))
+                    } else {
+                        None
+                    };
+                    ctrl.send_ohfd_beacon(tier, note.as_deref());
+                    CommandOutcome::Notice(format!("Queued {tier} beacon transmission..."))
+                }
+                "dump" => {
+                    ctrl.dump_ohfd_capture();
+                    CommandOutcome::Notice("Requested rolling 800 Hz OHFD IQ capture dump...".into())
+                }
+                _ => CommandOutcome::Error(
+                    "Usage: /ohfd [status|on|off|freq <Hz>|tx [OHFD30|OHFD60|OHFD120] [text]|dump]".into(),
+                ),
+            }
+        }
+
         "/narrow" => {
             let arg = rest.first().copied().unwrap_or("").to_ascii_lowercase();
             match arg.as_str() {

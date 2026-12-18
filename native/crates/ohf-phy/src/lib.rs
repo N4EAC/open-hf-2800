@@ -7,6 +7,7 @@
 pub mod blanker;
 pub mod constellations;
 pub mod cw_id;
+pub mod deep_snr;
 pub mod equalizer;
 pub mod filters;
 pub mod framing;
@@ -31,6 +32,16 @@ pub use equalizer::{
 pub use cw_id::{
     cw_callsign_text, generate_cw_audio, CwAudioParams, CwIdError, CW_ID_DEFAULT_AMPLITUDE,
     CW_ID_DEFAULT_TONE_HZ, CW_ID_DEFAULT_WPM, CW_ID_MAX_WPM, CW_ID_MIN_WPM,
+};
+pub use deep_snr::{
+    append_ohfd_crc24, decimate_audio_to_ohfd_baseband, decode_ohfd_audio, decode_ohfd_baseband,
+    encode_ohfd_ldpc, encode_ohfd_symbols, modulate_ohfd_audio, modulate_ohfd_complex,
+    ohfd_whitening_bits, pack_ohfd_frame, pack_power_dbm, unpack_ohfd_frame, unpack_power_dbm,
+    verify_ohfd_crc24, OhfdDecodeResult, OhfdDecoderStage, OhfdError, OhfdFrame, OhfdModConfig,
+    OhfdPayload, OhfdRxConfig, OhfdTier, OHFD_BASEBAND_FS_HZ, OHFD_CODE_BITS, OHFD_CODE_BYTES,
+    OHFD_COSTAS, OHFD_DEFAULT_CENTER_HZ, OHFD_INFO_BITS, OHFD_INFO_BYTES, OHFD_LDPC_G_CIRC,
+    OHFD_LDPC_H_BASE, OHFD_MSG_BITS, OHFD_MSG_BYTES, OHFD_POWER_TABLE_DBM, OHFD_SUBBAND_BW_HZ,
+    OHFD_TOTAL_SYMBOLS,
 };
 pub use framing::{
     bits_to_bytes, bytes_to_bits, crc16_ccitt, crc24q, crc32_ieee, pack_beacon_48b, pack_header,

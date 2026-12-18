@@ -82,6 +82,9 @@ impl FrontendParity for TuiParity {
             UiFeature::PskReporterSpotting => {
                 FeatureSupport::Supported("Tab 5 Setup opt-in PSKReporter Spotting toggle plus optional Antenna and Rig fields")
             }
+            UiFeature::DeepSnrOhfd => {
+                FeatureSupport::Supported("Tab 7 (OHFD) zoomed slow waterfall, TX tier/beacon controls, heard table + Tab 5 Setup + /ohfd command")
+            }
         }
     }
 }
@@ -96,7 +99,7 @@ mod tests {
         let (supported, adapted, gui_only) = verify_frontend_parity::<TuiParity>();
         assert_eq!(supported + adapted + gui_only, UiFeature::ALL.len());
         assert_eq!(gui_only, 2, "Only visual GPU/PNG features may be GuiOnly in ohf-tui");
-        assert!(supported >= 15);
+        assert!(supported >= 16);
         assert_eq!(adapted, 1);
     }
 }

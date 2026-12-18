@@ -33,7 +33,7 @@ use crate::updater::{
     download_and_verify_release_asset_for, ApplyUpdateResult, InstallKind, ReleaseInfo,
     UpdateCheckOutcome, UpdateState,
 };
-use crate::waterfall::WaterfallStore;
+use crate::waterfall::{OhfdWaterfallStore, WaterfallStore};
 
 pub const MAX_CHAT_HISTORY: usize = 500;
 pub const MAX_QSO_FEED: usize = 300;
@@ -408,6 +408,117 @@ impl AutoCqStatus {
 }
 
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
+/// One decoded Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` frame displayed by both GUI and TUI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OhfdRxRecord {
+    pub ts_utc: String,
+    pub tier: String,
+    pub full_callsign: String,
+    pub grid: Option<String>,
+    pub power_dbm: Option<i8>,
+    pub seq: u8,
+    pub schema: u8,
+    pub payload: serde_json::Value,
+    pub carrier_hz: f32,
+    pub rf_freq_hz: Option<f64>,
+    pub snr_2500_db: f32,
+    pub drift_hz_per_min: f32,
+    pub decoder_stage: String,
+    pub raw_hex: String,
+}
+
+impl OhfdRxRecord {
+    pub fn short_summary(&self) -> String {
+        let grid = self.grid.as_deref().unwrap_or("NO_FIX");
+        let pwr = self
+            .power_dbm
+            .map(|p| format!("{p:+}dBm"))
+            .unwrap_or_else(|| "N/A".to_owned());
+        format!(
+            "{} {:<10} {} {} {:+.1}dB ({})",
+            self.tier, self.full_callsign, grid, pwr, self.snr_2500_db, self.decoder_stage
+        )
+    }
+
+    pub fn payload_summary(&self) -> String {
+        let p = &self.payload;
+        match p.get("kind").and_then(serde_json::Value::as_str) {
+            Some("beacon") => {
+                let tag = p.get("tag").and_then(serde_json::Value::as_str).unwrap_or("");
+                if tag.is_empty() {
+                    "BEACON".to_owned()
+                } else {
+                    format!("BEACON tag={tag}")
+                }
+            }
+            Some("short_text") => {
+                let txt = p.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+                format!("TXT: {txt}")
+            }
+            Some("balloon") => {
+                let alt = p
+                    .get("altitude_m")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| format!("{v}m"))
+                    .unwrap_or_else(|| "?".into());
+                let tc = p
+                    .get("temp_c")
+                    .and_then(serde_json::Value::as_i64)
+                    .map(|v| format!("{v}C"))
+                    .unwrap_or_else(|| "?".into());
+                let mv = p
+                    .get("voltage_mv")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| format!("{:.2}V", v as f64 / 1000.0))
+                    .unwrap_or_else(|| "?".into());
+                format!("BLN {alt} {tc} {mv}")
+            }
+            Some("weather") => {
+                let tc = p
+                    .get("temp_c")
+                    .and_then(serde_json::Value::as_i64)
+                    .map(|v| format!("{v}C"))
+                    .unwrap_or_else(|| "?".into());
+                let hp = p
+                    .get("pressure_hpa")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| format!("{v}hPa"))
+                    .unwrap_or_else(|| "?".into());
+                let rh = p
+                    .get("humidity_pct")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "?".into());
+                format!("WX {tc} {hp} {rh}")
+            }
+            Some("aprs_telemetry") => format!(
+                "APRS T# {}",
+                p.get("ch")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".into())
+            ),
+            Some("extended_call") => format!(
+                "EXT {}",
+                p.get("call_suffix")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+            ),
+            Some("precision_pos") => format!(
+                "POS {}/{}",
+                p.get("lat_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                p.get("lon_sub7").and_then(serde_json::Value::as_u64).unwrap_or(0)
+            ),
+            Some("raw") => format!(
+                "RAW {}",
+                p.get("bits38_hex")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+            ),
+            _ => format!("S{}", self.schema),
+        }
+    }
+}
+
 pub struct AppState {
     pub profile_name: Option<String>,
     pub config: ClientConfig,
@@ -448,6 +559,8 @@ pub struct AppState {
     pub coaching: CoachingMonitor,
     pub bandplan_registry: ProfileRegistry,
     pub profile_sync_state: ProfileSyncState,
+    pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
+    pub ohfd_waterfall: OhfdWaterfallStore,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -537,6 +650,8 @@ impl AppState {
             coaching: CoachingMonitor::default(),
             bandplan_registry: ProfileRegistry::load_from_dir(&default_profiles_dir()),
             profile_sync_state: ProfileSyncState::Idle,
+            ohfd_rx_log: VecDeque::with_capacity(200),
+            ohfd_waterfall: OhfdWaterfallStore::default(),
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
@@ -1461,6 +1576,65 @@ impl AppState {
                 };
                 self.set_last_notice(msg.clone());
                 self.push_chat("QSY", msg, false, true);
+            }
+            ServerEvent::OhfdRx {
+                ts_utc,
+                tier,
+                full_callsign,
+                grid,
+                power_dbm,
+                seq,
+                schema,
+                payload,
+                carrier_hz,
+                rf_freq_hz,
+                snr_2500_db,
+                drift_hz_per_min,
+                decoder_stage,
+                raw_hex,
+                ..
+            } => {
+                let rec = OhfdRxRecord {
+                    ts_utc,
+                    tier,
+                    full_callsign,
+                    grid,
+                    power_dbm,
+                    seq,
+                    schema,
+                    payload,
+                    carrier_hz,
+                    rf_freq_hz,
+                    snr_2500_db,
+                    drift_hz_per_min,
+                    decoder_stage,
+                    raw_hex,
+                };
+                let bw = match rec.tier.as_str() {
+                    "OHFD30" => 50.0,
+                    "OHFD60" => 25.0,
+                    _ => 12.5,
+                };
+                self.ohfd_waterfall.push_tag(
+                    rec.carrier_hz,
+                    bw,
+                    format!("{} {} {:+.0}dB", rec.tier, rec.full_callsign, rec.snr_2500_db),
+                );
+                let summary = format!("OHFD RX: {}", rec.short_summary());
+                if self.ohfd_rx_log.len() >= 200 {
+                    self.ohfd_rx_log.pop_front();
+                }
+                self.ohfd_rx_log.push_back(rec);
+                self.set_last_notice(summary);
+            }
+            ServerEvent::OhfdWaterfallRow {
+                center_hz,
+                span_hz,
+                row_sec,
+                bins_u8,
+            } => {
+                self.ohfd_waterfall
+                    .push_row(center_hz, span_hz, row_sec, &bins_u8);
             }
         }
     }
@@ -3850,6 +4024,130 @@ impl AppController {
             auto_accept_same_band,
             auto_bands,
         });
+    }
+
+    /// Update Deep-SNR `OHFD30/60/120` configuration in local state and push live to the daemon.
+    pub fn set_ohfd_config_live(
+        &self,
+        enabled: Option<bool>,
+        center_hz: Option<f32>,
+        save_captures: Option<bool>,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(e) = enabled {
+                st.config.ohfd_enabled = e;
+            }
+            if let Some(f) = center_hz {
+                if f.is_finite() && (400.0..=3_200.0).contains(&f) {
+                    st.config.ohfd_center_hz = f;
+                }
+            }
+        }
+        if self.conn.lock().unwrap().is_none() {
+            return;
+        }
+        self.send_cmd_async(ControlCmd::SetOhfdConfig {
+            enabled,
+            center_hz,
+            save_captures,
+        });
+    }
+
+    /// Transmit a single Deep-SNR `OHFD30` / `OHFD60` / `OHFD120` beacon or short-text frame.
+    pub fn send_ohfd_beacon(&self, tier: &str, text_note: Option<&str>) {
+        let note = text_note.map(str::trim).unwrap_or("");
+        let (schema, payload) = if note.is_empty() {
+            (0u8, serde_json::json!({ "kind": "beacon", "caps": 0, "tag": "" }))
+        } else {
+            (
+                4u8,
+                serde_json::json!({ "kind": "short_text", "category": 0, "text": note }),
+            )
+        };
+        self.send_ohfd_payload(tier, schema, payload, None);
+    }
+
+    /// Transmit an `OHFD30` / `OHFD60` / `OHFD120` Beacon (schema 0) or Short Text (schema 4) frame.
+    pub fn send_ohfd_beacon_or_text(
+        &self,
+        tier: &str,
+        is_short_text: bool,
+        text: &str,
+        offset_hz: Option<f32>,
+    ) {
+        let trimmed = text.trim();
+        let (schema, payload) = if is_short_text {
+            (
+                4u8,
+                serde_json::json!({
+                    "kind": "short_text",
+                    "category": 0,
+                    "text": trimmed,
+                }),
+            )
+        } else {
+            (
+                0u8,
+                serde_json::json!({
+                    "kind": "beacon",
+                    "caps": 0,
+                    "tag": trimmed.to_ascii_uppercase(),
+                }),
+            )
+        };
+        self.send_ohfd_payload(tier, schema, payload, offset_hz);
+    }
+
+    /// Transmit an `OHFD30` / `OHFD60` / `OHFD120` frame with explicit schema, JSON payload, and optional Hz offset.
+    pub fn send_ohfd_payload(
+        &self,
+        tier: &str,
+        schema: u8,
+        payload: serde_json::Value,
+        offset_hz: Option<f32>,
+    ) {
+        let (callsign, grid, pwr_dbm) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.config.callsign.trim().to_ascii_uppercase(),
+                st.config.grid.trim().to_ascii_uppercase(),
+                st.config.pwr_dbm as i8,
+            )
+        };
+        if callsign.is_empty() || callsign == "N0CALL" {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice("Set your callsign first before transmitting an OHFD beacon.");
+            (self.wake_ui)();
+            return;
+        }
+        let tier_upper = tier.trim().to_ascii_uppercase();
+        self.send_cmd_async(ControlCmd::OhfdTx {
+            tier: if tier_upper.is_empty() {
+                "OHFD30".to_owned()
+            } else {
+                tier_upper
+            },
+            callsign: Some(callsign),
+            ssid: 0,
+            grid: if grid.is_empty() { None } else { Some(grid) },
+            power_dbm: Some(pwr_dbm),
+            seq: None,
+            schema,
+            payload,
+            offset_hz,
+        });
+    }
+
+    /// Clear the in-memory OHFD heard list (does not delete the durable JSONL log).
+    pub fn clear_ohfd_rx_log(&self) {
+        self.state.lock().unwrap().ohfd_rx_log.clear();
+        (self.wake_ui)();
+    }
+
+    /// Ask the running daemon to dump its rolling 800 Hz `OHFD` IQ buffer for debugging.
+    pub fn dump_ohfd_capture(&self) {
+        self.send_cmd_async(ControlCmd::OhfdDumpCapture);
     }
 
     /// Attach an already-open daemon connection without the normal connect handshake.

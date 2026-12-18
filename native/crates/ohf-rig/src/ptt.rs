@@ -75,10 +75,24 @@ fn lock_tolerant<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct PttWatchdog {
     inner: Arc<dyn PttDriver>,
     max_tx_sec: f64,
+    active_max_tx_bits: Arc<std::sync::atomic::AtomicU64>,
     lock: Arc<Mutex<Option<Instant>>>,
     closed: Arc<AtomicBool>,
     trip_count: Arc<AtomicU64>,
     monitor_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// RAII guard restoring [`PttWatchdog`]'s default TX timeout on drop (even on panic).
+pub struct WatchdogTimeoutGuard {
+    active_max_tx_bits: Arc<std::sync::atomic::AtomicU64>,
+    restore_sec: f64,
+}
+
+impl Drop for WatchdogTimeoutGuard {
+    fn drop(&mut self) {
+        self.active_max_tx_bits
+            .store(self.restore_sec.to_bits(), Ordering::SeqCst);
+    }
 }
 
 impl PttWatchdog {
@@ -89,6 +103,8 @@ impl PttWatchdog {
         on_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, PttError> {
         let max_tx = max_tx_sec.max(0.2);
+        let active_max_tx_bits = Arc::new(std::sync::atomic::AtomicU64::new(max_tx.to_bits()));
+        let active_bg = Arc::clone(&active_max_tx_bits);
         let lock = Arc::new(Mutex::new(None::<Instant>));
         let closed = Arc::new(AtomicBool::new(false));
         let trip_count = Arc::new(AtomicU64::new(0));
@@ -104,10 +120,13 @@ impl PttWatchdog {
                 while !closed_bg.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(50));
                     let mut tripped = false;
+                    let mut tripped_max = max_tx;
                     {
                         let mut guard = lock_tolerant(&lock_bg);
+                        let cur_max = f64::from_bits(active_bg.load(Ordering::SeqCst)).max(0.2);
                         if let Some(started) = *guard {
-                            if started.elapsed().as_secs_f64() >= max_tx {
+                            if started.elapsed().as_secs_f64() >= cur_max {
+                                tripped_max = cur_max;
                                 *guard = None;
                                 tripped = true;
                                 if let Some(ref cb) = on_timeout {
@@ -127,7 +146,7 @@ impl PttWatchdog {
                     if tripped {
                         eprintln!(
                             "[WATCHDOG] TX exceeded {:.1}s limit — FORCED PTT OFF! (trips={})",
-                            max_tx,
+                            tripped_max,
                             trips_bg.load(Ordering::SeqCst)
                         );
                     }
@@ -137,11 +156,24 @@ impl PttWatchdog {
         Ok(Self {
             inner,
             max_tx_sec: max_tx,
+            active_max_tx_bits,
             lock,
             closed,
             trip_count,
             monitor_thread: Mutex::new(Some(handle)),
         })
+    }
+
+    /// Temporarily adjust the watchdog TOT (clamped to `[max_tx_sec, 125.0]`) for a single
+    /// bounded deep-SNR beacon transmission (`OHFD30`/`OHFD60`/`OHFD120`). Automatically restored
+    /// when the returned guard drops.
+    pub fn with_extended_timeout(&self, temp_max_sec: f64) -> WatchdogTimeoutGuard {
+        let clamped = temp_max_sec.clamp(self.max_tx_sec, 125.0);
+        let prev = f64::from_bits(self.active_max_tx_bits.swap(clamped.to_bits(), Ordering::SeqCst));
+        WatchdogTimeoutGuard {
+            active_max_tx_bits: Arc::clone(&self.active_max_tx_bits),
+            restore_sec: prev,
+        }
     }
 
     pub fn max_tx_sec(&self) -> f64 {

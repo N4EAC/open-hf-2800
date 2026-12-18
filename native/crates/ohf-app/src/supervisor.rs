@@ -606,6 +606,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         }
     }
 
+    if cfg.ohfd_enabled {
+        args.push("--ohfd".into());
+        args.push(format!("--ohfd-center-hz={:.1}", cfg.ohfd_center_hz));
+    } else {
+        args.push("--no-ohfd".into());
+    }
+
     match cfg.ptt_kind {
         PttKind::Flrig => {
             args.push("--flrig-host".into());

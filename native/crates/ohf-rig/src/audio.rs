@@ -1970,6 +1970,15 @@ impl SoundcardRigBackend {
             let _ = h.join();
         }
     }
+
+    /// Transmit a long constant-envelope deep-SNR beacon (`OHFD30`/`OHFD60`/`OHFD120`),
+    /// temporarily extending the [`PttWatchdog`] TOT to `duration + 5 s` (max `125 s`) via an
+    /// RAII guard so the safety watchdog always remains active and restores automatically.
+    pub fn transmit_long_beacon(&self, usb_audio: &[f64]) {
+        let dur_sec = (usb_audio.len() as f64) / (AUDIO_FS_HZ as f64);
+        let _guard = self.ptt.with_extended_timeout(dur_sec + 5.0);
+        self.transmit(&[], usb_audio);
+    }
 }
 
 impl Drop for SoundcardRigBackend {

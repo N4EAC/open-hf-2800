@@ -29,6 +29,7 @@ struct ClientEntry {
 }
 
 pub type ShutdownCb = Arc<dyn Fn(&str) + Send + Sync>;
+pub type OhfdTxFn = Arc<dyn Fn(&[f64]) + Send + Sync>;
 
 struct ApiInner {
     engine: Arc<OpenHFLinkEngine>,
@@ -42,11 +43,23 @@ struct ApiInner {
     status_cache: Mutex<(Option<String>, Instant)>,
     busy_watch: Mutex<(Option<bool>, Instant)>,
     pskreporter_active: AtomicBool,
+    ohfd: Mutex<Option<Arc<crate::ohfd::OhfdService>>>,
+    ohfd_tx_fn: Mutex<Option<OhfdTxFn>>,
 }
 
 impl ApiInner {
     fn decorate_status(&self, mut st: LinkStatus) -> LinkStatus {
         st.pskreporter_active = Some(self.pskreporter_active.load(Ordering::Relaxed));
+        if let Some(ref svc) = *self.ohfd.lock().unwrap() {
+            let snap = svc.status();
+            st.ohfd_enabled = Some(snap.enabled);
+            st.ohfd_center_hz = Some(snap.center_hz);
+            st.ohfd_rx_count = snap.rx_count;
+            st.ohfd_tx_count = snap.tx_count;
+            st.ohfd_last_scan_ms = snap.last_scan_ms;
+            st.ohfd_last_error = snap.last_error;
+            st.ohfd_log_path = snap.log_path;
+        }
         st
     }
     fn broadcast(&self, msg: &JsonValue) {
@@ -1165,6 +1178,120 @@ impl ApiInner {
                     Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
                 }
             }
+            "SET_OHFD_CONFIG" => {
+                let enabled = req_opt_bool!("enabled");
+                let center_hz = req_opt_f64!("center_hz").map(|v| v as f32);
+                let save_captures = req_opt_bool!("save_captures");
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                svc.set_config(enabled, center_hz, save_captures);
+                let snap = svc.status();
+                self.broadcast_status(None);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "enabled": snap.enabled,
+                    "center_hz": snap.center_hz,
+                })
+            }
+            "OHFD_DUMP_CAPTURE" => {
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                match svc.dump_capture() {
+                    Ok(path) => json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "path": path.display().to_string(),
+                    }),
+                    Err(e) => json!({"ok": false, "cmd": cmd, "error": e}),
+                }
+            }
+            "OHFD_TX" => {
+                if self.engine.is_tx_held() {
+                    return json!({"ok": false, "cmd": cmd, "error": "TX Hold is active"});
+                }
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                let Some(tx_fn) = self.ohfd_tx_fn.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "no OHFD TX backend attached"});
+                };
+                let tier_s = req.get("tier").and_then(JsonValue::as_str).unwrap_or("OHFD60");
+                let tier = match crate::ohfd::parse_ohfd_tier(tier_s) {
+                    Ok(t) => t,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                };
+                let callsign = req
+                    .get("callsign")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.engine.local_callsign());
+                let ssid = req_opt_u8!("ssid").unwrap_or(0);
+                if ssid > 15 {
+                    return json!({"ok": false, "cmd": cmd, "error": "'ssid' must be 0..=15"});
+                }
+                let grid = req
+                    .get("grid")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let power_dbm = match req.get("power_dbm") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Number(n)) => match n.as_i64() {
+                        Some(v) if (-30..=60).contains(&v) => Some(v as i8),
+                        _ => {
+                            return json!({"ok": false, "cmd": cmd, "error": "'power_dbm' must be -30..=60"})
+                        }
+                    },
+                    Some(other) => {
+                        return json!({"ok": false, "cmd": cmd, "error": format!("'power_dbm' must be integer, got {other}")})
+                    }
+                };
+                let seq = req_opt_u8!("seq").map(|s| s & 0x07).unwrap_or_else(|| svc.next_tx_seq());
+                let schema = req_opt_u8!("schema").unwrap_or(0);
+                let payload_val = req.get("payload").cloned().unwrap_or_else(|| json!({}));
+                let payload = match crate::ohfd::ohfd_payload_from_json(schema, &payload_val) {
+                    Ok(p) => p,
+                    Err(e) => return json!({"ok": false, "cmd": cmd, "error": e}),
+                };
+                let offset_hz = req_opt_f64!("offset_hz").map(|v| v as f32);
+                let frame = ohf_phy::OhfdFrame {
+                    callsign,
+                    ssid,
+                    grid,
+                    power_dbm,
+                    seq,
+                    payload,
+                };
+                let center_hz = svc.center_hz();
+                let (audio, tone0_hz, dur_sec) =
+                    match crate::ohfd::OhfdService::build_tx_audio(&frame, tier, center_hz, offset_hz) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            svc.record_error(e.clone());
+                            return json!({"ok": false, "cmd": cmd, "error": e});
+                        }
+                    };
+                let svc_bg = Arc::clone(&svc);
+                let _ = thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
+                    svc_bg.record_tx();
+                    tx_fn(&audio);
+                });
+                self.broadcast_status(None);
+                json!({
+                    "ok": true,
+                    "cmd": cmd,
+                    "tier": tier.mode_name(),
+                    "tone0_hz": tone0_hz,
+                    "duration_sec": dur_sec,
+                    "seq": seq,
+                })
+            }
             "SHUTDOWN" => {
                 if let Some(ref cb) = self.on_shutdown {
                     let cb_c = Arc::clone(cb);
@@ -1280,6 +1407,8 @@ impl L2ApiServer {
             status_cache: Mutex::new((None, Instant::now() - Duration::from_secs(10))),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -1568,6 +1697,17 @@ impl L2ApiServer {
         self.inner.pskreporter_active.store(active, Ordering::Relaxed);
     }
 
+    pub fn set_ohfd(&self, svc: Arc<crate::ohfd::OhfdService>, tx_fn: OhfdTxFn) {
+        *self.inner.ohfd.lock().unwrap() = Some(svc);
+        *self.inner.ohfd_tx_fn.lock().unwrap() = Some(tx_fn);
+    }
+
+    pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
+        if let Ok(v) = serde_json::to_value(evt) {
+            self.inner.broadcast(&v);
+        }
+    }
+
     fn accept_loop(listener: TcpListener, inner: Arc<ApiInner>) {
         while inner.running.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -1746,6 +1886,8 @@ mod tests {
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         };
         (api, engine)
     }
@@ -2028,6 +2170,8 @@ mod tests {
             status_cache: Mutex::new((None, Instant::now())),
             busy_watch: Mutex::new((None, Instant::now())),
             pskreporter_active: AtomicBool::new(false),
+            ohfd: Mutex::new(None),
+            ohfd_tx_fn: Mutex::new(None),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(

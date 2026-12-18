@@ -6,6 +6,7 @@
 
 mod api_srv;
 mod kiss;
+mod ohfd;
 mod pskreporter;
 mod telemetry_srv;
 mod winlink;
@@ -244,6 +245,18 @@ struct Cli {
     /// Also spot L1 header-only bursts (L1 headers use a 16-bit CRC and can occasionally false-decode on noise at low SNR).
     #[arg(long)]
     pskreporter_include_hdr_only: bool,
+
+    /// Parallel Deep-SNR `OHFD30/60/120` receiver (on by default at 2600 Hz, clear of narrow slots 1-4).
+    #[arg(long = "ohfd", action = ArgAction::SetTrue, overrides_with = "no_ohfd", default_value_t = true)]
+    ohfd: bool,
+    #[arg(long = "no-ohfd", action = ArgAction::SetTrue, overrides_with = "ohfd")]
+    no_ohfd: bool,
+    /// Center frequency (Hz) of the 200 Hz Deep-SNR `OHFD` sub-band (default `2600.0` = `2500-2700 Hz`).
+    #[arg(long, default_value_t = ohf_proto::OHFD_DEFAULT_CENTER_HZ)]
+    ohfd_center_hz: f32,
+    /// Save rolling 800 Hz `OHFD` IQ debug captures into `<log_dir>/ohfd_debug/`.
+    #[arg(long)]
+    ohfd_save_captures: bool,
 }
 
 fn build_version() -> String {
@@ -1108,17 +1121,6 @@ fn main() -> ExitCode {
     };
 
     if let Some(ref telem) = telemetry {
-        let t_tap = Arc::clone(telem);
-        let tap_cb: ohf_rig::AudioTapFn = Arc::new(move |samples: &[f64], is_tx: bool| {
-            t_tap.push_audio(samples, is_tx);
-        });
-        if let Some(ref sc) = soundcard_backend {
-            sc.set_audio_tap(Some(Arc::clone(&tap_cb)));
-        }
-        if let Some(ref ub) = udp_backend {
-            ub.set_audio_tap(Some(tap_cb));
-        }
-
         let t_burst = Arc::clone(telem);
         let local_cs = engine.local_callsign();
         engine.update_callbacks(|cbs| {
@@ -1190,7 +1192,7 @@ fn main() -> ExitCode {
     });
 
     let rx_dir = (!cli.rx_dir.trim().is_empty()).then(|| PathBuf::from(cli.rx_dir.trim()));
-    let api = match L2ApiServer::start(
+    let api = Arc::new(match L2ApiServer::start(
         Arc::clone(&engine),
         &cli.host,
         cli.api_port,
@@ -1206,7 +1208,105 @@ fn main() -> ExitCode {
             }
             return ExitCode::FAILURE;
         }
+    });
+
+    // Parallel Deep-SNR OHFD30/60/120 RX worker + durable JSONL decode logger + rolling IQ debug capture.
+    let ohfd_log_dir = if !log_dir_str.is_empty() {
+        PathBuf::from(&log_dir_str)
+    } else {
+        PathBuf::from("ohf_logs")
     };
+    let ohfd_enabled = cli.ohfd && !cli.no_ohfd;
+    let ohfd_service: Option<Arc<ohfd::OhfdService>> = {
+        let eng_dial = Arc::clone(&engine);
+        let api_ev = Arc::clone(&api);
+        let telem_ev = telemetry.clone();
+        match ohfd::OhfdService::start(
+            ohfd_enabled,
+            cli.ohfd_center_hz as f64,
+            cli.ohfd_save_captures,
+            ohfd_log_dir,
+            engine.local_callsign(),
+            cli.grid.clone(),
+            Arc::new(move || eng_dial.get_status().dial_freq_hz),
+            Arc::new(move |evt| {
+                if let (
+                    Some(ref t),
+                    ohf_proto::ServerEvent::OhfdRx {
+                        tier,
+                        full_callsign,
+                        grid,
+                        carrier_hz,
+                        snr_2500_db,
+                        ..
+                    },
+                ) = (&telem_ev, &evt)
+                {
+                    let bw = match tier.as_str() {
+                        "OHFD30" => 50.0,
+                        "OHFD60" => 25.0,
+                        _ => 12.5,
+                    };
+                    let lbl = format!(
+                        "{tier} {snr_2500_db:+.0}dB {}",
+                        grid.as_deref().unwrap_or("NO_FIX")
+                    );
+                    t.emit_waterfall_tag(
+                        4.0,
+                        *carrier_hz + 0.5 * bw,
+                        bw,
+                        *snr_2500_db,
+                        0,
+                        ohf_proto::tag_flags::BEACON
+                            | ohf_proto::tag_flags::CRC_OK
+                            | ohf_proto::tag_flags::NARROW,
+                        full_callsign,
+                        &lbl,
+                    );
+                }
+                api_ev.broadcast_server_event(&evt);
+            }),
+            logger.clone(),
+        ) {
+            Ok(svc) => {
+                let svc = Arc::new(svc);
+                let tx_fn: api_srv::OhfdTxFn = if let Some(ref sc) = soundcard_backend {
+                    let sc_c = Arc::clone(sc);
+                    Arc::new(move |audio: &[f64]| sc_c.transmit_long_beacon(audio))
+                } else if let Some(ref ub) = udp_backend {
+                    let ub_c = Arc::clone(ub);
+                    Arc::new(move |audio: &[f64]| ub_c.transmit(&[], audio))
+                } else {
+                    Arc::new(|_audio: &[f64]| {})
+                };
+                api.set_ohfd(Arc::clone(&svc), tx_fn);
+                Some(svc)
+            }
+            Err(e) => {
+                eprintln!("[ohf-modemd] Failed to start OHFD deep-SNR service: {e}");
+                None
+            }
+        }
+    };
+
+    if telemetry.is_some() || ohfd_service.is_some() {
+        let t_tap = telemetry.clone();
+        let o_tap = ohfd_service.clone();
+        let tap_cb: ohf_rig::AudioTapFn = Arc::new(move |samples: &[f64], is_tx: bool| {
+            if let Some(ref t) = t_tap {
+                t.push_audio(samples, is_tx);
+            }
+            if let Some(ref o) = o_tap {
+                o.push_audio(samples, is_tx);
+            }
+        });
+        if let Some(ref sc) = soundcard_backend {
+            sc.set_audio_tap(Some(Arc::clone(&tap_cb)));
+        }
+        if let Some(ref ub) = udp_backend {
+            ub.set_audio_tap(Some(tap_cb));
+        }
+    }
 
     let tnc = if cli.tnc_ctrl_port > 0 {
         let vara_ver = (!cli.tnc_vara_version.trim().is_empty())
@@ -1408,6 +1508,9 @@ fn main() -> ExitCode {
         l.log_event("shutdown", fields);
     }
     engine.stop();
+    if let Some(ref o) = ohfd_service {
+        o.close();
+    }
     if let Some(ref psk) = pskreporter {
         psk.stop();
     }

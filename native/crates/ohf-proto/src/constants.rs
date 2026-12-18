@@ -21,6 +21,10 @@ pub const BASEBAND_FS_HZ: u32 = 19_200;
 pub const USB_CARRIER_HZ: f32 = 1_500.0;
 /// Default 4 simultaneous 500 Hz narrowband receive slots (Hz).
 pub const DEFAULT_NARROW_SLOTS_HZ: [f32; 4] = [600.0, 1_150.0, 1_700.0, 2_250.0];
+/// Default center frequency (Hz) for the 200 Hz Deep-SNR `OHFD30/60/120` sub-band (`2500–2700 Hz`).
+pub const OHFD_DEFAULT_CENTER_HZ: f32 = 2_600.0;
+/// Nominal bandwidth (Hz) of the Deep-SNR `OHFD30/60/120` sub-band.
+pub const OHFD_SUBBAND_BW_HZ: f32 = 200.0;
 /// Largest file body accepted by Profile 1 file transfer (shared with Python `file_transfer.py`).
 /// Senders refuse larger files; receivers reject a header that declares more.
 pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;

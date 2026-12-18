@@ -241,6 +241,18 @@ pub fn capture_diagnostics_snapshot(
             "enforce_bandplan": state.config.enforce_bandplan,
             "waterfall_fps": state.config.waterfall_fps,
             "winlink_enabled": state.config.winlink_enabled,
+            "ohfd_enabled": state.config.ohfd_enabled,
+            "ohfd_center_hz": state.config.ohfd_center_hz,
+        },
+        "ohfd": {
+            "enabled": state.link_status.as_ref().and_then(|s| s.ohfd_enabled),
+            "center_hz": state.link_status.as_ref().and_then(|s| s.ohfd_center_hz),
+            "rx_count": state.link_status.as_ref().map(|s| s.ohfd_rx_count).unwrap_or(0),
+            "tx_count": state.link_status.as_ref().map(|s| s.ohfd_tx_count).unwrap_or(0),
+            "last_scan_ms": state.link_status.as_ref().and_then(|s| s.ohfd_last_scan_ms),
+            "last_error": state.link_status.as_ref().and_then(|s| s.ohfd_last_error.clone()),
+            "log_path": state.link_status.as_ref().and_then(|s| s.ohfd_log_path.clone()),
+            "recent_rx_in_session": state.ohfd_rx_log.len(),
         },
         "tx_check": tx_check,
         "link_status": state.link_status,
@@ -302,16 +314,40 @@ pub fn write_diagnostics_bundle(
     let mut wav_count = 0usize;
     if !snap.log_dir.is_empty() {
         let log_dir = Path::new(&snap.log_dir);
+        let mut added_logs = std::collections::HashSet::<String>::new();
         for log_p in newest_files(log_dir, "jsonl", MAX_JSONL_LOGS, Some(5_000_000)) {
             if let Ok(bytes) = fs::read(&log_p) {
                 let fname = log_p
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "session.jsonl".into());
+                if added_logs.insert(fname.clone()) {
+                    zip.start_file(format!("logs/{fname}"), opts)
+                        .map_err(std::io::Error::other)?;
+                    zip.write_all(&bytes)?;
+                    jsonl_count += 1;
+                }
+            }
+        }
+        // Always include the newest OHFD decode JSONL files even if session logs filled MAX_JSONL_LOGS.
+        let mut ohfd_logs_added = 0usize;
+        for log_p in newest_files(log_dir, "jsonl", 10, Some(5_000_000)) {
+            if ohfd_logs_added >= 2 {
+                break;
+            }
+            let fname = log_p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !fname.starts_with("ohfd_decodes_") || !added_logs.insert(fname.clone()) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&log_p) {
                 zip.start_file(format!("logs/{fname}"), opts)
                     .map_err(std::io::Error::other)?;
                 zip.write_all(&bytes)?;
                 jsonl_count += 1;
+                ohfd_logs_added += 1;
             }
         }
         if input.include_failed_wavs {
@@ -327,6 +363,21 @@ pub fn write_diagnostics_bundle(
                         .map_err(std::io::Error::other)?;
                     zip.write_all(&bytes)?;
                     wav_count += 1;
+                }
+            }
+            // Include rolling 800 Hz OHFD IQ captures + metadata for bit-exact reproduction
+            let ohfd_dbg_dir = log_dir.join("ohfd_debug");
+            for ext in ["cf32", "json"] {
+                for dbg_p in newest_files(&ohfd_dbg_dir, ext, 2, Some(2_000_000)) {
+                    if let Ok(bytes) = fs::read(&dbg_p) {
+                        let fname = dbg_p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("ohfd_capture.{ext}"));
+                        zip.start_file(format!("ohfd_debug/{fname}"), opts)
+                            .map_err(std::io::Error::other)?;
+                        zip.write_all(&bytes)?;
+                    }
                 }
             }
         }
@@ -541,4 +592,78 @@ pub fn build_mailto_url(
         percent_encode(&subj),
         percent_encode(&body),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClientConfig;
+    use std::io::Read;
+
+    #[test]
+    fn diagnostics_bundle_includes_ohfd_report_jsonl_and_debug_iq() {
+        let base = std::env::temp_dir().join(format!(
+            "ohf_diag_ohfd_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let log_dir = base.join("logs");
+        let dbg_dir = log_dir.join("ohfd_debug");
+        let out_dir = base.join("reports");
+        fs::create_dir_all(&dbg_dir).unwrap();
+        fs::write(
+            log_dir.join("ohfd_decodes_2026-12-18.jsonl"),
+            "{\"mode\":\"OHFD30\",\"full_callsign\":\"NT7S-7\"}\n",
+        )
+        .unwrap();
+        fs::write(dbg_dir.join("ohfd_window_800hz_test.cf32"), vec![0u8; 64]).unwrap();
+        fs::write(
+            dbg_dir.join("ohfd_window_800hz_test.json"),
+            "{\"center_hz\":2600.0}\n",
+        )
+        .unwrap();
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.config.callsign = "NT7S".into();
+        st.config.ohfd_enabled = true;
+        st.config.ohfd_center_hz = 2600.0;
+        st.config.log_dir = log_dir.display().to_string();
+
+        let input = DiagnosticReportInput {
+            include_failed_wavs: true,
+            ..Default::default()
+        };
+        let logs = VecDeque::new();
+        let snap = capture_diagnostics_snapshot(&st, &logs, &input);
+        let bundle = write_diagnostics_bundle(&out_dir, &snap, &input).unwrap();
+
+        let file = fs::File::open(&bundle.zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        let mut report_json = String::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            let name = f.name().to_owned();
+            if name == "report.json" {
+                f.read_to_string(&mut report_json).unwrap();
+            }
+            names.push(name);
+        }
+        let report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(report["station"]["ohfd_enabled"], true);
+        assert_eq!(report["station"]["ohfd_center_hz"], 2600.0);
+        assert!(report.get("ohfd").is_some(), "report.json missing ohfd section");
+        assert!(
+            names.iter().any(|n| n == "logs/ohfd_decodes_2026-12-18.jsonl"),
+            "zip missing OHFD jsonl log: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "ohfd_debug/ohfd_window_800hz_test.cf32"),
+            "zip missing OHFD debug cf32: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "ohfd_debug/ohfd_window_800hz_test.json"),
+            "zip missing OHFD debug json: {names:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }
