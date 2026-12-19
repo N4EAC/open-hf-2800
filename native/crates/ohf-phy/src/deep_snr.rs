@@ -1743,9 +1743,9 @@ fn decode_bp_sum_product(
     max_iter: usize,
 ) -> (Option<OhfdFrame>, [f64; OHFD_CODE_BITS]) {
     let g = ldpc_graph();
-    // Messages on edges: c2v[check][0..5], v2c[check][0..5]
-    let mut c2v = vec![[0.0f64; 5]; OHFD_PARITY_BITS];
-    let mut v2c = vec![[0.0f64; 5]; OHFD_PARITY_BITS];
+    // Messages on edges: c2v[check][0..5], v2c[check][0..5] (stack-allocated: zero heap allocs).
+    let mut c2v = [[0.0f64; 5]; OHFD_PARITY_BITS];
+    let mut v2c = [[0.0f64; 5]; OHFD_PARITY_BITS];
 
     // Initialize v2c with channel LLRs (clamped to avoid tanh saturation to +-1.0)
     for (c, vars) in g.check_vars.iter().enumerate() {
@@ -2400,23 +2400,14 @@ fn verify_data_symbols_zscore(
     }
 }
 
-/// Helper: attempt BP (60 iter) + optional BP-assisted OSD-3 and verify via 144-data-symbol z-score.
-fn try_decode_llrs(
+/// Helper: run BP-assisted OSD-3 using an already-computed BP posterior (avoids re-running BP).
+fn try_osd_only(
     ch_llr: &[f64; OHFD_CODE_BITS],
+    post_llr: &[f64; OHFD_CODE_BITS],
     tier: OhfdTier,
     all_corrs: &[[Complex64; 8]; OHFD_TOTAL_SYMBOLS],
-    run_osd: bool,
     cfg: &OhfdRxConfig,
 ) -> Option<(OhfdFrame, OhfdDecoderStage, f64)> {
-    let (bp_frame, post_llr) = decode_bp_sum_product(ch_llr, 60);
-    if let Some(frame) = bp_frame {
-        if let Some((es_n0, _)) = verify_data_symbols_zscore(&frame, tier, all_corrs, 6.0) {
-            return Some((frame, OhfdDecoderStage::Bp, es_n0));
-        }
-    }
-    if !run_osd {
-        return None;
-    }
     let mut blended = [0.0f64; OHFD_CODE_BITS];
     for i in 0..OHFD_CODE_BITS {
         blended[i] = 0.5 * ch_llr[i] + 0.5 * post_llr[i].clamp(-20.0, 20.0);
@@ -2438,6 +2429,50 @@ fn try_decode_llrs(
         }
     }
     None
+}
+
+/// Helper: attempt BP (60 iter) + optional BP-assisted OSD-3 and verify via 144-data-symbol z-score.
+/// Returns `(decoded, bp_post_llr)` so callers can reuse `bp_post_llr` without re-running BP.
+fn try_decode_llrs(
+    ch_llr: &[f64; OHFD_CODE_BITS],
+    tier: OhfdTier,
+    all_corrs: &[[Complex64; 8]; OHFD_TOTAL_SYMBOLS],
+    run_osd: bool,
+    cfg: &OhfdRxConfig,
+) -> (Option<(OhfdFrame, OhfdDecoderStage, f64)>, [f64; OHFD_CODE_BITS]) {
+    let (bp_frame, post_llr) = decode_bp_sum_product(ch_llr, 60);
+    if let Some(frame) = bp_frame {
+        if let Some((es_n0, _)) = verify_data_symbols_zscore(&frame, tier, all_corrs, 6.0) {
+            return (Some((frame, OhfdDecoderStage::Bp, es_n0)), post_llr);
+        }
+    }
+    if !run_osd {
+        return (None, post_llr);
+    }
+    (try_osd_only(ch_llr, &post_llr, tier, all_corrs, cfg), post_llr)
+}
+
+/// True when two decode results represent the same transmitted burst — either near the same
+/// frequency (`< 2 * df`) or starting simultaneously (`< 2.0 s`, catching `±60/120 Hz` mains-hum
+/// modulation sidebands or receiver images that carry identical 15-byte payloads).
+fn is_duplicate_burst(a: &OhfdDecodeResult, frame: &OhfdFrame, f0: f64, start_sec: f64, df: f64) -> bool {
+    a.frame == *frame
+        && ((a.carrier_offset_hz - f0).abs() < 2.0 * df || (a.start_sec - start_sec).abs() < 2.0)
+}
+
+/// Insert `cand` into `list`, replacing a matching duplicate only if `cand` has higher SNR.
+fn upsert_ohfd_result(list: &mut Vec<OhfdDecodeResult>, cand: OhfdDecodeResult) {
+    let df = cand.tier.tone_spacing_hz();
+    if let Some(pos) = list
+        .iter()
+        .position(|r| is_duplicate_burst(r, &cand.frame, cand.carrier_offset_hz, cand.start_sec, df))
+    {
+        if cand.snr_2500_db > list[pos].snr_2500_db {
+            list[pos] = cand;
+        }
+    } else {
+        list.push(cand);
+    }
 }
 
 /// Stage-1 coarse spectrogram search + Stage-2 fine alignment + BP/OSD decode for one SIC pass.
@@ -2702,8 +2737,12 @@ fn decode_tier_pass(
             }
         }
 
-        // Fast pure-noise rejection: real signals down to -30 dB have sync Es/N0 > 0.45
-        if best_nc < 0.30 && best_coh < 0.60 {
+        // Fast pure-noise rejection after 61-point fine sync refinement:
+        // On pure noise, the top 32 peaks out of ~250k triples sit around nc ~ 0.4..1.7,
+        // coh ~ 0.8..6.3 (median 1.0 / 3.1). Real weak signals down to -28 dB (even on
+        // fading channels) clear nc >= 1.50 or coh >= 7.0 with wide margin. Skipping
+        // expensive BP + OSD-3 on obvious noise cuts CPU ~4x on modest PCs.
+        if best_nc < 1.50 && best_coh < 7.0 {
             continue;
         }
         if !best_s0.is_finite() || best_s0 < 0.0 {
@@ -2776,16 +2815,17 @@ fn decode_tier_pass(
             }
         }
         let nc_llr = tone_lls_to_codeword_llrs(&nc_tone_lls, &whiten);
-        let mut decoded = try_decode_llrs(&nc_llr, tier, &all_corrs, false, cfg);
+        let (mut decoded, nc_post_llr) = try_decode_llrs(&nc_llr, tier, &all_corrs, false, cfg);
 
         // Pass 2 (coherent 2-symbol pair marginalization, NS=2): +1.0..1.5 dB on AWGN/Quiet/Moderate
         if decoded.is_none() {
             let pair_llr = pair_coherent_llrs(&data_corrs, bessel_scale, &whiten);
-            decoded = try_decode_llrs(&pair_llr, tier, &all_corrs, true, cfg);
+            decoded = try_decode_llrs(&pair_llr, tier, &all_corrs, true, cfg).0;
         }
 
         // Pass 3 (Costas-interpolated coherent phase-tracked demodulation): up to +2.0 dB on AWGN/Quiet!
-        if decoded.is_none() && best_coh > best_nc * 1.15 {
+        // Require genuinely strong coherent Costas SNR (> 7.5) so noise peaks (coh ~ 3, nc ~ 1) don't trigger it.
+        if decoded.is_none() && best_coh > 7.5 && best_coh > best_nc * 1.5 {
             let mut coh_tone_lls = [[0.0f64; 8]; OHFD_DATA_SYMBOLS];
             for block in 0..3 {
                 let h0 = block_phasors[block];
@@ -2807,32 +2847,37 @@ fn decode_tier_pass(
                 }
             }
             let coh_llr = tone_lls_to_codeword_llrs(&coh_tone_lls, &whiten);
-            decoded = try_decode_llrs(&coh_llr, tier, &all_corrs, true, cfg);
+            decoded = try_decode_llrs(&coh_llr, tier, &all_corrs, true, cfg).0;
         }
 
-        // Pass 4 (high-Doppler Disturbed/NVIS fallback): NS=1 non-coherent BP-assisted OSD-3
+        // Pass 4 (high-Doppler Disturbed/NVIS fallback): reuse Pass 1's BP posterior for OSD-3.
         if decoded.is_none() {
-            decoded = try_decode_llrs(&nc_llr, tier, &all_corrs, true, cfg);
+            decoded = try_osd_only(&nc_llr, &nc_post_llr, tier, &all_corrs, cfg);
         }
 
         if let Some((frame, stage, es_n0_172)) = decoded {
             let snr_2500_db =
                 10.0 * es_n0_172.log10() + 10.0 * df.log10() - 10.0 * 2500.0f64.log10();
+            let start_sec = best_s0 / OHFD_BASEBAND_FS_HZ;
 
-            let already = prev_results.iter().chain(results.iter()).any(|r| {
-                r.frame == frame && (r.carrier_offset_hz - best_f0).abs() < 2.0 * df
+            let superseded_by_prev = prev_results.iter().any(|r| {
+                is_duplicate_burst(r, &frame, best_f0, start_sec, df)
+                    && r.snr_2500_db >= snr_2500_db
             });
-            if !already {
-                results.push(OhfdDecodeResult {
-                    frame,
-                    tier,
-                    carrier_offset_hz: best_f0,
-                    drift_hz_per_min: best_drift * 60.0,
-                    start_sec: best_s0 / OHFD_BASEBAND_FS_HZ,
-                    snr_2500_db,
-                    sync_score: cand.score,
-                    decoder_stage: stage,
-                });
+            if !superseded_by_prev {
+                upsert_ohfd_result(
+                    &mut results,
+                    OhfdDecodeResult {
+                        frame,
+                        tier,
+                        carrier_offset_hz: best_f0,
+                        drift_hz_per_min: best_drift * 60.0,
+                        start_sec,
+                        snr_2500_db,
+                        sync_score: cand.score,
+                        decoder_stage: stage,
+                    },
+                );
             }
         }
     }
@@ -2877,7 +2922,9 @@ pub fn decode_ohfd_baseband(
                         );
                     }
                 }
-                out.extend(new_hits);
+                for r in new_hits {
+                    upsert_ohfd_result(&mut out, r);
+                }
             }
         }
         if !found_any {
@@ -3179,5 +3226,81 @@ mod tests {
             ..Default::default()
         };
         let _ = decode_ohfd_baseband(&bb, &cfg);
+    }
+
+    #[test]
+    fn simultaneous_hum_sideband_duplicate_is_suppressed_keeping_strongest() {
+        // Reproduces the 2026-12-19 18:52:25Z OHFD60 capture: a real signal at 2535 Hz (-65 Hz
+        // baseband) paired with a -10.7 dB 2x60 Hz hum sideband at 2655 Hz (+55 Hz baseband)
+        // carrying the exact same 15-byte frame at the same start time.
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 4,
+            payload: OhfdPayload::ShortText {
+                category: 0,
+                text: "D60 OK".to_owned(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd60).unwrap();
+        let main_tx = modulate_ohfd_complex(
+            &syms,
+            OhfdTier::Ohfd60,
+            &OhfdModConfig {
+                carrier_hz: -65.0,
+                ..OhfdModConfig::default()
+            },
+        );
+        let sideband_tx = modulate_ohfd_complex(
+            &syms,
+            OhfdTier::Ohfd60,
+            &OhfdModConfig {
+                carrier_hz: 55.0,
+                ..OhfdModConfig::default()
+            },
+        );
+        let sb_gain = 10.0_f64.powf(-10.7 / 20.0);
+        let mut bb = vec![Complex64::new(0.0, 0.0); main_tx.len() + 3200];
+        // Add low AWGN floor so SNR estimation is well-conditioned.
+        let mut x: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_u = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        for s in &mut bb {
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            let g = (-2.0 * u1.ln()).sqrt();
+            *s = Complex64::new(g * (TAU * u2).cos(), g * (TAU * u2).sin()) * 0.4;
+        }
+        let s0 = 1600usize;
+        for (i, &v) in main_tx.iter().enumerate() {
+            bb[s0 + i] += v * 0.5;
+        }
+        for (i, &v) in sideband_tx.iter().enumerate() {
+            bb[s0 + 32 + i] += v * (0.5 * sb_gain); // +40 ms shift matching real capture
+        }
+        let cfg = OhfdRxConfig {
+            tiers: vec![OhfdTier::Ohfd60],
+            search_bw_hz: 200.0,
+            enable_qrm_mitigation: false,
+            ..OhfdRxConfig::default()
+        };
+        let hits = decode_ohfd_baseband(&bb, &cfg);
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected only the main carrier, got {} hits: {hits:?}",
+            hits.len()
+        );
+        assert!(
+            (hits[0].carrier_offset_hz - (-65.0)).abs() < 2.0,
+            "expected main carrier at -65 Hz, got {}",
+            hits[0].carrier_offset_hz
+        );
     }
 }
