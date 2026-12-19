@@ -326,6 +326,44 @@ fn busy_level_invariance_non_finite_resilience_and_wav_replay() {
 }
 
 #[test]
+fn busy_excludes_ohfd_subband_only_when_configured_for_narrow_mode() {
+    let mut rng = Rng::new(99);
+    let noise = |n: usize, r: &mut Rng| -> Vec<f64> {
+        (0..n).map(|_| 0.01 * r.normal()).collect()
+    };
+    let with_tone = |freq_hz: f64, amp: f64, n: usize, r: &mut Rng| -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                0.01 * r.normal()
+                    + amp * (std::f64::consts::TAU * freq_hz * (i as f64) / (FS as f64)).sin()
+            })
+            .collect()
+    };
+
+    // Warm up on 3 s of receiver noise, then inject a strong 2600 Hz OHFD beacon tone.
+    let mut det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    feed_detector(&mut det, &noise(3 * FS, &mut rng));
+    let ohfd_burst = with_tone(2600.0, 0.03, 2 * FS, &mut rng);
+
+    // Wide mode (no exclusion): OHFD beacon trips BUSY so a 2.8 kHz TX won't wipe it out.
+    feed_detector(&mut det, &ohfd_burst);
+    assert!(det.is_busy(), "OHFD beacon at 2600 Hz must trip BUSY in Wide mode");
+
+    // Narrow mode with OHFD guard (2480..=2720 Hz): BUSY clears for 350-2500 Hz QSO slots.
+    det.set_exclude_band_hz(Some((2480.0, 2720.0)));
+    feed_detector(&mut det, &ohfd_burst);
+    assert!(
+        !det.is_busy(),
+        "OHFD beacon at 2600 Hz must not block Narrow QSO slots (2480-2720 Hz excluded)"
+    );
+
+    // A real narrowband signal inside slot S2 (1150 Hz) must STILL trip BUSY.
+    let s2_qrm = with_tone(1150.0, 0.03, 2 * FS, &mut rng);
+    feed_detector(&mut det, &s2_qrm);
+    assert!(det.is_busy(), "1150 Hz QRM inside S2 must still trip BUSY in Narrow mode");
+}
+
+#[test]
 fn busy_crest_db_ignores_muted_zero_blocks_after_unkey() {
     let mut rng = Rng::new(77);
     let mut det = ChannelBusyDetector::new(BusyDetectorConfig::default());

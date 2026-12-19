@@ -392,6 +392,8 @@ pub struct ChannelBusyDetector {
     hist_pos: usize,
     sub_floor_db: Option<Vec<f64>>,
     active_mask: Vec<bool>,
+    exclude_band_hz: Option<(f64, f64)>,
+    excluded_mask: Vec<bool>,
     noise_floor_db: Option<f64>,
     prev_raw_total_db: Option<f64>,
     agc_settle_until: f64,
@@ -608,6 +610,8 @@ impl ChannelBusyDetector {
             hist_pos: 0,
             sub_floor_db: None,
             active_mask: vec![true; n_subbands],
+            exclude_band_hz: None,
+            excluded_mask: vec![false; n_subbands],
             noise_floor_db: None,
             prev_raw_total_db: None,
             agc_settle_until: 0.0,
@@ -1212,6 +1216,48 @@ impl ChannelBusyDetector {
         self.busy
     }
 
+    /// Exclude an audio sub-band (e.g. `Some((2480.0, 2720.0))` for `OHFD` in Narrow QSO mode)
+    /// from every BUSY branch while preserving the learned noise-floor history.
+    pub fn set_exclude_band_hz(&mut self, band_hz: Option<(f64, f64)>) {
+        let norm = band_hz.and_then(|(lo, hi)| {
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                Some((lo, hi))
+            } else {
+                None
+            }
+        });
+        if self.exclude_band_hz == norm {
+            return;
+        }
+        self.exclude_band_hz = norm;
+        let df_main = self.fs_audio / (self.n_fft as f64);
+        let mut mask = vec![false; self.n_subbands];
+        if let Some((ex_lo, ex_hi)) = norm {
+            for (sb, chunk_idxs) in self.band_idxs.chunks_exact(self.subband_bins).enumerate() {
+                let f_lo = (chunk_idxs[0] as f64) * df_main - 0.5 * df_main;
+                let f_hi = (chunk_idxs[chunk_idxs.len() - 1] as f64) * df_main + 0.5 * df_main;
+                if f_hi >= ex_lo && f_lo <= ex_hi {
+                    mask[sb] = true;
+                }
+            }
+            // Safety: never mask out every subband.
+            if mask.iter().all(|&m| m) {
+                mask.fill(false);
+            }
+        }
+        self.excluded_mask = mask;
+        self.slow_bin_sub.clear();
+        self.slow_ema = None;
+        self.clear_busy_hang();
+        if self.hist_len > 0 {
+            self.recompute_floor();
+        } else {
+            for (a, &ex) in self.active_mask.iter_mut().zip(self.excluded_mask.iter()) {
+                *a = !ex;
+            }
+        }
+    }
+
     fn recompute_floor(&mut self) {
         let rows = self.hist_len;
         let cols = self.n_subbands;
@@ -1226,20 +1272,29 @@ impl ChannelBusyDetector {
             let med = percentile_sorted(&col_buf, 50.0);
             *sf_slot = 10.0 * (med + 1e-18).log10();
         }
-        let mut sorted_sf = sf.clone();
+        let mut sorted_sf: Vec<f64> = sf
+            .iter()
+            .enumerate()
+            .filter_map(|(c, &v)| if !self.excluded_mask[c] { Some(v) } else { None })
+            .collect();
+        if sorted_sf.is_empty() {
+            sorted_sf = sf.clone();
+        }
         sorted_sf.sort_by(|a, b| a.total_cmp(b));
         let ref_idx = sorted_sf.len().saturating_sub(4);
         let passband_ref_db = sorted_sf[ref_idx];
         let mut active = vec![false; cols];
         let mut any_active = false;
         for c in 0..cols {
-            if sf[c] >= passband_ref_db - self.stopband_db {
+            if !self.excluded_mask[c] && sf[c] >= passband_ref_db - self.stopband_db {
                 active[c] = true;
                 any_active = true;
             }
         }
         if !any_active {
-            active.fill(true);
+            for (c, slot) in active.iter_mut().enumerate().take(cols) {
+                *slot = !self.excluded_mask[c];
+            }
         }
         let mut active_totals = Vec::with_capacity(rows);
         for r in 0..rows {
@@ -1355,7 +1410,7 @@ impl ChannelBusyDetector {
                     true
                 } else {
                     let ku = (k as usize).min(self.n_subbands - 1);
-                    !self.active_mask[ku] || self.birdie[ku]
+                    !self.active_mask[ku] || self.excluded_mask[ku] || self.birdie[ku]
                 }
             })
             .collect()
@@ -1597,7 +1652,9 @@ impl ChannelBusyDetector {
                 acc += p;
             }
             sub_pwr[sb] = acc;
-            raw_total_pwr += acc;
+            if !self.excluded_mask[sb] {
+                raw_total_pwr += acc;
+            }
         }
         let raw_total_db = 10.0 * (raw_total_pwr + 1e-18).log10();
         self.last_total_db = raw_total_db;
@@ -1663,7 +1720,8 @@ impl ChannelBusyDetector {
         let act_sub_db: Vec<f64> = sub_db
             .iter()
             .zip(self.active_mask.iter())
-            .filter_map(|(&v, &m)| if m { Some(v) } else { None })
+            .zip(self.excluded_mask.iter())
+            .filter_map(|((&v, &m), &ex)| if m && !ex { Some(v) } else { None })
             .collect();
         let act_med_db = median_slice(&act_sub_db);
 
@@ -1741,10 +1799,12 @@ impl ChannelBusyDetector {
         } else {
             let sub_floor = self.sub_floor_db.as_ref().unwrap().clone();
             let mut non_birdie_active: Vec<bool> = (0..self.n_subbands)
-                .map(|i| self.active_mask[i] && !birdie_mask[i])
+                .map(|i| self.active_mask[i] && !self.excluded_mask[i] && !birdie_mask[i])
                 .collect();
             if !non_birdie_active.iter().any(|&v| v) {
-                non_birdie_active = self.active_mask.clone();
+                non_birdie_active = (0..self.n_subbands)
+                    .map(|i| self.active_mask[i] && !self.excluded_mask[i])
+                    .collect();
             }
             let nba_idx: Vec<usize> = non_birdie_active
                 .iter()
@@ -1824,7 +1884,8 @@ impl ChannelBusyDetector {
             // Wideband total power inside active non-birdie passband
             let eff_pwr_sum: f64 = nba_idx.iter().map(|&i| sub_pwr[i]).sum();
             let eff_total_db = 10.0 * (eff_pwr_sum + 1e-18).log10();
-            let any_active_birdie = (0..self.n_subbands).any(|i| birdie_mask[i] && self.active_mask[i]);
+            let any_active_birdie = (0..self.n_subbands)
+                .any(|i| birdie_mask[i] && self.active_mask[i] && !self.excluded_mask[i]);
             let eff_floor_db = if any_active_birdie {
                 let mut nb_totals = Vec::with_capacity(self.hist_len);
                 for r in 0..self.hist_len {

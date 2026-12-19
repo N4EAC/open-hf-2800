@@ -232,6 +232,7 @@ pub fn capture_diagnostics_snapshot(
             "audio_backend": state.config.audio_backend,
             "ptt_kind": state.config.ptt_kind,
             "tx_gain": state.config.tx_gain,
+            "tx_gain_by_band": state.config.tx_gain_by_band,
             "narrow_only": state.config.narrow_only,
             "narrow_slots_enabled": state.config.narrow_slots_enabled,
             "cw_id_enabled": state.config.cw_id_enabled,

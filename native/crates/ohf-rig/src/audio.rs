@@ -2454,6 +2454,11 @@ impl L2RigBackend for SoundcardRigBackend {
         ))
     }
 
+    fn set_busy_exclude_band_hz(&self, band_hz: Option<(f64, f64)>) {
+        let mut d = self.detector.lock().unwrap();
+        d.busy_detector.set_exclude_band_hz(band_hz);
+    }
+
     fn cat_status(&self) -> CatStatusSnapshot {
         self.cat.status()
     }

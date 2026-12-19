@@ -773,6 +773,7 @@ struct EngineState {
     base_narrow_only: bool,
     session_forced_narrow: bool,
     narrow_locked: bool,
+    ohfd_guard_band: Option<(f64, f64)>,
     unattended: bool,
     ignore_busy: bool,
     profile: Arc<BandplanProfile>,
@@ -2328,6 +2329,7 @@ impl OpenHFLinkEngine {
             base_narrow_only: narrow_only,
             session_forced_narrow: false,
             narrow_locked,
+            ohfd_guard_band: None,
             unattended,
             ignore_busy,
             profile,
@@ -3075,9 +3077,20 @@ impl OpenHFLinkEngine {
             self.core.trace(&m);
         }
         if ok {
+            self.core.sync_busy_ohfd_guard();
             self.core.emit_status();
         }
         ok
+    }
+
+    /// Configure the `OHFD` beacon sub-band (e.g. `Some((2480.0, 2720.0))`) to exclude from BUSY
+    /// detection whenever Narrow QSO mode is active. Wide mode always monitors the full passband.
+    pub fn set_ohfd_guard_band_hz(&self, band_hz: Option<(f64, f64)>) {
+        {
+            let mut st = self.core.state.lock().unwrap();
+            st.ohfd_guard_band = band_hz;
+        }
+        self.core.sync_busy_ohfd_guard();
     }
 
     /// Replace the active regional bandplan & regulatory profile live.
@@ -4658,6 +4671,7 @@ impl OpenHFLinkEngine {
 
         let core = Arc::clone(&self.core);
         let m_worker = m.clone();
+        let tx_gain_used = self.core.backend.get_tx_gain();
         let handle = thread::Builder::new()
             .name("ohf-calibrate-tx".to_owned())
             .spawn(move || {
@@ -4666,7 +4680,7 @@ impl OpenHFLinkEngine {
                     m_worker,
                     cal_gear.as_str(),
                     max_sec,
-                    core.backend.get_tx_gain()
+                    tx_gain_used
                 ));
                 core.emit_ptt(true);
                 core.emit_status();
@@ -4678,6 +4692,20 @@ impl OpenHFLinkEngine {
                     if res.keyed {
                         st.id_tracker.record_tx(core.clock.now(), false);
                     }
+                }
+                if let Some(logger) = &core.logger {
+                    let mut m = JsonMap::new();
+                    m.insert("mode".to_owned(), json!(m_worker));
+                    m.insert("gear".to_owned(), json!(cal_gear.as_str()));
+                    if m_worker == "burst_g4" {
+                        m.insert("seq".to_owned(), json!(1));
+                    }
+                    m.insert("tx_gain".to_owned(), json!(round3(tx_gain_used)));
+                    m.insert("max_sec".to_owned(), json!(round2(max_sec)));
+                    m.insert("elapsed_sec".to_owned(), json!(round2(res.elapsed_sec)));
+                    m.insert("timed_out".to_owned(), json!(res.timed_out));
+                    m.insert("keyed".to_owned(), json!(res.keyed));
+                    logger.log_event("tx_calibrate", m);
                 }
                 core.emit_ptt(false);
                 core.trace(&format!(
@@ -5073,7 +5101,20 @@ impl EngineCore {
         }
     }
 
+    fn sync_busy_ohfd_guard(&self) {
+        let exclude = {
+            let st = self.state.lock().unwrap();
+            if st.narrow_only {
+                st.ohfd_guard_band
+            } else {
+                None
+            }
+        };
+        self.backend.set_busy_exclude_band_hz(exclude);
+    }
+
     fn emit_status(&self) {
+        self.sync_busy_ohfd_guard();
         let cb = self.callbacks.lock().unwrap().on_status_update.clone();
         if let Some(f) = cb {
             f(self.get_status());
@@ -10299,6 +10340,12 @@ impl EngineCore {
             st.unacked_aborts.clear();
             return;
         }
+        // Do not re-queue a STREAM_RESUME abort while a data/control frame is in flight:
+        // retransmitting it mid-exchange collides with the peer's returning SACK in half-duplex
+        // (seen in the 2026-12-19 K5PO<->NT7S 15m log, 8-13 ms behind NT7S's SACKs).
+        if st.in_flight.is_some() {
+            return;
+        }
         let timeout = Duration::from_secs_f64((st.ack_timeout_sec * 2.0).max(1.0));
         let mut resend = Vec::new();
         let queued: Vec<u16> = st
@@ -13567,5 +13614,94 @@ mod tests {
             st.apply_qsy_narrow_locked(false);
             assert_eq!(st.control_gear, expected, "QSY, configured {configured:?}");
         }
+    }
+
+    #[test]
+    fn abort_retries_defer_while_in_flight_is_active() {
+        let clock = Arc::new(crate::clock::SimClock::new());
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("K5PO");
+        let mut cfg = EngineConfig::new("K5PO");
+        cfg.ack_timeout_sec = 4.0;
+        let eng = OpenHFLinkEngine::new_with_clock(cfg, rig, None, None, clock.clone()).unwrap();
+        let seq = {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.peer_addr = Some(CallsignAddress::parse("NT7S").unwrap());
+            st.peer_capabilities = vec![CAP_STREAM_ABORT.to_owned()];
+            st.session_id = 7;
+            st.open_stream_locked(2, "", true, false, 0).tx_buf = b"payload".to_vec();
+            drop(st);
+            eng.abort_stream(2, "tx").unwrap();
+            let mut st = eng.core.state.lock().unwrap();
+            let seq = st.unacked_aborts.last().expect("abort tracked").seq;
+            st.pending_control_tx.clear(); // mark initial send transmitted
+            let mut data = k5po_frame(FrameType::Data, 20975, 2);
+            data.session_id = 7;
+            st.set_in_flight_locked(data, GearId::N1, 57, Vec::new(), false, None);
+            seq
+        };
+
+        // Even well past 2 * ack_timeout_sec, do not re-queue STREAM_RESUME while data is in flight.
+        clock.advance(Duration::from_secs(20));
+        eng.core.service_abort_retries(clock.now());
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert!(
+                st.pending_control_tx.is_empty(),
+                "must defer STREAM_RESUME abort retry while a frame is in flight"
+            );
+            assert_eq!(st.unacked_aborts[0].retries, 0);
+        }
+
+        // Once in_flight clears, the abort retry runs on schedule.
+        eng.core.state.lock().unwrap().in_flight = None;
+        eng.core.service_abort_retries(clock.now()); // arms sent_at
+        clock.advance(Duration::from_secs(9));
+        eng.core.service_abort_retries(clock.now());
+        let st = eng.core.state.lock().unwrap();
+        assert!(
+            st.pending_control_tx.iter().any(|p| p.frame.seq == seq),
+            "abort retry must resume once in_flight clears"
+        );
+        assert_eq!(st.unacked_aborts[0].retries, 1);
+    }
+
+    #[test]
+    fn calibrate_tx_logs_tx_calibrate_event() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_cal_log_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let logger = Arc::new(FieldTrialLogger::new(&dir, "NT7S", false, 0).unwrap());
+        let log_path = logger.log_path.clone();
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        rig.set_cat_freq(Some(21_165_000.0), true);
+        let cfg = EngineConfig::new("NT7S");
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, Some(logger)).unwrap();
+
+        eng.start_calibrate_tx("burst_g4", Some(1.0), Some(0.25))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        eng.stop_calibrate_tx();
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let cal: JsonValue = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<JsonValue>(l).ok())
+            .find(|v| v.get("kind").and_then(JsonValue::as_str) == Some("tx_calibrate"))
+            .expect("expected tx_calibrate JSONL event");
+        assert_eq!(cal.get("mode").and_then(JsonValue::as_str), Some("burst_g4"));
+        assert_eq!(cal.get("gear").and_then(JsonValue::as_str), Some("G4"));
+        assert_eq!(cal.get("seq").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(cal.get("tx_gain").and_then(JsonValue::as_f64), Some(0.25));
+        assert_eq!(cal.get("keyed").and_then(JsonValue::as_bool), Some(true));
     }
 }

@@ -1210,6 +1210,9 @@ impl ApiInner {
                 };
                 svc.set_config(enabled, center_hz, save_captures);
                 let snap = svc.status();
+                self.engine.set_ohfd_guard_band_hz(
+                    crate::ohfd::ohfd_guard_band_hz(snap.enabled, snap.center_hz as f64),
+                );
                 self.broadcast_status(None);
                 json!({
                     "ok": true,

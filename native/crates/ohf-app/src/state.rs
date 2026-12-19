@@ -578,6 +578,8 @@ pub struct AppState {
     pub profile_sync_state: ProfileSyncState,
     pub ohfd_rx_log: VecDeque<OhfdRxRecord>,
     pub ohfd_waterfall: OhfdWaterfallStore,
+    last_applied_tx_gain_band: Option<String>,
+    pending_band_tx_gain: Option<(String, f32)>,
     next_transfer_id: u64,
     next_chat_id: u64,
     stream1_queued_bytes: u64,
@@ -670,6 +672,8 @@ impl AppState {
             profile_sync_state: ProfileSyncState::Idle,
             ohfd_rx_log: VecDeque::with_capacity(200),
             ohfd_waterfall: OhfdWaterfallStore::default(),
+            last_applied_tx_gain_band: None,
+            pending_band_tx_gain: None,
             next_transfer_id: 1,
             next_chat_id: 1,
             stream1_queued_bytes: 0,
@@ -1046,6 +1050,24 @@ impl AppState {
                 }
                 if let Some(summary) = self.coaching.on_link_status(&st, Instant::now()) {
                     self.push_chat("SYSTEM", summary.one_line_summary(), false, true);
+                }
+                if let Some(freq_hz) = st.dial_freq_hz {
+                    let band = crate::adif::freq_to_band(freq_hz);
+                    if let Some(norm) = ClientConfig::normalize_tx_gain_band(band) {
+                        if self.last_applied_tx_gain_band.as_deref() != Some(norm.as_str()) {
+                            self.last_applied_tx_gain_band = Some(norm.clone());
+                            if let Some(saved_gain) = self.config.saved_tx_gain_for_band(&norm) {
+                                self.config.tx_gain = saved_gain;
+                                let diff = st
+                                    .tx_gain
+                                    .map(|cur| (cur - saved_gain).abs() > 0.004)
+                                    .unwrap_or(true);
+                                if diff {
+                                    self.pending_band_tx_gain = Some((norm, saved_gain));
+                                }
+                            }
+                        }
+                    }
                 }
                 self.link_status = Some(*st);
                 self.narrow_auto_cq_gear_if_needed();
@@ -2138,10 +2160,34 @@ impl AppController {
         };
 
         let st_ev = Arc::clone(&self.state);
+        let conn_slot: Arc<Mutex<Option<Arc<OhfConnection>>>> = Arc::new(Mutex::new(None));
+        let conn_ev = Arc::clone(&conn_slot);
         let wake_ev = Arc::clone(&self.wake_ui);
         let on_event = Arc::new(move |ev: ServerEvent| {
-            if let Ok(mut s) = st_ev.lock() {
+            let band_gain = if let Ok(mut s) = st_ev.lock() {
                 s.apply_event(ev);
+                s.pending_band_tx_gain.take()
+            } else {
+                None
+            };
+            if let Some((band, gain)) = band_gain {
+                let conn_c = Arc::clone(&conn_ev);
+                let st_c = Arc::clone(&st_ev);
+                let wake_c = Arc::clone(&wake_ev);
+                std::thread::spawn(move || {
+                    if let Some(c) = conn_c.lock().unwrap().clone() {
+                        if let Ok(resp) = c.send_cmd(&ControlCmd::SetTxGain { gain }) {
+                            if resp.ok {
+                                if let Ok(mut s) = st_c.lock() {
+                                    s.set_last_notice(format!(
+                                        "TX gain for {band} restored to {gain:.2}."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    wake_c();
+                });
             }
             wake_ev();
         });
@@ -2191,7 +2237,9 @@ impl AppController {
             on_disconnect,
         ) {
             Ok(c) => {
-                *self.conn.lock().unwrap() = Some(Arc::new(c));
+                let c_arc = Arc::new(c);
+                *conn_slot.lock().unwrap() = Some(Arc::clone(&c_arc));
+                *self.conn.lock().unwrap() = Some(c_arc);
                 {
                     let mut st = self.state.lock().unwrap();
                     st.conn_epoch += 1;
@@ -3441,6 +3489,23 @@ impl AppController {
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
     }
 
+    /// Return the normalized active RF band key (e.g. `"15m"`), if a dial frequency is known.
+    pub fn active_band_key(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let hz = st
+            .link_status
+            .as_ref()
+            .and_then(|s| s.dial_freq_hz)
+            .or_else(|| {
+                if st.config.manual_freq_hz.is_finite() && st.config.manual_freq_hz > 0.0 {
+                    Some(st.config.manual_freq_hz)
+                } else {
+                    None
+                }
+            })?;
+        ClientConfig::normalize_tx_gain_band(crate::adif::freq_to_band(hz))
+    }
+
     pub fn set_tx_gain(&self, gain: f32) {
         let clamped = if gain.is_finite() {
             gain.clamp(0.05, 1.0)
@@ -3448,6 +3513,33 @@ impl AppController {
             return;
         };
         self.send_cmd_async(ControlCmd::SetTxGain { gain: clamped });
+    }
+
+    /// Update the live Digital TX Gain AND remember it for the active RF band (persisted to disk
+    /// when `persist` is true).
+    pub fn set_tx_gain_for_active_band(&self, gain: f32, persist: bool) -> Option<String> {
+        let band = self.active_band_key();
+        let clamped = {
+            let mut st = self.state.lock().unwrap();
+            st.config.set_tx_gain_for_band(band.as_deref(), gain)
+        };
+        self.send_cmd_async(ControlCmd::SetTxGain { gain: clamped });
+        if persist {
+            self.save_config();
+        }
+        band
+    }
+
+    /// Persist the current `config.tx_gain` as the saved override for the active RF band.
+    pub fn save_active_band_tx_gain(&self) -> Option<(String, f32)> {
+        let band = self.active_band_key();
+        let clamped = {
+            let mut st = self.state.lock().unwrap();
+            let g = st.config.tx_gain;
+            st.config.set_tx_gain_for_band(band.as_deref(), g)
+        };
+        self.save_config();
+        band.map(|b| (b, clamped))
     }
 
     pub fn calibrate_tx(&self, mode: CalibrateMode) {
@@ -5313,6 +5405,76 @@ mod rapid_qso_gear_tests {
             assert_eq!(rapid_qso_gear(false, slot, "G2"), "N1", "slot {slot} Hz must use N1");
             assert_eq!(rapid_qso_gear(true, slot, "G4"), "N1");
         }
+    }
+
+    #[test]
+    fn band_change_queues_saved_tx_gain_push() {
+        let mut cfg = ClientConfig {
+            tx_gain: 0.40,
+            ..Default::default()
+        };
+        cfg.set_tx_gain_for_band(Some("10m"), 0.10);
+        cfg.set_tx_gain_for_band(Some("17m"), 0.05);
+        let mut st = AppState::new(cfg, None);
+
+        let mut ls: LinkStatus = serde_json::from_value(serde_json::json!({
+            "callsign": "NT7S",
+            "state": "IDLE",
+            "peer": null,
+            "session_id": 0,
+            "last_disconnect_reason": null,
+            "tx_gear": "G2",
+            "tx_bps": 1800,
+            "narrow_only": false,
+            "narrow_locked": false,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [],
+            "monitor_dgrams": false,
+            "dial_freq_hz": 21_165_000.0,
+            "rx_snr_db": null,
+            "rx_evm_db": null,
+            "tx_check": { "state": "no_reports", "reports": 0 },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 0,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 0,
+            "frames_rx": 0,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0,
+            "tx_gain": 0.40
+        }))
+        .unwrap();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.pending_band_tx_gain.take(), None);
+
+        ls.dial_freq_hz = Some(28_110_000.0); // 10m -> saved 0.10
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.pending_band_tx_gain.take(), Some(("10m".into(), 0.10)));
+        assert_eq!(st.config.tx_gain, 0.10);
+
+        // Staying on 10m does not re-queue a push.
+        ls.tx_gain = Some(0.10);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.pending_band_tx_gain.take(), None);
+
+        ls.dial_freq_hz = Some(18_095_000.0); // 17m -> saved 0.05
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls)));
+        assert_eq!(st.pending_band_tx_gain.take(), Some(("17m".into(), 0.05)));
+        assert_eq!(st.config.tx_gain, 0.05);
     }
 }
 

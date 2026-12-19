@@ -1066,8 +1066,12 @@ pub fn execute_input_line(
             };
             match val.parse::<f32>() {
                 Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
-                    ctrl.set_tx_gain(g);
-                    CommandOutcome::Notice(format!("TX gain set to {g:.2}."))
+                    match ctrl.set_tx_gain_for_active_band(g, true) {
+                        Some(b) => CommandOutcome::Notice(format!(
+                            "TX gain set to {g:.2} (saved for {b})."
+                        )),
+                        None => CommandOutcome::Notice(format!("TX gain set to {g:.2}.")),
+                    }
                 }
                 _ => CommandOutcome::Error("TX gain must be between 0.05 and 1.50".into()),
             }

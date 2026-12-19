@@ -1,5 +1,6 @@
 //! Persistent client & station configuration (`client.toml`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use directories::ProjectDirs;
@@ -122,6 +123,10 @@ pub struct ClientConfig {
     pub audio_in: String,
     pub audio_out: String,
     pub tx_gain: f32,
+    /// Per-band Digital TX Gain overrides (e.g. `"10m" -> 0.10`, `"17m" -> 0.05`).
+    /// Falls back to `tx_gain` for bands without a saved override.
+    #[serde(default)]
+    pub tx_gain_by_band: BTreeMap<String, f32>,
     pub ptt_kind: PttKind,
     pub flrig_host: String,
     pub flrig_port: u16,
@@ -291,6 +296,7 @@ impl Default for ClientConfig {
             audio_in: String::new(),
             audio_out: String::new(),
             tx_gain: 0.50,
+            tx_gain_by_band: BTreeMap::new(),
             ptt_kind: PttKind::Vox,
             flrig_host: "127.0.0.1".into(),
             flrig_port: 12345,
@@ -585,6 +591,47 @@ pub fn format_tx_expire_input(v: Option<f32>) -> String {
 }
 
 impl ClientConfig {
+    /// Normalize a band label (`"40m|narrow"` -> `"40m"`, `" 15M "` -> `"15m"`).
+    pub fn normalize_tx_gain_band(band: &str) -> Option<String> {
+        let base = band.split('|').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base.is_empty() || base == "?" || base == "unknown" {
+            None
+        } else {
+            Some(base)
+        }
+    }
+
+    /// Return the saved per-band `tx_gain` override for `band`, if one exists and is finite.
+    pub fn saved_tx_gain_for_band(&self, band: &str) -> Option<f32> {
+        let key = Self::normalize_tx_gain_band(band)?;
+        self.tx_gain_by_band
+            .get(&key)
+            .copied()
+            .filter(|g| g.is_finite())
+            .map(|g| g.clamp(0.05, 1.0))
+    }
+
+    /// Return the effective Digital TX Gain for `band` (saved per-band override or global `tx_gain`).
+    pub fn effective_tx_gain_for_band(&self, band: Option<&str>) -> f32 {
+        band.and_then(|b| self.saved_tx_gain_for_band(b))
+            .unwrap_or(self.tx_gain)
+            .clamp(0.05, 1.0)
+    }
+
+    /// Save Digital TX Gain for `band` (and update global `tx_gain` as the active fallback).
+    pub fn set_tx_gain_for_band(&mut self, band: Option<&str>, gain: f32) -> f32 {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.05, 1.0)
+        } else {
+            return self.tx_gain.clamp(0.05, 1.0);
+        };
+        self.tx_gain = clamped;
+        if let Some(key) = band.and_then(Self::normalize_tx_gain_band) {
+            self.tx_gain_by_band.insert(key, clamped);
+        }
+        clamped
+    }
+
     /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`),
     /// sanitized of control characters and newlines.
     pub fn effective_pskreporter_antenna(&self) -> String {
@@ -1064,5 +1111,28 @@ mod tests {
         let rem_warnings = cfg.pskreporter_setup_warnings();
         assert_eq!(rem_warnings.len(), 1);
         assert!(rem_warnings[0].contains("Remote daemon mode"));
+    }
+
+    #[test]
+    fn tx_gain_by_band_normalizes_clamps_and_falls_back() {
+        let mut cfg = ClientConfig {
+            tx_gain: 0.40,
+            ..Default::default()
+        };
+        assert_eq!(cfg.saved_tx_gain_for_band("10m"), None);
+        assert_eq!(cfg.effective_tx_gain_for_band(Some("10m")), 0.40);
+
+        assert_eq!(cfg.set_tx_gain_for_band(Some("10M"), 0.10), 0.10);
+        assert_eq!(cfg.set_tx_gain_for_band(Some("17m|narrow"), 0.05), 0.05);
+        assert_eq!(cfg.set_tx_gain_for_band(Some("40m"), 0.01), 0.05);
+        assert_eq!(cfg.set_tx_gain_for_band(Some("20m"), 2.0), 1.0);
+
+        assert_eq!(cfg.saved_tx_gain_for_band("10m"), Some(0.10));
+        assert_eq!(cfg.saved_tx_gain_for_band("17m"), Some(0.05));
+        assert_eq!(cfg.saved_tx_gain_for_band("40m|narrow"), Some(0.05));
+        assert_eq!(cfg.saved_tx_gain_for_band("20m"), Some(1.0));
+        assert_eq!(cfg.effective_tx_gain_for_band(Some("15m")), cfg.tx_gain);
+        assert_eq!(ClientConfig::normalize_tx_gain_band("?"), None);
+        assert_eq!(ClientConfig::normalize_tx_gain_band("  "), None);
     }
 }

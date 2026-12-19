@@ -1411,7 +1411,12 @@ impl TuiApp {
                 SetupField::AudioOut => st.config.audio_out = trimmed.to_owned(),
                 SetupField::TxGain => match trimmed.parse::<f32>() {
                     Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
-                        st.config.tx_gain = g;
+                        let band = st
+                            .link_status
+                            .as_ref()
+                            .and_then(|s| s.dial_freq_hz)
+                            .map(ohf_app::freq_to_band);
+                        st.config.set_tx_gain_for_band(band, g);
                         live_gain = Some(g);
                     }
                     _ => err = Some("TX Gain must be 0.05..=1.50".into()),

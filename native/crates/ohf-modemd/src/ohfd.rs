@@ -34,6 +34,20 @@ const MAX_DEBUG_CAPTURES: usize = 3;
 const OHFD_WF_FFT_SIZE: usize = 1024;
 const OHFD_WF_OUT_BINS: usize = 256; // [-100 Hz, +99.22 Hz] @ 0.78125 Hz/bin
 
+/// Half-width (Hz) around `ohfd_center_hz` excluded from BUSY detection in Narrow QSO mode
+/// (±100 Hz 8-FSK span plus ±20 Hz filter skirt margin → `2480..=2720 Hz` at default `2600 Hz`).
+pub const OHFD_GUARD_HALF_BW_HZ: f64 = 120.0;
+
+/// Compute the audio sub-band to exclude from BUSY detection in Narrow QSO mode.
+pub fn ohfd_guard_band_hz(enabled: bool, center_hz: f64) -> Option<(f64, f64)> {
+    if enabled && center_hz.is_finite() {
+        let c = center_hz.clamp(400.0, 3_200.0);
+        Some((c - OHFD_GUARD_HALF_BW_HZ, c + OHFD_GUARD_HALF_BW_HZ))
+    } else {
+        None
+    }
+}
+
 /// Iterative radix-2 Cooley-Tukey complex FFT in-place (`buf.len()` must be a power of 2).
 fn fft_radix2_inplace(buf: &mut [Complex64]) {
     let n = buf.len();
@@ -443,6 +457,22 @@ struct SharedState {
     last_dial_hz: Option<f64>,
     tx_seq: u8,
     scan_interval_sec: f64,
+    pause_scans_fn: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// Effective cooldown (seconds) before the next `OHFD` scan starts after the previous scan ends.
+///
+/// Caps CPU share around ~28% of one core on slower machines (e.g. a 7.9 s scan waits ~19.7 s)
+/// while leaving fast machines at `base_interval_sec` (default 15 s).
+pub fn ohfd_scan_cooldown_sec(base_interval_sec: f64, last_scan_ms: Option<f32>) -> f64 {
+    if base_interval_sec <= 0.0 {
+        return 0.0;
+    }
+    let adaptive = last_scan_ms
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| ((ms as f64) / 1000.0) * 2.5)
+        .unwrap_or(0.0);
+    base_interval_sec.max(adaptive).min(60.0)
 }
 
 /// Suppresses repeat reports of one frame across overlapping rescans of the RX ring.
@@ -532,6 +562,7 @@ impl OhfdService {
             last_dial_hz: None,
             tx_seq: 0,
             scan_interval_sec: SCAN_INTERVAL_SEC,
+            pause_scans_fn: None,
         }));
         let (tx_audio, rx_audio) = mpsc::sync_channel::<Vec<f64>>(RX_QUEUE_CAP);
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
@@ -562,9 +593,16 @@ impl OhfdService {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
 
-                    let (en, cur_center, save_captures, scan_interval) = {
+                    let (en, cur_center, save_captures, scan_interval, last_scan_ms, pause_fn) = {
                         let st = shared_bg.lock().unwrap();
-                        (st.enabled, st.center_hz, st.save_captures, st.scan_interval_sec)
+                        (
+                            st.enabled,
+                            st.center_hz,
+                            st.save_captures,
+                            st.scan_interval_sec,
+                            st.last_scan_ms,
+                            st.pause_scans_fn.clone(),
+                        )
                     };
                     if !en {
                         audio_accum.clear();
@@ -600,12 +638,13 @@ impl OhfdService {
                     }
 
                     let min_samples = (OhfdTier::Ohfd30.frame_samples_800hz()) + 800;
+                    let cooldown = ohfd_scan_cooldown_sec(scan_interval, last_scan_ms);
                     if ring.len() < min_samples
-                        || last_scan.elapsed().as_secs_f64() < scan_interval
+                        || last_scan.elapsed().as_secs_f64() < cooldown
+                        || pause_fn.as_ref().is_some_and(|f| f())
                     {
                         continue;
                     }
-                    last_scan = Instant::now();
 
                     let buf: Vec<Complex64> = ring.iter().copied().collect();
                     // Wall time of the newest sample in `buf` (the ring is fed in real time).
@@ -639,6 +678,9 @@ impl OhfdService {
                     let t0 = Instant::now();
                     let results = decode_ohfd_baseband(&buf, &cfg);
                     let scan_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    // Stamp cooldown *after* decode finishes so slow laptops don't re-enter
+                    // immediately back-to-back.
+                    last_scan = Instant::now();
                     {
                         let mut st = shared_bg.lock().unwrap();
                         st.last_scan_ms = Some(scan_ms);
@@ -803,6 +845,13 @@ impl OhfdService {
 
     pub fn center_hz(&self) -> f64 {
         self.shared.lock().unwrap().center_hz
+    }
+
+    pub fn set_pause_scans_fn(
+        &self,
+        f: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.shared.lock().unwrap().pause_scans_fn = f;
     }
 
     pub fn next_tx_seq(&self) -> u8 {
@@ -1270,5 +1319,19 @@ mod tests {
         assert_eq!(row["mode"], "OHFD30");
         assert_eq!(row["raw_hex"], raw_hex);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ohfd_scan_cooldown_adapts_for_slow_scans_without_slowing_fast_hosts() {
+        // Test override stays immediate.
+        assert_eq!(ohfd_scan_cooldown_sec(0.0, Some(8_000.0)), 0.0);
+        // Fast host (3 s scan, Vega 10) keeps default 15 s interval.
+        assert_eq!(ohfd_scan_cooldown_sec(15.0, None), 15.0);
+        assert_eq!(ohfd_scan_cooldown_sec(15.0, Some(3_000.0)), 15.0);
+        // Slow host (7.9 s scan, Skylake HD 530) backs off to 2.5x (~19.75 s).
+        let cd = ohfd_scan_cooldown_sec(15.0, Some(7_900.0));
+        assert!((cd - 19.75).abs() < 1e-6, "got {cd}");
+        // Very slow scan caps at 60 s.
+        assert_eq!(ohfd_scan_cooldown_sec(15.0, Some(40_000.0)), 60.0);
     }
 }
