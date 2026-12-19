@@ -1353,6 +1353,25 @@ impl EngineState {
         id
     }
 
+    fn reset_wide_acm_locked(&mut self) {
+        self.acm = AcmController::new(
+            self.init_initial_gear,
+            self.init_min_gear,
+            self.init_max_gear,
+            true,
+            false,
+            0.35,
+        );
+        // Only the 500 Hz `N*` gears are invalid on the wide ladder. G0 is a valid wide control
+        // gear (startup and Python keep it), even though `GearId::is_narrow()` counts it as narrow.
+        self.control_gear = if matches!(self.init_control_gear, GearId::N1 | GearId::N2 | GearId::N3)
+        {
+            GearId::G1
+        } else {
+            self.init_control_gear
+        };
+    }
+
     fn apply_qsy_narrow_locked(&mut self, narrow: bool) {
         if self.narrow_locked {
             return;
@@ -1366,8 +1385,7 @@ impl EngineState {
                     self.rechunk_in_flight_for_current_gear_locked();
                 }
             } else {
-                self.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
-                self.control_gear = GearId::G1;
+                self.reset_wide_acm_locked();
                 // Keep `session_carrier_hz`: wide TX always runs at 1500 Hz (`transmit_wire`), and
                 // the narrow slot must survive a wide excursion so a QSY rollback (or narrowing
                 // again) lands back on the operator's slot, e.g. 600 Hz at a segment edge.
@@ -2993,22 +3011,27 @@ impl OpenHFLinkEngine {
                     ));
                     false
                 } else {
+                    let was_narrow = st.narrow_only;
                     st.narrow_only = false;
                     st.base_narrow_only = false;
                     st.session_forced_narrow = false;
-                    st.acm = AcmController::new(GearId::G2, GearId::G0, GearId::G7, true, false, 0.35);
-                    st.control_gear = GearId::G1;
+                    if was_narrow {
+                        st.reset_wide_acm_locked();
+                    }
                     // Narrow slot kept for when narrow mode is turned back on (wide TX uses 1500 Hz).
                     true
                 }
             } else {
+                let was_narrow = st.narrow_only;
                 st.narrow_only = true;
                 st.base_narrow_only = true;
                 st.session_forced_narrow = false;
-                st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
-                st.control_gear = GearId::N1;
-                if st.in_flight.is_some() {
-                    st.rechunk_in_flight_for_current_gear_locked();
+                if !was_narrow {
+                    st.acm = AcmController::new(GearId::N1, GearId::G0, GearId::N3, true, true, 0.35);
+                    st.control_gear = GearId::N1;
+                    if st.in_flight.is_some() {
+                        st.rechunk_in_flight_for_current_gear_locked();
+                    }
                 }
                 true
             }
@@ -13295,5 +13318,97 @@ mod tests {
             "skipping an owed EOT ID must leave a § 97.119 audit trace: {:?}",
             traces.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn set_narrow_only_and_qsy_preserve_configured_wide_gears_issue_89() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("IW2OHX-15");
+        rig.set_cat_freq(Some(14_115_000.0), true);
+        let mut cfg = EngineConfig::new("IW2OHX-15");
+        cfg.narrow_only = false;
+        cfg.initial_gear = GearId::G4;
+        cfg.min_gear = GearId::G1;
+        cfg.max_gear = GearId::G6;
+        cfg.control_gear = GearId::G2;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+
+        // Simulate BPQ sending a redundant BW2750 while already wide: must preserve current ACM.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.reset_to(GearId::G5);
+        }
+        assert!(eng.set_narrow_only(false));
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.acm.current_gear().gear_id, GearId::G5);
+            assert_eq!(st.acm.ladder()[st.acm.min_idx].gear_id, GearId::G1);
+            assert_eq!(st.acm.ladder()[st.acm.max_idx].gear_id, GearId::G6);
+            assert_eq!(st.control_gear, GearId::G2);
+        }
+
+        // Switching narrow -> wide must rebuild from configured init_* gears, not G2/G0/G7/G1.
+        assert!(eng.set_narrow_only(true));
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.acm.current_gear().gear_id, GearId::N1);
+            assert_eq!(st.control_gear, GearId::N1);
+        }
+        // A redundant BW500 while already narrow must keep the narrow ACM position too.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.acm.reset_to(GearId::N3);
+        }
+        assert!(eng.set_narrow_only(true));
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.acm.current_gear().gear_id, GearId::N3);
+        }
+        assert!(eng.set_narrow_only(false));
+        {
+            let st = eng.core.state.lock().unwrap();
+            assert_eq!(st.acm.current_gear().gear_id, GearId::G4);
+            assert_eq!(st.acm.ladder()[st.acm.min_idx].gear_id, GearId::G1);
+            assert_eq!(st.acm.ladder()[st.acm.max_idx].gear_id, GearId::G6);
+            assert_eq!(st.control_gear, GearId::G2);
+        }
+
+        // Coordinated QSY returning narrow -> wide must also restore configured wide gears.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.apply_qsy_narrow_locked(true);
+            assert_eq!(st.acm.current_gear().gear_id, GearId::N1);
+            st.apply_qsy_narrow_locked(false);
+            assert_eq!(st.acm.current_gear().gear_id, GearId::G4);
+            assert_eq!(st.acm.ladder()[st.acm.min_idx].gear_id, GearId::G1);
+            assert_eq!(st.acm.ladder()[st.acm.max_idx].gear_id, GearId::G6);
+            assert_eq!(st.control_gear, GearId::G2);
+        }
+    }
+
+    /// PR #90 review: a configured wide control gear of G0 must survive a narrow -> wide switch
+    /// (Rust startup and the Python port both keep it; only `N1..N3` fall back to G1).
+    #[test]
+    fn wide_reset_keeps_configured_g0_control_gear_and_maps_n_gears_to_g1() {
+        for (configured, expected) in [
+            (GearId::G0, GearId::G0),
+            (GearId::G3, GearId::G3),
+            (GearId::N2, GearId::G1),
+        ] {
+            let hub = SimChannelHub::new();
+            let rig = hub.attach("IW2OHX-15");
+            rig.set_cat_freq(Some(14_115_000.0), true);
+            let mut cfg = EngineConfig::new("IW2OHX-15");
+            cfg.narrow_only = false;
+            cfg.control_gear = configured;
+            let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+            assert!(eng.set_narrow_only(true));
+            assert!(eng.set_narrow_only(false));
+            let mut st = eng.core.state.lock().unwrap();
+            assert_eq!(st.control_gear, expected, "set_narrow_only, configured {configured:?}");
+            st.apply_qsy_narrow_locked(true);
+            st.apply_qsy_narrow_locked(false);
+            assert_eq!(st.control_gear, expected, "QSY, configured {configured:?}");
+        }
     }
 }

@@ -853,6 +853,21 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
 - Secrets live only in the daemon's environment. Clients learn their state from `LINK_STATUS`,
   never from their own environment.
 
+## PR #90 (`fix/v0.6.0-qsy-acm-coaching`): Claude's review fixes (2026-12-19)
+
+1. **Wide control gear G0 is kept.** `reset_wide_acm_locked` maps only `N1`/`N2`/`N3` to G1,
+   like Rust startup and Python `set_narrow_only(False)`. `GearId::is_narrow()` also counts G0,
+   so don't use it to decide what is valid on the wide ladder. Test:
+   `wide_reset_keeps_configured_g0_control_gear_and_maps_n_gears_to_g1`.
+2. **A redundant BW500 keeps the narrow ACM position.** The Rust #89 test and the Python test
+   now cover a second `set_narrow_only(true)` while already narrow.
+3. **`regulatory_abort` sessions are not completed** in `SessionEfficiencySummary`. Test:
+   `regulatory_abort_session_is_not_completed`.
+4. **Docs.** The QSY `fallback_sec` default is 30 s in `docs/06` and `docs/16`.
+5. **Not changed:** the "replaced" end reason. The engine clears `last_disconnect_reason` at
+   every new session, so when the monitor misses IDLE between sessions the real reason is
+   already gone. "replaced" is the most it can know.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).
