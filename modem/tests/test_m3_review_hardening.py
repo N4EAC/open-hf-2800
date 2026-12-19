@@ -906,6 +906,10 @@ def test_set_narrow_only_preserves_configured_wide_gears_issue_89() -> None:
     # Switching narrow -> wide restores configured G4 / G1..G6 / G2, not hardcoded G2 / G0..G7 / G1.
     assert eng.set_narrow_only(True) is True
     assert eng.acm.current_gear.gear_id == "N1"
+    # A redundant BW500 while already narrow keeps the narrow ACM position too.
+    eng.acm.reset_to("N3")
+    assert eng.set_narrow_only(True) is True
+    assert eng.acm.current_gear.gear_id == "N3"
     assert eng.set_narrow_only(False) is True
     assert eng.acm.current_gear.gear_id == "G4"
     assert eng.acm.ladder[eng.acm.min_idx].gear_id == "G1"

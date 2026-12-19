@@ -366,7 +366,12 @@ impl ActiveSessionTrack {
                 .saturating_add(self.last_harq_rx.saturating_sub(self.harq_rx_start)),
             ended: end_reason.is_some(),
             completed: end_reason
-                .is_some_and(|r| !matches!(r, Some("timeout") | Some("aborted") | Some("replaced"))),
+                .is_some_and(|r| {
+                    !matches!(
+                        r,
+                        Some("timeout") | Some("aborted") | Some("replaced") | Some("regulatory_abort")
+                    )
+                }),
             end_reason: end_reason.flatten().map(str::to_owned),
         })
     }
@@ -1256,5 +1261,30 @@ mod tests {
         assert!(sum.ended && !sum.completed);
         assert_eq!(sum.end_reason.as_deref(), Some("replaced"));
         assert!(sum.one_line_summary().contains("replaced"));
+    }
+
+    /// PR #90 review: a session the engine ends with `regulatory_abort` did not complete.
+    #[test]
+    fn regulatory_abort_session_is_not_completed() {
+        let mut mon = CoachingMonitor::default();
+        let t0 = Instant::now();
+        let mut st = sample_status();
+        st.state = "CONNECTED".into();
+        st.peer = Some("M9IAN".into());
+        st.session_id = 1;
+        mon.on_link_status(&st, t0);
+        st.rx_channel_seq = 1;
+        st.rx_snr_db = Some(5.0);
+        st.bytes_tx_app = 96;
+        st.bytes_rx_app = 91;
+        mon.on_link_status(&st, t0 + Duration::from_secs(10));
+        st.state = "IDLE".into();
+        st.peer = None;
+        st.last_disconnect_reason = Some("regulatory_abort".into());
+        let sum = mon
+            .on_link_status(&st, t0 + Duration::from_secs(20))
+            .expect("summary on teardown");
+        assert!(sum.ended && !sum.completed);
+        assert!(sum.one_line_summary().contains("link lost"));
     }
 }
