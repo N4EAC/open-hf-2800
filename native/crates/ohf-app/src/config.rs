@@ -200,6 +200,9 @@ pub struct ClientConfig {
     pub rx_dir: String,
     pub log_dir: String,
     pub save_failed_wavs: bool,
+    /// Maximum number of failed-burst WAV snippets saved per daemon session (`0` = unlimited).
+    #[serde(default = "default_max_failed_wavs")]
+    pub max_failed_wavs: usize,
     pub adif_log_path: String,
 
     // QSL card templates & station card defaults
@@ -339,6 +342,7 @@ impl Default for ClientConfig {
             rx_dir: base_data.join("inbox").to_string_lossy().into_owned(),
             log_dir: base_data.join("logs").to_string_lossy().into_owned(),
             save_failed_wavs: true,
+            max_failed_wavs: DEFAULT_MAX_FAILED_WAVS,
             adif_log_path: base_data.join("ohf_qso_log.adi").to_string_lossy().into_owned(),
             qsl_templates_dir: base_data.join("qsl_templates").to_string_lossy().into_owned(),
             qsl_sent_dir: base_data.join("qsl_sent").to_string_lossy().into_owned(),
@@ -395,6 +399,13 @@ fn default_busy_sensitivity() -> String {
 }
 fn default_true() -> bool {
     true
+}
+
+/// Default maximum number of failed-burst WAV snippets saved per daemon session (`0` = unlimited).
+pub const DEFAULT_MAX_FAILED_WAVS: usize = 100;
+
+fn default_max_failed_wavs() -> usize {
+    DEFAULT_MAX_FAILED_WAVS
 }
 fn default_ohfd_center_hz() -> f32 {
     ohf_proto::OHFD_DEFAULT_CENTER_HZ
@@ -1111,6 +1122,36 @@ mod tests {
         let rem_warnings = cfg.pskreporter_setup_warnings();
         assert_eq!(rem_warnings.len(), 1);
         assert!(rem_warnings[0].contains("Remote daemon mode"));
+    }
+
+    #[test]
+    fn max_failed_wavs_defaults_for_old_configs_and_round_trips_including_zero() {
+        let def = ClientConfig::default();
+        assert_eq!(def.max_failed_wavs, DEFAULT_MAX_FAILED_WAVS);
+        assert_eq!(def.max_failed_wavs, 100);
+
+        // Existing client.toml omitting max_failed_wavs must default to 100.
+        let legacy: ClientConfig =
+            toml::from_str("callsign = \"K5PO\"\nsave_failed_wavs = true\n").unwrap();
+        assert!(legacy.save_failed_wavs);
+        assert_eq!(legacy.max_failed_wavs, 100);
+
+        // Explicit positive cap round-trips through TOML.
+        let mut custom = ClientConfig {
+            max_failed_wavs: 250,
+            ..ClientConfig::default()
+        };
+        let raw_custom = toml::to_string_pretty(&custom).unwrap();
+        assert!(raw_custom.contains("max_failed_wavs = 250"), "{raw_custom}");
+        let back_custom: ClientConfig = toml::from_str(&raw_custom).unwrap();
+        assert_eq!(back_custom.max_failed_wavs, 250);
+
+        // Explicit 0 (unlimited) round-trips through TOML without reverting to default.
+        custom.max_failed_wavs = 0;
+        let raw_unlimited = toml::to_string_pretty(&custom).unwrap();
+        assert!(raw_unlimited.contains("max_failed_wavs = 0"), "{raw_unlimited}");
+        let back_unlimited: ClientConfig = toml::from_str(&raw_unlimited).unwrap();
+        assert_eq!(back_unlimited.max_failed_wavs, 0);
     }
 
     #[test]

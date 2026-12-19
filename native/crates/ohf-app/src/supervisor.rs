@@ -722,6 +722,8 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(cfg.log_dir.trim().into());
         if cfg.save_failed_wavs {
             args.push("--save-failed-wavs".into());
+            args.push("--max-failed-wavs".into());
+            args.push(cfg.max_failed_wavs.to_string());
         }
     }
     let psk_host = cfg.effective_pskreporter_host();
@@ -1522,6 +1524,42 @@ mod tests {
         assert!(on.iter().any(|a| a == "--sondehub"));
         assert!(on.iter().any(|a| a == "--pskreporter-ohfd"));
         assert!(!on.iter().any(|a| a.contains("passcode")));
+    }
+
+    #[test]
+    fn failed_wav_cap_passed_when_save_failed_wavs_enabled() {
+        let mut cfg = ClientConfig {
+            log_dir: "/tmp/ohf_logs".into(),
+            save_failed_wavs: true,
+            ..ClientConfig::default()
+        };
+
+        // Default cap (100) is passed alongside --save-failed-wavs.
+        let def_args = build_daemon_args(&cfg, None);
+        assert!(def_args.iter().any(|a| a == "--save-failed-wavs"));
+        assert!(
+            def_args
+                .windows(2)
+                .any(|w| w[0] == "--max-failed-wavs" && w[1] == "100"),
+            "{def_args:?}"
+        );
+
+        // Unlimited (0) is passed explicitly as "--max-failed-wavs 0".
+        cfg.max_failed_wavs = 0;
+        let unlim_args = build_daemon_args(&cfg, None);
+        assert!(unlim_args.iter().any(|a| a == "--save-failed-wavs"));
+        assert!(
+            unlim_args
+                .windows(2)
+                .any(|w| w[0] == "--max-failed-wavs" && w[1] == "0"),
+            "{unlim_args:?}"
+        );
+
+        // When save_failed_wavs is false, neither flag is emitted.
+        cfg.save_failed_wavs = false;
+        let off_args = build_daemon_args(&cfg, None);
+        assert!(!off_args.iter().any(|a| a == "--save-failed-wavs"));
+        assert!(!off_args.iter().any(|a| a == "--max-failed-wavs"));
     }
 
     #[test]

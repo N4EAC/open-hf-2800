@@ -4,7 +4,7 @@ Designed for external beta testing & Phase 3 NVIS/skywave field trials:
   - Writes one UTC-timestamped JSONL file (`ohf_session_YYYYMMDD_HHMMSSZ.jsonl`) per run
     recording environment metadata, every TX/RX burst (Z, SNR, EVM, CFO, SRO, hum, peak/rms,
     gear, RV, HARQ), PortAudio overflows, watchdog trips, and file SHA-256 completions.
-  - Optionally saves up to `max_failed_wavs` (default 20) 48 kHz mono WAV snippets whenever
+  - Optionally saves up to `max_failed_wavs` (default 100; 0 = unlimited) 48 kHz mono WAV snippets whenever
     a real preamble triggers (`Hdr=FAIL` or `Pay=CRC_FAIL`) for offline RF forensics.
   - Contains zero credentials/secrets; thread-safe and crash-safe (flushed per event).
 """
@@ -46,7 +46,7 @@ class FieldTrialLogger:
         log_dir: Path | str,
         callsign: str,
         save_failed_wavs: bool = False,
-        max_failed_wavs: int = 20,
+        max_failed_wavs: int = 100,
     ) -> None:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -98,7 +98,7 @@ class FieldTrialLogger:
         if not self.save_failed_wavs or is_baseband or len(samples) == 0:
             return None
         with self._lock:
-            if self.failed_wavs_saved >= self.max_failed_wavs:
+            if self.max_failed_wavs > 0 and self.failed_wavs_saved >= self.max_failed_wavs:
                 return None
             self.failed_wavs_saved += 1
             idx = self.failed_wavs_saved

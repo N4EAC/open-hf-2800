@@ -11,6 +11,9 @@ use std::sync::Mutex;
 use chrono::Utc;
 use serde_json::{Map, Value};
 
+/// Default maximum number of failed-burst WAV snippets saved per session (`0` = unlimited).
+pub const DEFAULT_MAX_FAILED_WAVS: usize = 100;
+
 static SESSION_LOG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn utc_now_iso() -> String {
@@ -62,6 +65,7 @@ pub struct FieldTrialLogger {
     pub log_dir: PathBuf,
     pub callsign: String,
     pub save_failed_wavs: bool,
+    /// Maximum number of failed-burst WAV snippets saved per session (`0` = unlimited).
     pub max_failed_wavs: usize,
     pub log_path: PathBuf,
     pub wav_dir: PathBuf,
@@ -158,7 +162,7 @@ impl FieldTrialLogger {
         }
         let idx = {
             let mut st = self.state.lock().ok()?;
-            if st.failed_wavs_saved >= self.max_failed_wavs {
+            if self.max_failed_wavs > 0 && st.failed_wavs_saved >= self.max_failed_wavs {
                 return None;
             }
             st.failed_wavs_saved += 1;
@@ -189,6 +193,99 @@ impl FieldTrialLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_log_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_l2_telemetry_{label}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn default_max_failed_wavs_constant() {
+        assert_eq!(DEFAULT_MAX_FAILED_WAVS, 100);
+    }
+
+    #[test]
+    fn failed_wav_cap_enforces_custom_limit() {
+        let dir = temp_log_dir("custom_cap");
+        let logger = FieldTrialLogger::new(&dir, "K5PO", true, 2).unwrap();
+        let samples = [0.0_f64, 0.25, -0.25, 0.5];
+
+        // Ignored inputs must not consume the cap.
+        assert!(logger
+            .maybe_save_failed_wav(&samples, 48_000, true, "hdrfail", "G2", 1)
+            .is_none());
+        assert!(logger
+            .maybe_save_failed_wav(&[], 48_000, false, "hdrfail", "G2", 2)
+            .is_none());
+
+        let p1 = logger
+            .maybe_save_failed_wav(&samples, 48_000, false, "hdrfail", "G2", 3)
+            .expect("1st failed WAV should be saved");
+        let p2 = logger
+            .maybe_save_failed_wav(&samples, 48_000, false, "crcfail", "G2", 4)
+            .expect("2nd failed WAV should be saved");
+        let p3 = logger.maybe_save_failed_wav(&samples, 48_000, false, "crcfail", "G2", 5);
+
+        assert!(Path::new(&p1).is_file());
+        assert!(Path::new(&p2).is_file());
+        assert!(p3.is_none(), "cap of 2 must stop saving at 2");
+
+        let wav_count = fs::read_dir(&logger.wav_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("wav"))
+            .count();
+        assert_eq!(wav_count, 2);
+
+        logger.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_wav_cap_zero_means_unlimited() {
+        let dir = temp_log_dir("unlimited");
+        let logger = FieldTrialLogger::new(&dir, "K5PO", true, 0).unwrap();
+        let samples = [0.1_f64, -0.1, 0.2, -0.2];
+
+        let mut saved = Vec::new();
+        for seq in 1..=25u16 {
+            let p = logger
+                .maybe_save_failed_wav(&samples, 48_000, false, "crcfail", "G2", seq)
+                .unwrap_or_else(|| panic!("unlimited cap must save burst #{seq}"));
+            assert!(Path::new(&p).is_file());
+            saved.push(p);
+        }
+        assert_eq!(saved.len(), 25);
+
+        let wav_count = fs::read_dir(&logger.wav_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("wav"))
+            .count();
+        assert_eq!(wav_count, 25);
+
+        logger.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_failed_wavs_false_saves_nothing_when_cap_is_zero() {
+        let dir = temp_log_dir("disabled_zero");
+        let logger = FieldTrialLogger::new(&dir, "K5PO", false, 0).unwrap();
+        let samples = [0.1_f64, -0.1];
+
+        assert!(logger
+            .maybe_save_failed_wav(&samples, 48_000, false, "hdrfail", "G2", 1)
+            .is_none());
+        assert!(!logger.wav_dir.exists());
+
+        logger.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rapid_same_second_loggers_produce_distinct_filenames() {

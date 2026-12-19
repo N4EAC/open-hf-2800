@@ -259,7 +259,13 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--save-failed-wavs",
         action="store_true",
-        help="Save up to 20 failed 48 kHz burst WAVs (Hdr=FAIL / CRC_FAIL) into <log-dir>/failed_bursts/ for RF forensics",
+        help="Save failed 48 kHz burst WAVs (Hdr=FAIL / CRC_FAIL) into <log-dir>/failed_bursts/ for RF forensics",
+    )
+    p.add_argument(
+        "--max-failed-wavs",
+        type=int,
+        default=100,
+        help="Maximum failed-burst WAVs saved per session when --save-failed-wavs is enabled (default 100; 0 = unlimited)",
     )
     p.add_argument("--initial-gear", default="G2", help="Initial ACM gear (G0..G7 or N1..N3 with --narrow-only)")
     p.add_argument("--min-gear", default="G0", help="Minimum ACM gear")
@@ -671,8 +677,14 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 backend.close()
 
         log_dir_str = args.log_dir.strip() or ("./ohf_logs" if args.save_failed_wavs else "")
+        max_failed_wavs = max(0, int(getattr(args, "max_failed_wavs", 100)))
         logger: FieldTrialLogger | None = (
-            FieldTrialLogger(log_dir_str, callsign=args.callsign, save_failed_wavs=args.save_failed_wavs)
+            FieldTrialLogger(
+                log_dir_str,
+                callsign=args.callsign,
+                save_failed_wavs=args.save_failed_wavs,
+                max_failed_wavs=max_failed_wavs,
+            )
             if log_dir_str
             else None
         )
@@ -689,6 +701,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 ack_timeout=args.ack_timeout,
                 tx_timeout=args.tx_timeout,
                 save_failed_wavs=args.save_failed_wavs,
+                max_failed_wavs=max_failed_wavs,
                 tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
                 narrow_only=bool(args.narrow_only),
                 profile_id=PROFILE_ID,

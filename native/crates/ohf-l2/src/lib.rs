@@ -83,5 +83,5 @@ pub use regulatory::{
     HF_AUTO_BEACON_SEGMENTS_HZ, HF_DATA_NO_PHONE_SEGMENTS_HZ, HF_PHONE_NO_DATA_SEGMENTS_HZ,
     US_60M_CHANNELS_HZ, VHF_6M_CW_ONLY_SEGMENTS_HZ,
 };
-pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger};
+pub use telemetry::{write_wav_mono_16bit, FieldTrialLogger, DEFAULT_MAX_FAILED_WAVS};
 pub use tx_quality::{TxQualityMonitor, CLEAN_EVM_DB, MIN_REPORTS_FOR_HINT, POOR_EVM_DB};

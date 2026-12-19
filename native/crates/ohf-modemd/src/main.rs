@@ -24,7 +24,7 @@ use clap::{ArgAction, Parser};
 use directories::ProjectDirs;
 use ohf_l2::{
     busy_sensitivity_settings, evaluate_tx_policy_with_profile, EngineConfig, FieldTrialLogger,
-    L2RigBackend, OpenHFLinkEngine, TxPolicyInput,
+    L2RigBackend, OpenHFLinkEngine, TxPolicyInput, DEFAULT_MAX_FAILED_WAVS,
 };
 use ohf_phy::HarqPhyModem;
 use ohf_proto::telemetry::{state_flags, tag_flags};
@@ -147,6 +147,9 @@ struct Cli {
     log_dir: String,
     #[arg(long)]
     save_failed_wavs: bool,
+    /// Maximum number of failed-burst WAV snippets saved per session (0 = unlimited).
+    #[arg(long, default_value_t = DEFAULT_MAX_FAILED_WAVS)]
+    max_failed_wavs: usize,
     #[arg(long, default_value = "G2")]
     initial_gear: String,
     #[arg(long, default_value = "G0")]
@@ -875,7 +878,12 @@ fn main() -> ExitCode {
         String::new()
     };
     let logger: Option<Arc<FieldTrialLogger>> = if !log_dir_str.is_empty() {
-        match FieldTrialLogger::new(&log_dir_str, &cli.callsign, cli.save_failed_wavs, 20) {
+        match FieldTrialLogger::new(
+            &log_dir_str,
+            &cli.callsign,
+            cli.save_failed_wavs,
+            cli.max_failed_wavs,
+        ) {
             Ok(l) => {
                 let l = Arc::new(l);
                 let mut fields = JsonMap::new();
@@ -906,6 +914,7 @@ fn main() -> ExitCode {
                 fields.insert("ack_timeout".into(), json!(cli.ack_timeout));
                 fields.insert("tx_timeout".into(), json!(cli.tx_timeout));
                 fields.insert("save_failed_wavs".into(), json!(cli.save_failed_wavs));
+                fields.insert("max_failed_wavs".into(), json!(cli.max_failed_wavs));
                 fields.insert(
                     "tx_expire_sec".into(),
                     if cli.tx_expire_sec > 0.0 {
@@ -1875,6 +1884,38 @@ mod tests {
 
         let ro = Cli::try_parse_from(["ohf-modemd", "--aprs-passcode", "-1"]).unwrap();
         assert_eq!(ro.aprs_passcode, "-1");
+    }
+
+    #[test]
+    fn cli_max_failed_wavs_default_and_overrides() {
+        use super::Cli;
+        use clap::Parser;
+        use ohf_l2::DEFAULT_MAX_FAILED_WAVS;
+
+        let def = Cli::try_parse_from(["ohf-modemd"]).unwrap();
+        assert!(!def.save_failed_wavs);
+        assert_eq!(def.max_failed_wavs, DEFAULT_MAX_FAILED_WAVS);
+        assert_eq!(def.max_failed_wavs, 100);
+
+        let custom = Cli::try_parse_from([
+            "ohf-modemd",
+            "--save-failed-wavs",
+            "--max-failed-wavs",
+            "50",
+        ])
+        .unwrap();
+        assert!(custom.save_failed_wavs);
+        assert_eq!(custom.max_failed_wavs, 50);
+
+        let unlimited = Cli::try_parse_from([
+            "ohf-modemd",
+            "--save-failed-wavs",
+            "--max-failed-wavs",
+            "0",
+        ])
+        .unwrap();
+        assert!(unlimited.save_failed_wavs);
+        assert_eq!(unlimited.max_failed_wavs, 0);
     }
 
     #[test]
