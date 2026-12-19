@@ -331,23 +331,31 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N1 @1700Hz]>
 
 ## 6. Recommended Operating Frequencies & Regional Bandplan Profiles
 
-> **International operators (UK / EU / IARU Region 1, 2, 3):** Select your country/regional profile in **Setup → Bandplan Profile** (`ohf-gui`), `/profile <id>` (`ohf-tui`), or `--profile <id>` (`ohf-modemd`) — e.g. **`uk-rsgb`** (UK Ofcom + RSGB: 80m Wide `3.635 MHz` / Narrow `3.581 MHz`, 40m Wide `7.055 MHz` / Narrow `7.044 MHz`, UK 60m bandlets, 4m, 15-min ID), **`iaru-r1`**, **`iaru-r2`**, **`iaru-r3`**, or **`unrestricted`**. You can also import/customize `.toml` profiles or refresh verified country profiles from GitHub (`profiles/README.md`).
+> **International operators (UK / EU / IARU Region 1, 2, 3):** Select your country/regional profile in **Setup → Bandplan Profile** (`ohf-gui`), `/profile <id>` (`ohf-tui`), or `--profile <id>` (`ohf-modemd`). The `ohf-gui` band dropdown tags presets with **`[Wide 2.8k]` / `[Wide 2.7k]`** (cyan) vs **`[Narrow+OHFD]`** (amber) and automatically switches between Wide and 500 Hz Narrow+OHFD when selected (unless locked permanently via Setup / `--narrow-only`). You can also import/customize `.toml` profiles or refresh verified country profiles from GitHub ([`profiles/README.md`](../profiles/README.md)).
 
-The table below lists the default **`us-fcc` (US FCC Part 97)** suppressed-carrier `USB-DATA` dial frequencies (audio center **1,500 Hz** → the ideal signal's 26 dB bandwidth runs from about `f_dial + 0.2 kHz` to `f_dial + 2.8 kHz`, 2,585–2,603 Hz wide, inside the **2.8 kHz** limit of 47 CFR § 97.307(f)(3); confirm your own transmitter with the transmitter check in section 3, item 7). Always listen for ~30 seconds before transmitting and QSY ±3 kHz if the slot is occupied.
+All frequencies below are **suppressed-carrier `USB-DATA` dial frequencies** (profile revision `2026-12-19`).
 
-| Band | Suggested Dial (`USB-D`) | Occupied RF Footprint | US License Scope | Best Use & Neighbor Notes |
-| :---: | :---: | :---: | :---: | :--- |
-| **160m** | **`1.845 MHz`** | `1.84525 – 1.84775` | General / Extra | Top-band regional NVIS / nighttime experiments. |
-| **80m** | **`3.581 MHz`** | `3.58125 – 3.58375` | General / Extra | Nighttime regional NVIS; cleanly above JS8 (`3.578`) and below Winlink ACDS (`3.585–3.600`). *(IARU R1/RSGB: use 500 Hz Narrow at `3.581` or Wide at `3.635 MHz`.)* |
-| **60m** | **`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035 MHz`** | 5 US channels (2.8 kHz, § 97.303(h)) | General / Extra (100 W ERP) | Channelized USB-D; secondary to government users, 2.8 kHz max centered 1.5 kHz above USB dial. *(UK: `uk-rsgb` uses Ofcom 5 MHz bandlets.)* |
-| **40m** | **`7.088 MHz`** | `7.08825 – 7.09075` | General / Extra | **Primary NVIS / regional test band** (day & night); well clear of FT8/JS8 (`7.074`/`7.078`) and ACDS (`7.100`). *(IARU R1/RSGB: Wide `7.055` / Narrow `7.044 MHz`.)* |
-| **30m** | **`10.133 MHz`** *(500 Hz `G0`/`N1`–`N3`)* | `10.13429 – 10.13471` | General / Extra (200 W max) | Band-plan etiquette on 30m favors ≤ 500 Hz narrowband; use `--narrow-only` (`G0` + `N1`–`N3`, 80–720 bps) here. |
-| **20m** | **`14.145 MHz`** | `14.14525 – 14.14775` | General / Extra | **Unified global skywave / DX wide calling channel** (fits US FCC § 97.305(c) `≤14.150`, UK RSGB `14.125–14.350`, and IARU R1/R2/R3; clear of `14.100` NCDXF beacons and `14.101–14.112` Winlink/VarAC ACDS; QSY off-channel for long sessions). *(500 Hz Narrow: `14.085 MHz`.)* |
-| **17m** | **`18.095 MHz`** | `18.09525 – 18.09775` | General / Extra | Daytime skywave below `18.100` FT8 and the `18.105–18.110` § 97.221 ACDS subband. *(IARU R1/RSGB: Wide `18.122` / Narrow `18.097 MHz`.)* |
-| **15m** | **`21.165 MHz`** | `21.16525 – 21.16775` | General / Extra | **Unified global 15m wide calling channel** (US FCC `≤21.200` data + IARU R1/RSGB/R2/R3 `21.151–21.450` all-modes, clear of `21.110–21.120` ACDS, `21.150` IBP beacon, and `21.180` DV CoA). *(500 Hz Narrow: `21.085 MHz`.)* |
-| **12m** | **`24.908 MHz`** | `24.90825 – 24.91075` | General / Extra | Quiet upper-HF slot below `24.915` FT8 and the `24.925–24.930` § 97.221 ACDS subband. *(IARU R1/RSGB: Wide `24.942` / Narrow `24.923 MHz`.)* |
-| **10m** | **`28.110 MHz`** | `28.11025 – 28.11275` | **Tech** / General / Extra | Open to **Technician** licensees too (200 W PEP); sits cleanly between RTTY and ACDS (`28.120–28.189`). *(IARU R1/RSGB: Narrow `28.110` / Wide `28.322 MHz`.)* |
-| **6m** | **`50.330 MHz`** *(above 50.1 MHz)* | `50.33025 – 50.33275` | **Tech** / General / Extra | Sporadic-E / local VHF testing (clear of `50.313` FT8, `50.318` FT4/JS8, and `50.323` FT8 DX); `50.0–50.1 MHz` is CW-only under § 97.305(c) (enforced by `ohf-modemd`). |
+- **Wide (`2.8 kHz` US / `2.7 kHz` R1/R2/R3/UK):** audio center **1,500 Hz** → ideal RF footprint `f_dial + 0.2 kHz` to `f_dial + 2.8 kHz` (2,585–2,603 Hz 26 dB bandwidth; confirm your own rig with `tx_check` in section 3, item 7).
+- **Narrow+OHFD (`500 Hz` slots + `OHFD`):** four 500 Hz slots (`S1`–`S4` at `600 / 1150 / 1700 / 2250 Hz`) plus `OHFD30/60/120` telemetry at `2500–2700 Hz` → RF footprint **`f_dial + 0.35 kHz` to `f_dial + 2.70 kHz`**.
+
+Global **Narrow+OHFD** calling presets are kept clear of every Wide default so wide traffic never wipes out the `2500–2700 Hz` `OHFD` sub-band. Always listen for ~30 seconds before transmitting and QSY ±3 kHz if the slot is occupied.
+
+| Band | Global Narrow+OHFD | `us-fcc` Wide | `iaru-r2` Wide | `iaru-r1` / `iaru-r3` / `uk-rsgb` Wide | Neighbor Notes & US License Scope |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| **160m** | **`1.8500`** | **`1.8450`** | `1.8450` | `1.8450` | Above `1.840–1.843` FT8; nighttime NVIS/top-band. US: General/Extra. |
+| **80m** | **`3.5850`** | **`3.5810`** | `3.5810` | **`3.6350`** | Narrow clear of `3.581` wide & `3.590` R1 ACDS. US wide above JS8 (`3.578`) & below § 97.221 ACDS (`3.585–3.600`); R1/R3/UK wide above `3.600–3.620` ACDS & `3.630` DV. US: General/Extra. |
+| **60m** | **`5.3540`** *(non-US)* | **Ch 1–5** *(below)* | `5.3570` *(WRC-15)* | `5.3570` *(R1/R3)*<br>`5.3670` & `5.4035` *(UK)* | US § 97.303(h) 5 discrete USB-D channels: **`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035`** (Ch 2 `5.3465` & Ch 4 `5.3715` are quiet shared Narrow/OHFD; General/Extra, 100 W ERP max, secondary). Non-US Narrow `5.3540` sits below `5.357` wide/FT8. |
+| **40m** | **`7.0440`** | **`7.0880`** | `7.0880` | **`7.0550`** | **Primary regional / NVIS test band.** Narrow clear of `7.0475` FT4 & both Wide defaults. US wide clear of FT8/JS8 (`7.074`/`7.078`) & ACDS (`7.100`). US: General/Extra. |
+| **30m** | **`10.1450`** | *(Narrow-only)* | *(Narrow-only)* | *(Narrow-only)* | 500 Hz etiquette globally; clear of JS8 (`10.130`), FT8 (`10.136`), WSPR/FT4 (`10.140`), PSK31 (`10.142`), and VARA (`10.144`). US: General/Extra (200 W max). |
+| **20m** | **`14.0850`** | **`14.1450`** | `14.1450` | `14.1450` | **Unified global 20m wide calling channel** (fits US `≤14.150`, UK/IARU `14.125–14.350`; clear of `14.100` IBP & `14.101–14.112` ACDS; QSY off-channel for long sessions). Narrow sits below `14.089` ACDS. US: General/Extra. |
+| **17m** | **`18.1062`** | **`18.0950`** | `18.0950` | **`18.1220`** | Global DX Narrow clears WSPR & `18.109` IBP guard. US/R2 wide below `18.100` FT8 & `18.105–18.110` ACDS (§ 97.305(c) prohibits data above `18.1105` in US). R1/R3/UK wide above `18.111–18.120` ACDS. US: General/Extra. |
+| **15m** | **`21.0850`** | **`21.1650`** | `21.1650` | `21.1650` | **Unified global 15m wide calling channel** (US `≤21.200` data + IARU `21.151–21.450` all-modes; clear of `21.110–21.120` ACDS, `21.150` IBP, `21.180` DV CoA). Narrow sits below `21.090` ACDS. US: General/Extra. |
+| **12m** | **`24.9260`** | **`24.9080`** | **`24.9420`** | **`24.9420`** | Narrow above WSPR/JS8 & below `24.929` IBP. US wide below `24.915` FT8 & `24.925–24.930` ACDS. R1/R2/R3/UK wide above `24.931–24.940` ACDS. US: General/Extra. |
+| **10m** | **`28.1050`** | **`28.1100`** | `28.1100` | **`28.3220`** | Narrow clear of `28.110` wide & `28.120` PSK31/ACDS. US/R2 wide between RTTY & ACDS (`28.120–28.189`). R1/R3/UK wide above `28.300–28.320` ACDS. US: **Tech** (200 W PEP) / General / Extra. |
+| **6m** | **`50.3350`** | **`50.3300`** | `50.3300` | `50.3300` | Clear of `50.313` FT8, `50.318` FT4/JS8, & `50.323` FT8 DX. US `50.0–50.1` is CW-only (§ 97.305(c)); **Tech** / General / Extra. |
+| **4m** | **`70.2750`** *(UK)* | — | — | `70.2700` *(uk-rsgb)* | UK 4m MGM CoA (clear of `70.154` FT8); `uk-rsgb` profile only. |
+
+*Note:* The **`unrestricted`** profile (`wide_max_bw_hz = 2800`) includes all global Narrow+OHFD presets above plus `1.8450`, both `3.5810` & `3.6350` (80m), `5.3570` (60m), both `7.0550` & `7.0880` (40m), `14.1450`, `18.0950`, `21.1650`, `24.9080`, `28.1100`, and `50.3300` MHz.
 
 ---
 

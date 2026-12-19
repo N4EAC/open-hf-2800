@@ -35,10 +35,52 @@ pub fn freq_to_band(freq_hz: f64) -> &'static str {
 /// Primary calling-frequency quick presets shared by `ohf-gui` and `ohf-tui`.
 pub const CALLING_BAND_PRESETS: [(&str, f64); 4] = [
     ("40m", 7_088_000.0),
-    ("30m N", 10_133_000.0),
+    ("30m N", 10_145_000.0),
     ("20m", 14_145_000.0),
     ("10m", 28_110_000.0),
 ];
+
+/// Compact mode-tagged preset label shared by the GUI band picker and TUI presets bar
+/// (e.g. `"20m"` Wide -> `"20m W"`, `"20m Wide"` -> `"20m W"`, `"20m N"` -> `"20m N"`,
+/// while keeping discrete channel labels like `"60m Ch2"` intact).
+pub fn calling_preset_short_label(label: &str, mode: ohf_proto::CallingMode) -> String {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if mode.is_narrow() {
+        if lower.ends_with(" n") || lower.ends_with(" narrow") {
+            let base = trimmed
+                .strip_suffix(" Narrow")
+                .or_else(|| trimmed.strip_suffix(" narrow"))
+                .or_else(|| trimmed.strip_suffix(" N"))
+                .or_else(|| trimmed.strip_suffix(" n"))
+                .unwrap_or(trimmed);
+            format!("{base} N")
+        } else {
+            format!("{trimmed} N")
+        }
+    } else if lower.contains("ch") {
+        trimmed.to_owned()
+    } else if lower.ends_with(" wide") || lower.ends_with(" w") {
+        let base = trimmed
+            .strip_suffix(" Wide")
+            .or_else(|| trimmed.strip_suffix(" wide"))
+            .or_else(|| trimmed.strip_suffix(" W"))
+            .or_else(|| trimmed.strip_suffix(" w"))
+            .unwrap_or(trimmed);
+        format!("{base} W")
+    } else {
+        format!("{trimmed} W")
+    }
+}
+
+/// Human-readable mode badge for a calling preset row (`Wide 2.8k` vs `Narrow+OHFD`).
+pub fn calling_preset_mode_badge(mode: ohf_proto::CallingMode, wide_max_bw_hz: u32) -> String {
+    if mode.is_narrow() {
+        "Narrow+OHFD".to_owned()
+    } else {
+        format!("Wide {:.1}k", wide_max_bw_hz as f64 / 1000.0)
+    }
+}
 
 /// Parse an operator QSY input string (MHz, kHz, Hz, or band preset from `profile`)
 /// into `(dial_hz, optional_calling_mode)`.
@@ -72,7 +114,7 @@ pub fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
         "60m4" | "60mch4" => Some(5_371_500.0),
         "60m5" | "60mch5" => Some(5_403_500.0),
         "40m" => Some(7_088_000.0),
-        "30m" | "30mn" => Some(10_133_000.0),
+        "30m" | "30mn" => Some(10_145_000.0),
         "20m" => Some(14_145_000.0),
         "17m" => Some(18_095_000.0),
         "15m" => Some(21_165_000.0),
@@ -150,4 +192,27 @@ pub fn append_adif(path: &Path, entry: &QsoLogEntry) -> Result<(), std::io::Erro
     }
     f.write_all(entry.format_adif_record().as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ohf_proto::CallingMode;
+
+    #[test]
+    fn calling_preset_labels_and_badges_distinguish_wide_and_narrow() {
+        assert_eq!(calling_preset_short_label("20m", CallingMode::Wide), "20m W");
+        assert_eq!(calling_preset_short_label("20m Wide", CallingMode::Wide), "20m W");
+        assert_eq!(calling_preset_short_label("20m N", CallingMode::Narrow), "20m N");
+        assert_eq!(calling_preset_short_label("20m Narrow", CallingMode::Narrow), "20m N");
+        assert_eq!(calling_preset_short_label("30m", CallingMode::Narrow), "30m N");
+        assert_eq!(calling_preset_short_label("60m Ch2", CallingMode::Wide), "60m Ch2");
+
+        assert_eq!(calling_preset_mode_badge(CallingMode::Wide, 2800), "Wide 2.8k");
+        assert_eq!(calling_preset_mode_badge(CallingMode::Wide, 2700), "Wide 2.7k");
+        assert_eq!(calling_preset_mode_badge(CallingMode::Narrow, 2800), "Narrow+OHFD");
+
+        assert_eq!(parse_qsy_input_hz("30m"), Some(10_145_000.0));
+        assert_eq!(parse_qsy_input_hz("30m n"), Some(10_145_000.0));
+    }
 }

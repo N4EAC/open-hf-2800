@@ -13,6 +13,8 @@
 | `iaru-r3` | IARU 3 | General IARU Region 3 HF bandplan (Asia-Pacific, WRC-15 60m). |
 | `unrestricted` | Global | Operator-responsibility mode: no statutory subband locks; keeps IBP beacon keep-out warnings and editable presets. |
 
+For the full side-by-side Wide vs. Narrow+OHFD calling-frequency table across all six profiles, see [docs/08-operator-setup-guide.md §6](../docs/08-operator-setup-guide.md#6-recommended-operating-frequencies--regional-bandplan-profiles).
+
 ## Enforcement Tiers (`legal` vs. `bandplan`)
 
 - **`enforcement = "legal"`:** Statutory/licence requirement (for example, US 47 CFR § 97.305(c) phone/data subband splits, US § 97.303(h) 60m channels, or UK Ofcom 60m bandlets). Always enforced as a hard TX guard in `ohf-l2`.

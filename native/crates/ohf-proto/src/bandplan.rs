@@ -1107,10 +1107,11 @@ mod tests {
     fn qsy_preset_resolution_handles_wide_and_narrow_per_profile() {
         let uk = builtin_profile("uk-rsgb").unwrap();
         assert_eq!(uk.resolve_calling_preset("80m"), Some((3_635_000.0, CallingMode::Wide)));
-        assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_581_000.0, CallingMode::Narrow)));
+        assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_585_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_055_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("40m narrow"), Some((7_044_000.0, CallingMode::Narrow)));
-        assert_eq!(uk.resolve_calling_preset("30m"), Some((10_133_000.0, CallingMode::Narrow)));
+        assert_eq!(uk.resolve_calling_preset("30m"), Some((10_145_000.0, CallingMode::Narrow)));
+        assert_eq!(uk.resolve_calling_preset("4m n"), Some((70_275_000.0, CallingMode::Narrow)));
 
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m"), Some((3_581_000.0, CallingMode::Wide)));
@@ -1158,6 +1159,34 @@ mod tests {
                 14_145_000.0,
                 "{id} default_dial_hz must be 14.145 MHz"
             );
+
+            // Global Narrow + OHFD calling frequencies keep [dial + 0.35, dial + 2.70 kHz]
+            // clear of every existing wide default, beacon guard, and crowded weak-signal slot.
+            for (preset, expected_hz) in [
+                ("160m n", 1_850_000.0),
+                ("80m n", 3_585_000.0),
+                ("40m n", 7_044_000.0),
+                ("30m n", 10_145_000.0),
+                ("20m n", 14_085_000.0),
+                ("17m n", 18_106_200.0),
+                ("15m n", 21_085_000.0),
+                ("12m n", 24_926_000.0),
+                ("10m n", 28_105_000.0),
+                ("6m n", 50_335_000.0),
+            ] {
+                assert_eq!(
+                    prof.resolve_calling_preset(preset),
+                    Some((expected_hz, CallingMode::Narrow)),
+                    "{id} {preset}"
+                );
+            }
+            if id != "us-fcc" {
+                assert_eq!(
+                    prof.resolve_calling_preset("60m n"),
+                    Some((5_354_000.0, CallingMode::Narrow)),
+                    "{id} 60m n"
+                );
+            }
         }
     }
 

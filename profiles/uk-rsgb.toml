@@ -12,7 +12,7 @@ callsign_prefixes = [
 authority = "Ofcom Amateur Radio Licence & RSGB 2026 Band Plan"
 source_url = "https://rsgb.services/public/bandplans/html/260125_rsgb_band_plan_2026.htm"
 effective_date = "2026-01-25"
-revision = "2026-12-15"
+revision = "2026-12-19"
 summary = "UK Ofcom licence + RSGB 2026 bandplan (2.7 kHz wide & 500/200 Hz narrow segments, UK 60m bandlets, 6m/4m, 15-min ID)."
 
 [rules]
@@ -72,9 +72,9 @@ power_note = "1.810–1.850 MHz primary (1.810–1.830 non-interference outside 
 
   [[bands.calling]]
   label = "160m N"
-  dial_hz = 1838000
+  dial_hz = 1850000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz + OHFD (clear of 1.845 wide & 1.840 FT8)"
 
 [[bands]]
 band = "80m"
@@ -143,9 +143,9 @@ power_note = "Primary (shared); Full 1000 W / Intermediate 100 W / Foundation 25
 
   [[bands.calling]]
   label = "80m N"
-  dial_hz = 3581000
+  dial_hz = 3585000
   mode = "narrow"
-  note = "500 Hz / US interop"
+  note = "500 Hz + OHFD (clear of 3.581 wide & 3.590 R1 ACDS)"
 
 [[bands]]
 band = "60m"
@@ -246,7 +246,7 @@ channel_note = "UK 5 MHz TX must remain wholly inside an authorized Ofcom 60m ba
   label = "60m N"
   dial_hz = 5354000
   mode = "narrow"
-  note = "500 Hz WRC-15 (<=5358)"
+  note = "500 Hz + OHFD (below 5.357 wide/FT8)"
 
 [[bands]]
 band = "40m"
@@ -317,7 +317,7 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W (7.000
   label = "40m N"
   dial_hz = 7044000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz + OHFD (clear of 7.055/7.088 wide & 7.0475 FT4)"
 
 [[bands]]
 band = "30m"
@@ -345,9 +345,9 @@ power_note = "Secondary WARC band (no contests, no bulletins, no unattended data
 
   [[bands.calling]]
   label = "30m N"
-  dial_hz = 10133000
+  dial_hz = 10145000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz + OHFD (clear of FT8/FT4/JS8/WSPR/PSK31)"
 
 [[bands]]
 band = "20m"
@@ -427,7 +427,7 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
   label = "20m N"
   dial_hz = 14085000
   mode = "narrow"
-  note = "500 Hz (below 14.089 ACDS)"
+  note = "500 Hz + OHFD (below 14.089 ACDS, clear of 14.145 wide)"
 
 [[bands]]
 band = "17m"
@@ -496,9 +496,9 @@ power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.calling]]
   label = "17m N"
-  dial_hz = 18097000
+  dial_hz = 18106200
   mode = "narrow"
-  note = "500 Hz (attended)"
+  note = "500 Hz + OHFD (global DX, clear of WSPR & 18.109 IBP)"
 
 [[bands]]
 band = "15m"
@@ -578,7 +578,7 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W"
   label = "15m N"
   dial_hz = 21085000
   mode = "narrow"
-  note = "500 Hz (below 21.090 ACDS)"
+  note = "500 Hz + OHFD (below 21.090 ACDS, clear of 21.165 wide)"
 
 [[bands]]
 band = "12m"
@@ -647,9 +647,9 @@ power_note = "Primary WARC band (no contests or bulletins)"
 
   [[bands.calling]]
   label = "12m N"
-  dial_hz = 24923000
+  dial_hz = 24926000
   mode = "narrow"
-  note = "500 Hz (below 24.925 ACDS)"
+  note = "500 Hz + OHFD (above WSPR/JS8, below 24.929 IBP)"
 
 [[bands]]
 band = "10m"
@@ -764,9 +764,9 @@ power_note = "Primary; Full 1000 W / Intermediate 100 W / Foundation 25 W (note 
 
   [[bands.calling]]
   label = "10m N"
-  dial_hz = 28110000
+  dial_hz = 28105000
   mode = "narrow"
-  note = "500 Hz / US interop"
+  note = "500 Hz + OHFD (clear of 28.110 wide & 28.120 PSK31/ACDS)"
 
 [[bands]]
 band = "6m"
@@ -816,6 +816,12 @@ power_note = "50.0–51.0 MHz primary; 51.0–52.0 MHz secondary (100 W / 20 dBW
   mode = "wide"
   note = "6m MGM digital (clear of FT8/FT4)"
 
+  [[bands.calling]]
+  label = "6m N"
+  dial_hz = 50335000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 50.330 wide & FT8/FT4)"
+
 [[bands]]
 band = "4m"
 edges_hz = [70000000, 70500000]
@@ -854,3 +860,9 @@ power_note = "UK 4m secondary allocation (70.0–70.5 MHz, 160 W / 22 dBW max; 7
   dial_hz = 70270000
   mode = "wide"
   note = "UK 4m MGM CoA (clear of 70.154 FT8)"
+
+  [[bands.calling]]
+  label = "4m N"
+  dial_hz = 70275000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 70.270 wide)"

@@ -1322,7 +1322,7 @@ mod tests {
         }
         match execute_input_line("/qsy 80m n", &ctrl, 1500.0) {
             CommandOutcome::Notice(m) => {
-                assert!(m.contains("3.5810") && m.contains("500 Hz"), "got {m}");
+                assert!(m.contains("3.5850") && m.contains("500 Hz"), "got {m}");
             }
             other => panic!("expected Notice, got {other:?}"),
         }

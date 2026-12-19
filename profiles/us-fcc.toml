@@ -8,7 +8,7 @@ callsign_prefixes = ["K", "N", "W", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "A
 authority = "FCC 47 CFR Part 97 & ARRL HF Band Plan"
 source_url = "https://www.ecfr.gov/current/title-47/chapter-I/subchapter-D/part-97"
 effective_date = "2024-01-08"
-revision = "2026-12-15"
+revision = "2026-12-19"
 summary = "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, § 97.221 ACDS, § 97.119 10-min ID)."
 
 [rules]
@@ -39,6 +39,12 @@ power_note = "1500 W PEP (General/Extra); shared phone & data across 1.8–2.0 M
   dial_hz = 1845000
   mode = "wide"
   note = "US 160m digital calling (above 1.840–1.843 FT8)"
+
+  [[bands.calling]]
+  label = "160m N"
+  dial_hz = 1850000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 1.845 wide & 1.840 FT8)"
 
 [[bands]]
 band = "80m"
@@ -77,6 +83,12 @@ power_note = "1500 W PEP (General/Extra)"
   dial_hz = 3581000
   mode = "wide"
   note = "US 80m NVIS calling (above JS8, below ACDS)"
+
+  [[bands.calling]]
+  label = "80m N"
+  dial_hz = 3585000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 3.581 wide & 3.590 R1 ACDS)"
 
 [[bands]]
 band = "60m"
@@ -135,7 +147,7 @@ channel_note = "Must stay inside one of the five 2.8 kHz US 60m channels (§ 97.
   label = "60m Ch2"
   dial_hz = 5346500
   mode = "wide"
-  note = "US 2.8k"
+  note = "US 2.8k (quiet shared Narrow/OHFD)"
 
   [[bands.calling]]
   label = "60m Ch3"
@@ -147,7 +159,7 @@ channel_note = "Must stay inside one of the five 2.8 kHz US 60m channels (§ 97.
   label = "60m Ch4"
   dial_hz = 5371500
   mode = "wide"
-  note = "US 2.8k"
+  note = "US 2.8k (quiet shared Narrow/OHFD)"
 
   [[bands.calling]]
   label = "60m Ch5"
@@ -202,6 +214,12 @@ power_note = "1500 W PEP (General/Extra)"
   mode = "wide"
   note = "Primary US regional / NVIS calling"
 
+  [[bands.calling]]
+  label = "40m N"
+  dial_hz = 7044000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 7.055/7.088 wide & 7.0475 FT4)"
+
 [[bands]]
 band = "30m"
 edges_hz = [10100000, 10150000]
@@ -230,9 +248,9 @@ power_note = "200 W PEP max (General/Extra); secondary band, no phone, bandplan 
 
   [[bands.calling]]
   label = "30m N"
-  dial_hz = 10133000
+  dial_hz = 10145000
   mode = "narrow"
-  note = "500 Hz"
+  note = "500 Hz + OHFD (clear of FT8/FT4/JS8/WSPR/PSK31)"
 
 [[bands]]
 band = "20m"
@@ -300,6 +318,12 @@ power_note = "1500 W PEP (General/Extra)"
   mode = "wide"
   note = "Global 20m wide calling (QSY off-channel for long sessions)"
 
+  [[bands.calling]]
+  label = "20m N"
+  dial_hz = 14085000
+  mode = "narrow"
+  note = "500 Hz + OHFD (below 14.089 ACDS, clear of 14.145 wide)"
+
 [[bands]]
 band = "17m"
 edges_hz = [18068000, 18168000]
@@ -357,6 +381,12 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
   dial_hz = 18095000
   mode = "wide"
   note = "US 17m calling (below 18.100 FT8 & 18.105–18.110 § 97.221 ACDS)"
+
+  [[bands.calling]]
+  label = "17m N"
+  dial_hz = 18106200
+  mode = "narrow"
+  note = "500 Hz + OHFD (global DX, clear of WSPR & 18.109 IBP)"
 
 [[bands]]
 band = "15m"
@@ -424,6 +454,12 @@ power_note = "1500 W PEP (General/Extra)"
   mode = "wide"
   note = "Global 15m wide calling"
 
+  [[bands.calling]]
+  label = "15m N"
+  dial_hz = 21085000
+  mode = "narrow"
+  note = "500 Hz + OHFD (below 21.090 ACDS, clear of 21.165 wide)"
+
 [[bands]]
 band = "12m"
 edges_hz = [24890000, 24990000]
@@ -481,6 +517,12 @@ power_note = "1500 W PEP (General/Extra); WARC band (no contests)"
   dial_hz = 24908000
   mode = "wide"
   note = "US 12m calling (below 24.915 FT8 & 24.925–24.930 § 97.221 ACDS)"
+
+  [[bands.calling]]
+  label = "12m N"
+  dial_hz = 24926000
+  mode = "narrow"
+  note = "500 Hz + OHFD (above WSPR/JS8, below 24.929 IBP)"
 
 [[bands]]
 band = "10m"
@@ -550,6 +592,12 @@ power_note = "Technician 200 W PEP (28.0–28.3 MHz data); General/Extra 1500 W 
   mode = "wide"
   note = "Tech/Gen/Extra 10m calling"
 
+  [[bands.calling]]
+  label = "10m N"
+  dial_hz = 28105000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 28.110 wide & 28.120 PSK31/ACDS)"
+
 [[bands]]
 band = "6m"
 edges_hz = [50000000, 54000000]
@@ -579,3 +627,9 @@ power_note = "1500 W PEP (Tech/General/Extra)"
   dial_hz = 50330000
   mode = "wide"
   note = "US 6m digital calling (clear of FT8/FT4)"
+
+  [[bands.calling]]
+  label = "6m N"
+  dial_hz = 50335000
+  mode = "narrow"
+  note = "500 Hz + OHFD (clear of 50.330 wide & FT8/FT4)"

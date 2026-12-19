@@ -743,8 +743,8 @@ fn render_queue_and_logs(
         .into_iter()
         .take(6)
         .map(|(_, c)| {
-            let tag = if c.mode.is_narrow() { "N" } else { "" };
-            format!("{}={:.3}{tag}", c.label, c.dial_hz as f64 / 1e6)
+            let short = ohf_app::calling_preset_short_label(&c.label, c.mode);
+            format!("{short}={:.3}", c.dial_hz as f64 / 1e6)
         })
         .collect::<Vec<_>>()
         .join(" ");

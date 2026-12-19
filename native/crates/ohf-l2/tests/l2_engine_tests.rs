@@ -2260,18 +2260,21 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
                     preset.dial_hz,
                     preset.mode
                 );
-                // No HF (160m..10m) attended calling preset may land in an unattended ACDS segment: in UK RSGB
+                // No HF (160m..10m) attended wide calling preset may land in an unattended ACDS
+                // segment (2.5 kHz wide would cover multiple 500 Hz automated channels): in UK RSGB
                 // 2026 any segment with an unattended rule; in US FCC the § 97.221(b) wide ACDS subbands
                 // (its `narrow_interrogation` rule covers whole data segments, so only `wide` marks ACDS).
+                // Attended 500 Hz Narrow+OHFD presets legally share those segments (e.g. 30m 10.1450,
+                // 17m 18.1062, 12m 24.9260, 80m 3.5850) to stay clear of FT8/JS8/WSPR/VARA/IBP/Wide.
                 // R1/R2/R3 and unrestricted mark broad segments, so they are checked by explicit presets instead.
                 let acds = |rule: ohf_proto::UnattendedRule| match pid {
                     "uk-rsgb" => rule != ohf_proto::UnattendedRule::None,
                     "us-fcc" => rule == ohf_proto::UnattendedRule::Wide,
                     _ => false,
                 };
-                if !matches!(band.band.as_str(), "6m" | "4m") {
+                if !matches!(band.band.as_str(), "6m" | "4m") && !preset.mode.is_narrow() {
                     let center = preset.dial_hz + 1500;
-                    let half = if preset.mode.is_narrow() { 250 } else { 1250 };
+                    let half = 1250;
                     let lo = center - half;
                     let hi = center + half;
                     for seg in &band.segments {
