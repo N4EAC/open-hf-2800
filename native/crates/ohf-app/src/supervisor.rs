@@ -862,6 +862,7 @@ pub struct SupervisedDaemon {
     // Kept open for the lifetime of the GUI — closing this triggers the daemon's dead-man switch!
     stdin_guard: Option<ChildStdin>,
     win_job: Option<WinJobGuard>,
+    stopped: bool,
     pub ready: ReadyHandshake,
 }
 
@@ -1044,11 +1045,16 @@ impl SupervisedDaemon {
             child,
             stdin_guard,
             win_job,
+            stopped: false,
             ready,
         })
     }
 
     pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         // Closing stdin signals `--supervised` daemon to unkey and exit cleanly.
         self.stdin_guard.take();
         let deadline = Instant::now() + Duration::from_secs(4);
