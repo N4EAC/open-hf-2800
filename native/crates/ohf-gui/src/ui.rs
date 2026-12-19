@@ -457,7 +457,13 @@ impl OhfGuiApp {
                 let cat_live = top_cat.as_ref().and_then(|c| c.live) == Some(true);
                 let calibrating_tx = link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false);
                 if let Some((text, color)) = cat_problem(top_cat.as_ref()) {
-                    ui.label(RichText::new(text).strong().size(12.5).color(color))
+                    let is_down = top_cat.as_ref().and_then(|c| c.live) == Some(false);
+                    let pill_bg = if is_down {
+                        Color32::from_rgb(135, 28, 28)
+                    } else {
+                        Color32::from_rgb(118, 68, 16)
+                    };
+                    pill(ui, &text, pill_bg, color)
                         .on_hover_text(cat_problem_help(top_cat.as_ref()));
                 } else if let Some(f) = link_status.as_ref().and_then(|s| s.dial_freq_hz) {
                     ui.label(

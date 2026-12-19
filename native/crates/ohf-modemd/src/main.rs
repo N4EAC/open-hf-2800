@@ -1424,11 +1424,19 @@ fn main() -> ExitCode {
         ) {
             Ok(t) => Some(t),
             Err(e) => {
-                eprintln!("[ohf-modemd] Failed to bind Winlink TNC shim: {e}");
-                if let Some(m) = managed_rigctld {
-                    m.stop();
+                eprintln!(
+                    "[ohf-modemd] WARNING: Could not bind Winlink TNC shim on {}:{}/{} ({e}); continuing with Winlink TNC disabled.",
+                    cli.host, cli.tnc_ctrl_port, cli.tnc_data_port
+                );
+                if let Some(ref l) = logger {
+                    let mut m = JsonMap::new();
+                    m.insert("host".into(), json!(cli.host));
+                    m.insert("ctrl_port".into(), json!(cli.tnc_ctrl_port));
+                    m.insert("data_port".into(), json!(cli.tnc_data_port));
+                    m.insert("error".into(), json!(e.to_string()));
+                    l.log_event("winlink_bind_failed", m);
                 }
-                return ExitCode::FAILURE;
+                None
             }
         }
     } else {

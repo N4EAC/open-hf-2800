@@ -1966,4 +1966,107 @@ winlink_enabled = true
         assert!(st.transfers[0].done && st.transfers[0].error.is_some());
         assert!(!st.transfers[1].done);
     }
+
+    #[test]
+    fn cat_live_transitions_surface_offline_and_reconnect_alerts() {
+        use ohf_proto::{LinkStatus, ServerEvent};
+
+        let base_json = serde_json::json!({
+            "callsign": "K5PO",
+            "state": "IDLE",
+            "peer": null,
+            "session_id": 0,
+            "last_disconnect_reason": null,
+            "tx_gear": "G2",
+            "tx_bps": 1800,
+            "narrow_only": false,
+            "narrow_locked": false,
+            "unattended": false,
+            "regulatory_blocks": 0,
+            "channel_busy": false,
+            "ignore_busy": false,
+            "session_carrier_hz": 1500.0,
+            "narrow_slots_hz": [],
+            "monitor_dgrams": false,
+            "dial_freq_hz": 14_145_000.0,
+            "cat_live": true,
+            "rx_snr_db": null,
+            "rx_evm_db": null,
+            "tx_check": { "state": "untested", "reports": 0, "best_evm_db": null },
+            "rx_cfo_hz": 0.0,
+            "hum_freq_hz": 0.0,
+            "delay_spread_ms": 0.0,
+            "doppler_coherence": 1.0,
+            "tx_queue_bytes": 0,
+            "pending_dgrams": 0,
+            "pending_beacons": 0,
+            "heard_count": 0,
+            "in_flight_seq": null,
+            "in_flight_rv": null,
+            "frames_tx": 0,
+            "frames_rx": 0,
+            "harq_repairs_tx": 0,
+            "harq_repairs_rx": 0,
+            "bytes_tx_app": 0,
+            "bytes_rx_app": 0,
+            "bytes_tx_wire": 0
+        });
+        let base: LinkStatus = serde_json::from_value(base_json).unwrap();
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base.clone())));
+        assert!(st.last_notice.is_none());
+        assert!(st.chat.is_empty());
+
+        // CAT drops offline -> clear notice + CAT system chat alert
+        let mut cat_down = base.clone();
+        cat_down.cat_live = Some(false);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(cat_down.clone())));
+        assert!(
+            st.last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("CAT offline")),
+            "expected CAT offline notice, got {:?}",
+            st.last_notice
+        );
+        assert_eq!(
+            st.chat.iter().filter(|m| m.from == "CAT" && m.is_system).count(),
+            1,
+            "expected one CAT offline chat alert"
+        );
+
+        // Repeated offline poll does not duplicate the CAT chat alert
+        st.apply_event(ServerEvent::LinkStatus(Box::new(cat_down.clone())));
+        assert_eq!(
+            st.chat.iter().filter(|m| m.from == "CAT" && m.is_system).count(),
+            1,
+            "repeated CAT offline status must not spam duplicate chat alerts"
+        );
+
+        // CAT recovers -> clear reconnect notice + CAT system chat alert
+        st.apply_event(ServerEvent::LinkStatus(Box::new(base)));
+        assert_eq!(st.last_notice.as_deref(), Some("CAT reconnected."));
+        assert!(
+            st.chat
+                .back()
+                .is_some_and(|m| m.from == "CAT" && m.is_system && m.text == "CAT reconnected."),
+            "expected CAT reconnected chat alert, got {:?}",
+            st.chat.back().map(|m| (&m.from, &m.text))
+        );
+
+        // Starting directly with CAT offline sets the notice without spamming a chat drop alert
+        let mut st_cold = AppState::new(ClientConfig::default(), None);
+        st_cold.apply_event(ServerEvent::LinkStatus(Box::new(cat_down)));
+        assert!(
+            st_cold
+                .last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("CAT offline")),
+            "expected CAT offline notice on initial offline status"
+        );
+        assert!(
+            st_cold.chat.is_empty(),
+            "initial offline status should not push a disconnect chat line"
+        );
+    }
 }

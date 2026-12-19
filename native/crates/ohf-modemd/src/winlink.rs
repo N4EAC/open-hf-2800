@@ -151,6 +151,34 @@ pub fn parse_cqframe_payload(payload: &[u8]) -> Option<(String, u16)> {
     parse_cqframe_args(&parts, 500)
 }
 
+/// Default retry window when binding Winlink TCP ports hits `AddrInUse` (e.g. a restarting daemon
+/// releasing `:8300` / `:8301`).
+const WINLINK_BIND_RETRY_TIMEOUT: Duration = Duration::from_millis(1500);
+const WINLINK_BIND_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+fn bind_tcp_with_retry(
+    host: &str,
+    port: u16,
+    retry_timeout: Duration,
+    retry_interval: Duration,
+) -> std::io::Result<TcpListener> {
+    let deadline = Instant::now() + retry_timeout;
+    loop {
+        match TcpListener::bind((host, port)) {
+            Ok(srv) => return Ok(srv),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && !retry_timeout.is_zero()
+                    && Instant::now() < deadline =>
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(retry_interval.min(rem));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct WinlinkTncShim {
     bound_ctrl_port: u16,
     bound_data_port: u16,
@@ -179,15 +207,36 @@ impl WinlinkTncShim {
         data_port: u16,
         vara_version: Option<&str>,
     ) -> std::io::Result<Self> {
-        engine.add_capability("winlink");
+        Self::start_with_version_and_retry(
+            engine,
+            host,
+            ctrl_port,
+            data_port,
+            vara_version,
+            WINLINK_BIND_RETRY_TIMEOUT,
+        )
+    }
 
-        let ctrl_srv = TcpListener::bind((host, ctrl_port))?;
+    pub fn start_with_version_and_retry(
+        engine: Arc<OpenHFLinkEngine>,
+        host: &str,
+        ctrl_port: u16,
+        data_port: u16,
+        vara_version: Option<&str>,
+        retry_timeout: Duration,
+    ) -> std::io::Result<Self> {
+        let ctrl_srv =
+            bind_tcp_with_retry(host, ctrl_port, retry_timeout, WINLINK_BIND_RETRY_INTERVAL)?;
         let bound_ctrl_port = ctrl_srv.local_addr()?.port();
         ctrl_srv.set_nonblocking(true)?;
 
-        let data_srv = TcpListener::bind((host, data_port))?;
+        let data_srv =
+            bind_tcp_with_retry(host, data_port, retry_timeout, WINLINK_BIND_RETRY_INTERVAL)?;
         let bound_data_port = data_srv.local_addr()?.port();
         data_srv.set_nonblocking(true)?;
+
+        // Advertise Winlink capability only once both TCP listeners are bound cleanly.
+        engine.add_capability("winlink");
 
         let running = Arc::new(AtomicBool::new(true));
         let state = Arc::new(Mutex::new(WinlinkState {
@@ -1731,5 +1780,53 @@ mod tests {
         tnc_b.stop();
         eng_a.stop();
         eng_b.stop();
+    }
+
+    #[test]
+    fn winlink_bind_retries_transient_addr_in_use_and_degrades_cleanly_on_persistent_conflict() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S-1");
+        let eng = Arc::new(
+            OpenHFLinkEngine::new(EngineConfig::new("NT7S-1"), rig, None, None).unwrap(),
+        );
+
+        // 1. Persistent AddrInUse on an ephemeral port returns Err without advertising "winlink".
+        let blocker = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral blocker");
+        let busy_port = blocker.local_addr().unwrap().port();
+        let err = WinlinkTncShim::start_with_version_and_retry(
+            Arc::clone(&eng),
+            "127.0.0.1",
+            busy_port,
+            0,
+            None,
+            Duration::from_millis(120),
+        )
+        .err()
+        .expect("persistent AddrInUse must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            !eng.get_status().capabilities.iter().any(|c| c == "winlink"),
+            "failed Winlink bind must not advertise winlink capability"
+        );
+
+        // 2. Transient AddrInUse that clears within the retry window succeeds.
+        let dropper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(blocker);
+        });
+        let shim = WinlinkTncShim::start_with_version_and_retry(
+            Arc::clone(&eng),
+            "127.0.0.1",
+            busy_port,
+            0,
+            None,
+            Duration::from_millis(1000),
+        )
+        .expect("transient AddrInUse should succeed once previous listener releases");
+        dropper.join().unwrap();
+        assert_eq!(shim.bound_ctrl_port(), busy_port);
+        assert!(eng.get_status().capabilities.iter().any(|c| c == "winlink"));
+        shim.stop();
+        eng.stop();
     }
 }
