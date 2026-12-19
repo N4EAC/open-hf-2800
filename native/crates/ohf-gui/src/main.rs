@@ -138,6 +138,130 @@ fn parse_cli_args() -> CliArgs {
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/open-hf-2800-256.png");
 
+/// Build the per-profile named mutex identifier for the single-instance guard.
+#[cfg(any(windows, test))]
+fn single_instance_mutex_name(profile: Option<&str>) -> String {
+    let suffix = match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "default".to_owned(),
+        Some(p) => {
+            let clean: String = p
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("profile-{clean}")
+        }
+    };
+    format!("Local\\open-hf-2800-gui-{suffix}")
+}
+
+#[cfg(windows)]
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Process-lifetime single-instance guard (`CreateMutexW` on Windows, no-op stub elsewhere).
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire_named(mutex_name: &str) -> Option<Self> {
+        use std::ffi::c_void;
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+
+        extern "system" {
+            fn CreateMutexW(
+                attrs: *const c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn GetLastError() -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let wide = to_wide_nul(mutex_name);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                // Unexpected OS error: do not block the user from launching.
+                return Some(Self {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+
+    fn acquire(profile: Option<&str>) -> Option<Self> {
+        Self::acquire_named(&single_instance_mutex_name(profile))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        extern "system" {
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_window(title: &str) -> bool {
+    use std::ffi::c_void;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    let wide = to_wide_nul(title);
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+impl SingleInstanceGuard {
+    fn acquire(_profile: Option<&str>) -> Option<Self> {
+        Some(Self)
+    }
+}
+
 fn load_app_icon() -> Option<egui::IconData> {
     match eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         Ok(icon) => Some(icon),
@@ -153,6 +277,31 @@ fn main() -> eframe::Result<()> {
     let title = match &cli.profile {
         Some(p) => format!("open-hf-2800 [{p}] — HF Digital Transceiver Client"),
         None => "open-hf-2800 — HF Digital Transceiver Client".to_owned(),
+    };
+
+    let _single_instance = if cli.capture_docs.is_none() {
+        match SingleInstanceGuard::acquire(cli.profile.as_deref()) {
+            Some(guard) => Some(guard),
+            None => {
+                eprintln!("[ohf-gui] Another open-hf-2800 instance is already running for this profile.");
+                #[cfg(windows)]
+                {
+                    let focused = focus_existing_window(&title);
+                    if !focused && std::env::var_os("CI").is_none() {
+                        rfd::MessageDialog::new()
+                            .set_level(rfd::MessageLevel::Info)
+                            .set_title("open-hf-2800 is already running")
+                            .set_description(
+                                "Another open-hf-2800 window is already open for this profile.\n\nSwitch to the existing window, or launch with --profile <name> to run a separate transceiver profile.",
+                            )
+                            .show();
+                    }
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
     };
 
     let mut wgpu_setup = WgpuSetupCreateNew {
@@ -309,5 +458,42 @@ mod icon_tests {
         assert!(dgpu_dx12 < igpu_dx12, "Discrete GPU should outrank integrated GPU");
         assert!(igpu_gl < cpu_warp, "Hardware OpenGL (e.g. Iris 6100, #52) must outrank CPU WARP");
         assert!(cpu_warp < cpu_gl, "Software fallback should prefer DX12 WARP over software GL");
+    }
+
+    #[test]
+    fn single_instance_mutex_name_isolates_profiles_and_sanitizes() {
+        assert_eq!(
+            single_instance_mutex_name(None),
+            "Local\\open-hf-2800-gui-default"
+        );
+        assert_eq!(
+            single_instance_mutex_name(Some("  ")),
+            "Local\\open-hf-2800-gui-default"
+        );
+        assert_eq!(
+            single_instance_mutex_name(Some("Flex-6400 / Slice B")),
+            "Local\\open-hf-2800-gui-profile-flex-6400___slice_b"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_instance_guard_blocks_duplicate_until_dropped() {
+        let name = format!(
+            "Local\\open-hf-2800-test-mutex-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let first = SingleInstanceGuard::acquire_named(&name).expect("first acquire succeeds");
+        assert!(
+            SingleInstanceGuard::acquire_named(&name).is_none(),
+            "second concurrent acquire must detect ERROR_ALREADY_EXISTS"
+        );
+        drop(first);
+        let third = SingleInstanceGuard::acquire_named(&name).expect("re-acquire after drop succeeds");
+        drop(third);
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -44,6 +45,155 @@ fn configure_child_command(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn configure_child_command(_cmd: &mut Command) {}
+
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing, crashing, or
+/// force-killing `ohf-gui` always terminates the supervised `ohf-modemd` and its child `rigctld`.
+#[cfg(windows)]
+struct WinJobGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WinJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobGuard {}
+
+#[cfg(windows)]
+impl WinJobGuard {
+    fn create_kill_on_close() -> Option<Self> {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        struct BasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct ExtendedLimitInfo {
+            basic_limit_information: BasicLimitInfo,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *const c_void,
+                len: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: ExtendedLimitInfo = zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const ExtendedLimitInfo).cast::<c_void>(),
+                size_of::<ExtendedLimitInfo>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn assign_child(&self, child: &Child) {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        extern "system" {
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        unsafe {
+            let _ = AssignProcessToJobObject(self.handle, child.as_raw_handle().cast::<c_void>());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        extern "system" {
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct WinJobGuard;
+
+#[cfg(not(windows))]
+impl WinJobGuard {
+    fn create_kill_on_close() -> Option<Self> {
+        None
+    }
+
+    fn assign_child(&self, _child: &Child) {}
+}
+
+/// Wait (up to `timeout`) until all non-zero local TCP ports previously owned by a stopped daemon
+/// are released and bindable on `127.0.0.1` before respawning a fresh daemon.
+pub(crate) fn wait_for_ports_released(ports: &[u16], timeout: Duration) -> bool {
+    let active: Vec<u16> = ports.iter().copied().filter(|&p| p != 0).collect();
+    if active.is_empty() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let all_free = active
+            .iter()
+            .all(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
+        if all_free {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
 
 fn find_in_path_var(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
@@ -703,11 +853,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     args
 }
 
-/// Manages a supervised child daemon process. Dropping closes `stdin` so the daemon unkeys & exits.
+/// Manages a supervised child daemon process. Dropping closes `stdin` so the daemon unkeys & exits,
+/// and on Windows closes the kill-on-close Job Object handle so crashes/force-kills leave no orphans.
 pub struct SupervisedDaemon {
     child: Child,
     // Kept open for the lifetime of the GUI — closing this triggers the daemon's dead-man switch!
     stdin_guard: Option<ChildStdin>,
+    win_job: Option<WinJobGuard>,
     pub ready: ReadyHandshake,
 }
 
@@ -751,7 +903,11 @@ impl SupervisedDaemon {
             .stderr(Stdio::piped());
         configure_child_command(&mut cmd);
 
+        let win_job = WinJobGuard::create_kill_on_close();
         let mut child = cmd.spawn()?;
+        if let Some(ref job) = win_job {
+            job.assign_child(&child);
+        }
         let stdin_guard = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -885,6 +1041,7 @@ impl SupervisedDaemon {
         Ok(Self {
             child,
             stdin_guard,
+            win_job,
             ready,
         })
     }
@@ -893,14 +1050,36 @@ impl SupervisedDaemon {
         // Closing stdin signals `--supervised` daemon to unkey and exit cleanly.
         self.stdin_guard.take();
         let deadline = Instant::now() + Duration::from_secs(4);
+        let mut exited = false;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
-                return;
+                exited = true;
+                break;
             }
             thread::sleep(Duration::from_millis(40));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !exited {
+            let _ = self.child.kill();
+            // Closing the Windows Job Object guarantees any child tree (e.g. managed rigctld) exits.
+            self.win_job.take();
+            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < kill_deadline {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        } else {
+            self.win_job.take();
+        }
+        let mut owned_ports = vec![self.ready.api_port, self.ready.telemetry_port];
+        if let Some(p) = self.ready.winlink_ctrl_port {
+            owned_ports.push(p);
+        }
+        if let Some(p) = self.ready.winlink_data_port {
+            owned_ports.push(p);
+        }
+        let _ = wait_for_ports_released(&owned_ports, Duration::from_secs(2));
     }
 }
 
@@ -1345,4 +1524,20 @@ mod tests {
         assert!(!on.iter().any(|a| a.contains("passcode")));
     }
 
+    #[test]
+    fn wait_for_ports_released_blocks_until_listener_closes() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        // While still bound, a tiny timeout must report false (port still held).
+        assert!(!wait_for_ports_released(&[port], Duration::from_millis(60)));
+        let dropper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(listener);
+        });
+        assert!(
+            wait_for_ports_released(&[port, 0], Duration::from_secs(2)),
+            "port should be detected as released once the previous listener drops"
+        );
+        dropper.join().unwrap();
+    }
 }

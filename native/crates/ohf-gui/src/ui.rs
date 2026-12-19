@@ -379,6 +379,7 @@ impl OhfGuiApp {
                 }
                 pill(ui, call, Color32::from_rgb(35, 50, 72), Color32::WHITE);
 
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 match &conn_state {
                     ConnectionState::Connected {
                         api_port,
@@ -397,7 +398,12 @@ impl OhfGuiApp {
                             Color32::from_rgb(20, 72, 46),
                             Color32::from_rgb(130, 250, 175),
                         );
-                        if ui.small_button("Stop").clicked() {
+                        let stop_lbl = if lifecycle_busy { "Stopping..." } else { "Stop" };
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new(stop_lbl).small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.stop_or_disconnect());
                         }
@@ -413,11 +419,15 @@ impl OhfGuiApp {
                     ConnectionState::Disconnected => {
                         pill(
                             ui,
-                            "OFFLINE",
+                            if lifecycle_busy { "BUSY..." } else { "OFFLINE" },
                             Color32::from_rgb(60, 40, 40),
                             Color32::from_rgb(230, 160, 160),
                         );
-                        if ui.small_button("Start / Connect").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Start / Connect").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -430,7 +440,11 @@ impl OhfGuiApp {
                             Color32::from_rgb(255, 200, 200),
                         )
                         .on_hover_text(msg);
-                        if ui.small_button("Retry").clicked() {
+                        if ui
+                            .add_enabled(!lifecycle_busy, egui::Button::new("Retry").small())
+                            .on_disabled_hover_text("Daemon start/stop transition is already in progress.")
+                            .clicked()
+                        {
                             let c = Arc::clone(&self.ctrl);
                             std::thread::spawn(move || c.start_or_connect());
                         }
@@ -4000,13 +4014,26 @@ impl OhfGuiApp {
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
             ui.horizontal(|ui| {
+                let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 let setup_valid = self.tx_expire_err.is_none()
                     && self.default_talkgroups_err.is_none()
                     && self.qsy_auto_bands_err.is_none()
                     && self.aprs_port_err.is_none();
+                let start_label = if lifecycle_busy {
+                    "Starting / Stopping Modem..."
+                } else {
+                    "Save & Start / Restart Modem"
+                };
                 if ui
-                    .add_enabled(setup_valid, egui::Button::new(RichText::new("Save & Start / Restart Modem").strong().size(13.0)))
-                    .on_disabled_hover_text("Fix highlighted validation errors in Setup before saving.")
+                    .add_enabled(
+                        setup_valid && !lifecycle_busy,
+                        egui::Button::new(RichText::new(start_label).strong().size(13.0)),
+                    )
+                    .on_disabled_hover_text(if lifecycle_busy {
+                        "Modem start/stop transition is already in progress."
+                    } else {
+                        "Fix highlighted validation errors in Setup before saving."
+                    })
                     .clicked()
                 {
                     {

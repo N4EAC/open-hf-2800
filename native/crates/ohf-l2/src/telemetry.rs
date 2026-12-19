@@ -5,10 +5,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use chrono::Utc;
 use serde_json::{Map, Value};
+
+static SESSION_LOG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn utc_now_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
@@ -86,7 +89,9 @@ impl FieldTrialLogger {
                 }
             })
             .collect();
-        let log_path = log_dir.join(format!("ohf_session_{safe_cs}_{stamp}.jsonl"));
+        let pid = std::process::id();
+        let seq = SESSION_LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let log_path = log_dir.join(format!("ohf_session_{safe_cs}_{stamp}_p{pid}_{seq}.jsonl"));
         let wav_dir = log_dir.join("failed_bursts");
         if save_failed_wavs {
             fs::create_dir_all(&wav_dir)?;
@@ -178,5 +183,33 @@ impl FieldTrialLogger {
                 let _ = fp.flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_same_second_loggers_produce_distinct_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_telemetry_unique_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let l1 = FieldTrialLogger::new(&dir, "K5PO", false, 0).expect("logger 1");
+        let l2 = FieldTrialLogger::new(&dir, "K5PO", false, 0).expect("logger 2");
+        assert_ne!(
+            l1.log_path, l2.log_path,
+            "same-second loggers must never share one session file"
+        );
+        let n1 = l1.log_path.file_name().unwrap().to_string_lossy();
+        let n2 = l2.log_path.file_name().unwrap().to_string_lossy();
+        let pid_tag = format!("_p{}_", std::process::id());
+        assert!(n1.contains(&pid_tag), "filename must include PID: {n1}");
+        assert!(n2.contains(&pid_tag), "filename must include PID: {n2}");
+        l1.close();
+        l2.close();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

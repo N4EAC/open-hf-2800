@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -538,6 +538,8 @@ pub struct AppState {
     pub profile_name: Option<String>,
     pub config: ClientConfig,
     pub conn_state: ConnectionState,
+    /// True while a daemon start/connect or stop/disconnect transition is actively running.
+    pub lifecycle_busy: bool,
     pub link_status: Option<LinkStatus>,
     pub waterfall: WaterfallStore,
     pub chat: VecDeque<ChatMessage>,
@@ -634,6 +636,7 @@ impl AppState {
             profile_name,
             config,
             conn_state: ConnectionState::Disconnected,
+            lifecycle_busy: false,
             link_status: None,
             waterfall: WaterfallStore::default(),
             chat: VecDeque::with_capacity(MAX_CHAT_HISTORY),
@@ -1986,17 +1989,46 @@ pub fn pack_file_stream_payload(path: &Path) -> Result<(Vec<u8>, String, String,
     Ok((out, name, digest, size))
 }
 
+/// RAII guard resetting an `AtomicBool` to `false` on drop (even across panics).
+struct AtomicBoolResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicBoolResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard maintaining `lifecycle_busy` on both `AppController` and `AppState`.
+struct LifecycleBusyGuard<'a> {
+    ctrl: &'a AppController,
+}
+
+impl Drop for LifecycleBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.ctrl.lifecycle_busy.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.ctrl.state.lock() {
+            st.lifecycle_busy = false;
+        }
+        (self.ctrl.wake_ui)();
+    }
+}
+
 /// Thread-safe application controller usable identically from `ohf-gui` (`egui`) and `ohf-tui` (`ratatui`).
 pub struct AppController {
     pub state: Arc<Mutex<AppState>>,
     pub daemon_logs: Arc<Mutex<VecDeque<String>>>,
+    /// Serializes `start_or_connect` and `stop_or_disconnect` so concurrent calls can never race
+    /// or spawn competing `ohf-modemd` instances.
+    lifecycle_mu: Mutex<()>,
+    lifecycle_starting: AtomicBool,
+    lifecycle_busy: AtomicBool,
     supervisor: Mutex<Option<SupervisedDaemon>>,
     conn: Mutex<Option<Arc<OhfConnection>>>,
     auto_cq_gen: Arc<AtomicU64>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
     /// Whether an applied update restarts this program automatically (true for `ohf-gui`).
     /// Terminal frontends turn it off: a detached helper can't hand the user's terminal back.
-    update_relaunch: std::sync::atomic::AtomicBool,
+    update_relaunch: AtomicBool,
 }
 
 impl AppController {
@@ -2012,16 +2044,62 @@ impl AppController {
         Self {
             state: Arc::new(Mutex::new(AppState::new(config, profile_name))),
             daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
+            lifecycle_mu: Mutex::new(()),
+            lifecycle_starting: AtomicBool::new(false),
+            lifecycle_busy: AtomicBool::new(false),
             supervisor: Mutex::new(None),
             conn: Mutex::new(None),
             auto_cq_gen: Arc::new(AtomicU64::new(0)),
-            update_relaunch: std::sync::atomic::AtomicBool::new(true),
+            update_relaunch: AtomicBool::new(true),
             wake_ui,
         }
     }
 
+    /// True while a daemon start/connect or stop/disconnect transition is actively in progress.
+    pub fn is_lifecycle_busy(&self) -> bool {
+        self.lifecycle_busy.load(Ordering::SeqCst)
+    }
+
+    fn enter_lifecycle_busy(&self) -> LifecycleBusyGuard<'_> {
+        self.lifecycle_busy.store(true, Ordering::SeqCst);
+        if let Ok(mut st) = self.state.lock() {
+            st.lifecycle_busy = true;
+        }
+        (self.wake_ui)();
+        LifecycleBusyGuard { ctrl: self }
+    }
+
     pub fn start_or_connect(&self) {
-        self.stop_or_disconnect();
+        self.start_or_connect_with_spawner(|cfg, logs, wake| {
+            let sup = SupervisedDaemon::spawn(&cfg, logs, wake)?;
+            let api_p = sup.ready.api_port;
+            let tel_p = sup.ready.telemetry_port;
+            Ok((Some(sup), "127.0.0.1".to_owned(), api_p, tel_p))
+        });
+    }
+
+    fn start_or_connect_with_spawner<F>(&self, spawn_fn: F)
+    where
+        F: FnOnce(
+            ClientConfig,
+            Arc<Mutex<VecDeque<String>>>,
+            Arc<dyn Fn() + Send + Sync>,
+        ) -> Result<(Option<SupervisedDaemon>, String, u16, u16), crate::supervisor::SupervisorError>,
+    {
+        // Coalesce concurrent start/connect requests so double-clicks or auto-start + button
+        // clicks can never queue a second redundant restart or spawn two daemons.
+        if self
+            .lifecycle_starting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let _start_guard = AtomicBoolResetGuard(&self.lifecycle_starting);
+        let _lifecycle_lock = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _busy_guard = self.enter_lifecycle_busy();
+
+        self.stop_or_disconnect_locked();
         let cfg = {
             let mut st = self.state.lock().unwrap();
             st.conn_state = ConnectionState::Connecting;
@@ -2033,16 +2111,14 @@ impl AppController {
         let (host, api_port, tel_port, managed) = match cfg.daemon_mode {
             DaemonMode::ManagedLocal => {
                 let cfg = self.migrate_legacy_audio_before_launch(cfg.clone());
-                match SupervisedDaemon::spawn(
-                    &cfg,
+                match spawn_fn(
+                    cfg,
                     Arc::clone(&self.daemon_logs),
                     Arc::clone(&self.wake_ui),
                 ) {
-                    Ok(sup) => {
-                        let api_p = sup.ready.api_port;
-                        let tel_p = sup.ready.telemetry_port;
-                        *self.supervisor.lock().unwrap() = Some(sup);
-                        ("127.0.0.1".to_owned(), api_p, tel_p, true)
+                    Ok((sup_opt, host, api_p, tel_p)) => {
+                        *self.supervisor.lock().unwrap() = sup_opt;
+                        (host, api_p, tel_p, true)
                     }
                     Err(e) => {
                         let mut st = self.state.lock().unwrap();
@@ -2212,13 +2288,21 @@ impl AppController {
     /// so it logs its shutdown event and closes the session log, instead of relying on `Drop`, which does not
     /// run while other threads still hold the controller. A remote daemon is left running.
     pub fn shutdown_managed_daemon_on_exit(&self) {
+        let _lifecycle_lock = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
         let managed = self.supervisor.lock().map(|s| s.is_some()).unwrap_or(false);
         if managed {
-            self.stop_or_disconnect();
+            let _busy_guard = self.enter_lifecycle_busy();
+            self.stop_or_disconnect_locked();
         }
     }
 
     pub fn stop_or_disconnect(&self) {
+        let _lifecycle_lock = self.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _busy_guard = self.enter_lifecycle_busy();
+        self.stop_or_disconnect_locked();
+    }
+
+    fn stop_or_disconnect_locked(&self) {
         self.stop_auto_cq("Modem disconnected");
         let is_cal = self
             .state
@@ -5229,5 +5313,88 @@ mod rapid_qso_gear_tests {
             assert_eq!(rapid_qso_gear(false, slot, "G2"), "N1", "slot {slot} Hz must use N1");
             assert_eq!(rapid_qso_gear(true, slot, "G4"), "N1");
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_start_or_connect_spawns_only_one_daemon() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral test port");
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let srv_thread = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = ClientConfig {
+            daemon_mode: DaemonMode::ManagedLocal,
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let busy_observed = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&ctrl);
+            let sp = Arc::clone(&spawns);
+            let bo = Arc::clone(&busy_observed);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                c.start_or_connect_with_spawner(|_cfg, _logs, _wake| {
+                    sp.fetch_add(1, Ordering::SeqCst);
+                    if c.is_lifecycle_busy() {
+                        bo.store(true, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                    Ok((None, "127.0.0.1".to_owned(), port, 0))
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "concurrent start_or_connect calls must spawn only one daemon"
+        );
+        assert!(
+            busy_observed.load(Ordering::SeqCst),
+            "lifecycle_busy must be true while starting"
+        );
+        assert!(
+            !ctrl.is_lifecycle_busy(),
+            "lifecycle_busy must clear after start completes"
+        );
+        assert!(
+            !ctrl.state.lock().unwrap().lifecycle_busy,
+            "AppState::lifecycle_busy must clear after start completes"
+        );
+
+        ctrl.stop_or_disconnect();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
     }
 }
