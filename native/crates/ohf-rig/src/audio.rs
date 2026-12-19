@@ -1398,6 +1398,8 @@ pub struct SoundcardRigBackend {
     raw_rx_depth: Arc<AtomicUsize>,
     rx_health: Arc<RxHealthState>,
     levels: Arc<Mutex<(VecDeque<f64>, VecDeque<f64>)>>,
+    clip_probe_active: Arc<AtomicBool>,
+    clip_probe_buf: Arc<Mutex<Vec<f64>>>,
     on_audio_tap: Arc<Mutex<Option<AudioTapFn>>>,
     on_audio_warning: Arc<Mutex<Option<AudioWarningFn>>>,
 
@@ -1463,6 +1465,8 @@ impl SoundcardRigBackend {
         let raw_rx_depth = Arc::new(AtomicUsize::new(0));
         let rx_health = Arc::new(RxHealthState::new());
         let levels = Arc::new(Mutex::new((VecDeque::new(), VecDeque::new())));
+        let clip_probe_active = Arc::new(AtomicBool::new(false));
+        let clip_probe_buf = Arc::new(Mutex::new(Vec::new()));
         let on_audio_tap: Arc<Mutex<Option<AudioTapFn>>> = Arc::new(Mutex::new(None));
         let on_audio_warning: Arc<Mutex<Option<AudioWarningFn>>> = Arc::new(Mutex::new(None));
 
@@ -1480,6 +1484,8 @@ impl SoundcardRigBackend {
         let depth_c = Arc::clone(&raw_rx_depth);
         let health_c = Arc::clone(&rx_health);
         let levels_c = Arc::clone(&levels);
+        let clip_act_c = Arc::clone(&clip_probe_active);
+        let clip_buf_c = Arc::clone(&clip_probe_buf);
         let tap_c = Arc::clone(&on_audio_tap);
 
         let make_callback_handler = move |in_sr: u32| -> RxSampleHandler {
@@ -1489,6 +1495,8 @@ impl SoundcardRigBackend {
             let depth_h = Arc::clone(&depth_c);
             let health_h = Arc::clone(&health_c);
             let levels_h = Arc::clone(&levels_c);
+            let clip_act_h = Arc::clone(&clip_act_c);
+            let clip_buf_h = Arc::clone(&clip_buf_c);
             let tap_h = Arc::clone(&tap_c);
             let mut accum: Vec<f64> = Vec::with_capacity(RX_BLOCK_SAMPLES * 2);
             let mut resampler = if in_sr != AUDIO_FS_HZ {
@@ -1501,6 +1509,14 @@ impl SoundcardRigBackend {
                 if closed_h.load(Ordering::Relaxed) || tx_act_h.load(Ordering::Relaxed) {
                     accum.clear();
                     return;
+                }
+                // Rail-clip probe reads the device's raw samples: the resampler's band limiting rings
+                // around flat tops and hides upstream clipping (PR #92 review).
+                if clip_act_h.load(Ordering::Acquire) {
+                    let mut buf = clip_buf_h.lock().unwrap();
+                    if buf.len() < (in_sr as usize) * 2 {
+                        buf.extend_from_slice(mono_samples);
+                    }
                 }
                 if let Some(ref mut rs) = resampler {
                     let converted = rs.process(mono_samples);
@@ -1863,6 +1879,8 @@ impl SoundcardRigBackend {
             raw_rx_depth,
             rx_health,
             levels,
+            clip_probe_active,
+            clip_probe_buf,
             on_audio_tap,
             on_audio_warning,
             in_stream_thread: Mutex::new(Some(in_stream_thread)),
@@ -2500,6 +2518,31 @@ impl L2RigBackend for SoundcardRigBackend {
             .fold(0.0_f64, |acc, v| acc.max(v));
         let rm = lv.1.iter().sum::<f64>() / (lv.1.len() as f64);
         Some((pk, rm))
+    }
+
+    fn probe_rx_audio(&self, duration: Duration) -> Option<ohf_l2::RxAudioProbe> {
+        {
+            let mut buf = self.clip_probe_buf.lock().unwrap();
+            buf.clear();
+        }
+        self.clip_probe_active.store(true, Ordering::SeqCst);
+        let level = self.probe_rx_level(duration);
+        self.clip_probe_active.store(false, Ordering::SeqCst);
+        let samples = {
+            let mut buf = self.clip_probe_buf.lock().unwrap();
+            std::mem::take(&mut *buf)
+        };
+        let (peak, rms) = level?;
+        let rail_clip = if samples.len() >= 256 {
+            Some(crate::rail_clip::detect_upstream_rail_clipping(&samples))
+        } else {
+            None
+        };
+        Some(ohf_l2::RxAudioProbe {
+            peak,
+            rms,
+            rail_clip,
+        })
     }
 }
 

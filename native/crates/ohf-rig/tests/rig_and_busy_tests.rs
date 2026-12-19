@@ -326,6 +326,30 @@ fn busy_level_invariance_non_finite_resilience_and_wav_replay() {
 }
 
 #[test]
+fn busy_crest_db_ignores_muted_zero_blocks_after_unkey() {
+    let mut rng = Rng::new(77);
+    let mut det = ChannelBusyDetector::new(BusyDetectorConfig::default());
+    // Feed 1 s of steady receiver noise (~0.01 RMS) so `blk_hist` is warmed up.
+    let noise: Vec<f64> = (0..FS).map(|_| 0.01 * rng.normal()).collect();
+    feed_detector(&mut det, &noise);
+    assert!(
+        det.last_crest_db < 15.0,
+        "warm-up noise crest unexpectedly high: {}",
+        det.last_crest_db
+    );
+    // Simulate TX blanking / exact-zero muted audio frames (0.2 s) followed by noise.
+    // Without the guard, p20 drops to 0.0 and `last_crest_db` jumps to ~160 dB.
+    let zeros = vec![0.0_f64; FS / 5];
+    feed_detector(&mut det, &zeros);
+    feed_detector(&mut det, &noise[..FS / 10]);
+    assert!(
+        det.last_crest_db < 20.0,
+        "muted zero blocks poisoned crest_db: {}",
+        det.last_crest_db
+    );
+}
+
+#[test]
 fn streaming_multislot_detector_captures_wide_and_narrow_slot_bursts() {
     let mut phy = HarqPhyModem::default();
     let tx_wide = phy

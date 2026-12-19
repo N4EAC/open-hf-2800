@@ -1541,7 +1541,12 @@ impl ChannelBusyDetector {
                         let v = if raw.is_finite() { raw } else { 0.0 };
                         sum_sq += v * v;
                     }
-                    self.blk_hist.push(sum_sq / (blk as f64));
+                    let blk_e = sum_sq / (blk as f64);
+                    // Ignore exact-zero / muted blocks (e.g. TX blanking) so p20 never collapses
+                    // to 0.0 and spikes `crest_db` to ~160 dB right after unkeying.
+                    if blk_e > 1e-18 {
+                        self.blk_hist.push(blk_e);
+                    }
                 }
                 let keep = ((0.5_f64 / 0.005_f64).round() as usize).max(8);
                 if self.blk_hist.len() > keep {

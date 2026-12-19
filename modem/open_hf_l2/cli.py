@@ -703,9 +703,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
 
         # 0.5-second live RX audio health check on startup (immediately catches silent/muted/clipping rigs!)
-        rx_probe = backend.probe_rx_level(0.5)
+        rx_probe = backend.probe_rx_audio(0.5)
         if rx_probe is not None:
-            pk, rm = rx_probe
+            pk, rm = rx_probe["peak"], rx_probe["rms"]
+            rail = rx_probe.get("rail_clip")
             if pk < 0.0002:
                 print(
                     f"[ohf-daemon] WARNING: RX audio appears SILENT (peak={pk:.4f}, rms={rm:.4f})! "
@@ -720,11 +721,30 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 rx_status = "clipping"
+            elif rail is not None and rail["clipped"]:
+                print(
+                    f"[ohf-daemon] WARNING: RX audio appears HARD-CLIPPED upstream (peak={pk:.4f}, rms={rm:.4f}, "
+                    f"rail_samples={rail['rail_samples']}, near_rail={rail['near_rail_samples']}, "
+                    f"ratio={rail['density_ratio']:.1f}x)! Lower rig USB AF Output or virtual-cable input, "
+                    "then bring OS Recording level closer to 0 dB.",
+                    flush=True,
+                )
+                rx_status = "clipping_upstream"
             else:
                 print(f"[ohf-daemon] RX Audio Check: peak={pk:.3f} rms={rm:.3f} (OK — live audio detected)", flush=True)
                 rx_status = "ok"
             if logger is not None:
-                logger.log_event("rx_audio_check", status=rx_status, peak=round(pk, 4), rms=round(rm, 4))
+                extra: dict[str, Any] = {}
+                if rail is not None:
+                    extra["rail_samples"] = rail["rail_samples"]
+                    extra["near_rail_samples"] = rail["near_rail_samples"]
+                    if math.isfinite(rail["density_ratio"]):
+                        extra["rail_ratio"] = round(rail["density_ratio"], 1)
+                    if rail["skipped_tonal"]:
+                        extra["rail_check"] = "skipped_tonal"
+                logger.log_event(
+                    "rx_audio_check", status=rx_status, peak=round(pk, 4), rms=round(rm, 4), **extra
+                )
 
         engine = OpenHFLinkEngine(
             callsign=args.callsign,

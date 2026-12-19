@@ -1849,6 +1849,27 @@ impl QsyPair {
     }
 }
 
+/// PR #92 review: on an N1 control gear the initiator must keep waiting for `QSY_ACK` well past
+/// the wide 12 s deadline (M9IAN qid=2 gave up 8.3 s before GM0DYU's ACK arrived), then still
+/// fail cleanly when no answer ever comes.
+#[test]
+fn qsy_proposal_on_n1_control_gear_waits_past_wide_deadline() {
+    let p = QsyPair::connected_with(None, Some(1000.0));
+    assert!(p.eng_a.get_status().narrow_only, "off-centre carrier forces a narrow N1 session");
+    // B hears nothing more from A, so no QSY_ACK ever comes back.
+    p.hub.set_impairment(Some(Arc::new(|_s, _d, _iq| None)));
+    let qid = p.eng_a.propose_qsy(14_120_000.0, Some(30), None, None, false).unwrap();
+    p.pump(100); // 20 s
+    assert_eq!(
+        p.eng_a.get_status().qsy_state,
+        "proposing",
+        "an N1 proposal must still be waiting at 20 s"
+    );
+    p.pump(120); // 44 s
+    assert_eq!(p.eng_a.get_status().qsy_state, "idle");
+    assert!(QsyPair::has(&p.evs_a, "failed", qid));
+}
+
 #[test]
 fn qsy_session_drop_while_probing_rolls_the_rig_back() {
     use ohf_l2::L2RigBackend;

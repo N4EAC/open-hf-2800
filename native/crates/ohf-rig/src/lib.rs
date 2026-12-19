@@ -11,6 +11,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 pub mod audio;
 pub mod busy;
 pub mod detector;
+pub mod rail_clip;
 #[cfg(feature = "hardware")]
 pub mod pipewire;
 #[cfg(feature = "hardware")]
@@ -29,6 +30,7 @@ pub use busy::{
 pub use detector::{
     DetectedBurst, MultiSlotBurstDetector, StreamingBurstDetector, StreamingDetectorConfig,
 };
+pub use rail_clip::detect_upstream_rail_clipping;
 pub use ohf_proto::{AUDIO_FS_HZ, DEFAULT_NARROW_SLOTS_HZ, USB_CARRIER_HZ};
 #[cfg(feature = "hardware")]
 pub use ptt::{

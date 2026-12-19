@@ -319,6 +319,42 @@ pub trait L2RigBackend: Send + Sync {
     fn probe_rx_level(&self, _duration: Duration) -> Option<(f64, f64)> {
         None
     }
+
+    /// Sample live RX audio for `duration` and return level + upstream rail-clipping diagnostics.
+    fn probe_rx_audio(&self, duration: Duration) -> Option<RxAudioProbe> {
+        self.probe_rx_level(duration).map(|(peak, rms)| RxAudioProbe {
+            peak,
+            rms,
+            rail_clip: None,
+        })
+    }
+}
+
+/// Summary of attenuated upstream hard-clipping (a flat digital rail below 0 dBFS). Computed by
+/// `ohf_rig::detect_upstream_rail_clipping` on the device's raw (pre-resampler) capture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RxRailClipReport {
+    pub clipped: bool,
+    /// The window is dominated by a few steady tones, so clipping was not judged: a quantized tone
+    /// whose period is a whole number of samples has too few distinct values to tell apart.
+    pub skipped_tonal: bool,
+    pub rail_peak: f64,
+    /// Samples within half an LSB of each polarity's peak.
+    pub rail_samples: usize,
+    /// Samples in the band just below each rail (`max(5% of RMS, 3 LSB)` wide).
+    pub near_rail_samples: usize,
+    /// Width-normalized density ratio: `rail_samples / max(near_rail_samples / (width / LSB), 1)`.
+    pub density_ratio: f64,
+    /// Share of window energy in the 4 strongest spectral peaks.
+    pub tonal_fraction: f64,
+}
+
+/// Result of the startup live RX audio probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RxAudioProbe {
+    pub peak: f64,
+    pub rms: f64,
+    pub rail_clip: Option<RxRailClipReport>,
 }
 
 // ---------------------------------------------------------------------------

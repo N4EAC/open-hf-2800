@@ -868,6 +868,48 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
    every new session, so when the monitor misses IDLE between sessions the real reason is
    already gone. "replaced" is the most it can know.
 
+## PR #92 (`fix/v0.6.0-beta3-m9ian-findings`): Claude's review fixes (2026-12-19)
+
+1. **Rail-clip detector rewritten (`ohf-rig/src/rail_clip.rs`, Python `rig_io.detect_upstream_rail_clipping`).**
+   The first version false-positived on 426 of 2000 clean 16-bit sines, and on 293 of 400 at 1500 Hz.
+   - The new test counts samples within half an LSB of each polarity's peak against an equally
+     wide band just below it, `max(5% RMS, 3 LSB)`. The window counts as clipped at 20+ rail
+     samples and a ratio of 2.5 or more.
+   - Windows with 95% or more of their energy in the 4 strongest spectral peaks are skipped
+     (`skipped_tonal`). A quantized tone whose period is a whole number of samples has too few
+     distinct values for any histogram test, so a clipped *pure* tone is deliberately not
+     reported.
+   - Results: 0 false positives on 4,400 clean tones, noise and tone mixes, and 0 misses on 80
+     clipped-noise cases from 1 to 3 sigma, at 48 and 44.1 kHz.
+   - **Post-review fix (Gemini):** Normalized `near_rail_samples` by `eff_bins = max(width / LSB_16, 1.0)`
+     so the 1-LSB rail bin compares apples-to-apples against the 18–21-LSB near-rail band. Without
+     normalization, M9IAN's real ~2.3σ WAVs scored 0.47–0.97× (5/5 missed); with it, 5/5 caught
+     (9.67–15.23×) and 0/5 GM0DYU false positives (`rail = 2`).
+   - The detector moved from `ohf-l2` to `ohf-rig`, where `realfft` already lives, so `Cargo.lock`
+     is unchanged. `RxRailClipReport` / `RxAudioProbe` stay in `ohf-l2`.
+   - Tests: `clean_tones_and_noise_are_never_reported_as_upstream_clipping`,
+     `attenuated_clipped_noise_is_detected_at_48k_and_44k1`,
+     `m9ian_level_2p6_sigma_clipped_noise_is_detected`,
+     `tone_dominated_windows_are_skipped_not_judged`, `python_parity_vector_counts_match`
+     (expects rail 1149 / near-rail 142, `density_ratio > 150.0`, asserted in Python too), and
+     Python `test_upstream_rail_clipping_detector_pr92`.
+2. **The probe reads raw device samples.** `SoundcardRigBackend` fills the probe buffer from
+   `mono_samples` before the `SincResampler`, because resampling rings around flat tops: 20 of 20
+   clipped 44.1 kHz captures were missed after resampling. The cpal callback wiring has no
+   automated test, since it needs a capture device.
+3. **Python parity.** Python has `BaseRigBackend.probe_rx_audio` and `_RxHealthMixin.probe_rx_audio`
+   / `_clip_probe_feed`, and `cli.py` reports `clipping_upstream` with the same log fields. Test:
+   `test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92`.
+4. **The QSY retry counts from the end of `QSY_REQ` TX.** `rearm_qsy_proposal_after_req_tx_locked`
+   runs when a REQ finishes transmitting (matching `req_qid == qid`). It sets the next retry, and
+   a deadline of at least one retry interval, from that point. A due retry is postponed while the
+   previous REQ is still queued (`qsy_req_still_queued_locked`), and skipped when `< retry_sec`
+   remains before `deadline` so retry #2 isn't abandoned mid-TX. Tests:
+   `qsy_retry_waits_for_queued_req_and_rearms_from_req_tx_end`, and the integration test
+   `qsy_proposal_on_n1_control_gear_waits_past_wide_deadline`, which covers the engine wiring of
+   `qsy_proposal_timing`.
+5. **Docs.** `docs/08` section 8 documents the HARD-CLIPPED upstream warning and `rail_check: skipped_tonal`.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

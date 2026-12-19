@@ -11,6 +11,7 @@ use crate::cbor::{
     cbor_as_bool, cbor_as_i64, cbor_as_str, cbor_as_u64, cbor_kv, cbor_map_get, CodecError,
 };
 use crate::clock::MonoTime;
+use ohf_proto::GearId;
 
 /// Default wait on the target frequency before rolling back. Sized to 30 s so 500 Hz `N1`/`G0`
 /// bursts (4.3-12.7 s) plus turnaround/BUSY hold have room for a retry on the new channel.
@@ -20,6 +21,19 @@ pub const QSY_MAX_FALLBACK_SEC: u16 = 60;
 pub const QSY_SAME_BAND_AUTO_MAX_DELTA_HZ: f64 = 25_000.0;
 pub const QSY_PROPOSAL_RETRY_SEC: f64 = 4.0;
 pub const QSY_PROPOSAL_TIMEOUT_SEC: f64 = 12.0;
+
+/// Return `(retry_sec, timeout_sec)` for the initiator waiting on `QSY_ACK` after `QSY_REQ`.
+///
+/// Slower 500 Hz control gears (`N1..N3` ~4.3–5.5 s, `G0` ~7.9–10.3 s per frame) need a longer
+/// retry interval and total deadline so the peer can decode the second `QSY_REQ`, turn around,
+/// and deliver `QSY_ACK` before the initiator abandons the proposal.
+pub fn qsy_proposal_timing(ctrl_gear: GearId) -> (f64, f64) {
+    match ctrl_gear {
+        GearId::G0 => (14.0, 42.0),
+        GearId::N1 | GearId::N2 | GearId::N3 => (9.0, 30.0),
+        _ => (QSY_PROPOSAL_RETRY_SEC, QSY_PROPOSAL_TIMEOUT_SEC),
+    }
+}
 pub const QSY_APPROVAL_TIMEOUT_SEC: f64 = 20.0;
 pub const QSY_SETTLE_DELAY_SEC: f64 = 0.4;
 /// Longest a responder waits for its queued `QSY_ACK(accept)` to go on air before giving up.
@@ -586,5 +600,18 @@ mod tests {
             let m = pack_qsy_ack_meta(&ack);
             assert_eq!(unpack_qsy_ack_meta(&m).unwrap(), ack);
         }
+    }
+
+    #[test]
+    fn qsy_proposal_timing_scales_for_narrow_control_gears() {
+        assert_eq!(qsy_proposal_timing(GearId::G1), (4.0, 12.0));
+        assert_eq!(qsy_proposal_timing(GearId::G2), (4.0, 12.0));
+        // N1: M9IAN/GM0DYU needed ~21.2 s for 2×5.54 s QSY_REQ + turnaround + 5.54 s QSY_ACK.
+        for g in [GearId::N1, GearId::N2, GearId::N3] {
+            let (retry, timeout) = qsy_proposal_timing(g);
+            assert!(retry >= 8.0 && timeout >= 28.0, "{g:?}: ({retry}, {timeout})");
+        }
+        let (g0_retry, g0_timeout) = qsy_proposal_timing(GearId::G0);
+        assert!(g0_retry >= 12.0 && g0_timeout >= 38.0);
     }
 }

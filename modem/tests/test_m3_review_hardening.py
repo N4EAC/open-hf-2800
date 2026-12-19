@@ -918,6 +918,132 @@ def test_set_narrow_only_preserves_configured_wide_gears_issue_89() -> None:
     print("[PASS] set_narrow_only preserves configured wide gears (#89)")
 
 
+def test_busy_crest_db_ignores_muted_zero_blocks() -> None:
+    import numpy as np
+    from open_hf_l2.rig_io import AUDIO_FS_HZ, ChannelBusyDetector
+
+    rng = np.random.default_rng(77)
+    fs = int(AUDIO_FS_HZ)
+    det = ChannelBusyDetector(fs_audio=fs)
+    noise = 0.01 * rng.normal(size=fs)
+    for i in range(0, len(noise), 2048):
+        det.push(noise[i : i + 2048])
+    assert det.last_crest_db < 15.0, det.last_crest_db
+
+    # Simulate TX blanking / exact-zero muted audio frames followed by noise.
+    zeros = np.zeros(fs // 5, dtype=np.float64)
+    for i in range(0, len(zeros), 2048):
+        det.push(zeros[i : i + 2048])
+    for i in range(0, fs // 10, 2048):
+        det.push(noise[i : i + 2048])
+    assert det.last_crest_db < 20.0, f"muted zero blocks poisoned crest_db: {det.last_crest_db}"
+    print("[PASS] busy crest_db ignores muted zero blocks after unkey")
+
+
+def _xorshift_normals(seed: int, n: int) -> list[float]:
+    """Same generator as the Rust rail-clip parity test (xorshift64 + Box-Muller)."""
+    import math
+
+    mask = (1 << 64) - 1
+    s = seed
+    out: list[float] = []
+
+    def uni() -> float:
+        nonlocal s
+        s ^= (s << 13) & mask
+        s ^= s >> 7
+        s ^= (s << 17) & mask
+        return min(max((s >> 11) / float(1 << 53), 1e-12), 1.0 - 1e-12)
+
+    for _ in range(n):
+        u1, u2 = uni(), uni()
+        out.append(math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2))
+    return out
+
+
+def rail_clip_parity_vector():
+    import numpy as np
+
+    g = np.array(_xorshift_normals(0x0BAD_5EED_1234_5678, 24_000))
+    return np.round(826.0 / 32768.0 * np.clip(g / 2.0, -1.0, 1.0) * 32768.0) / 32768.0
+
+
+def test_upstream_rail_clipping_detector_pr92() -> None:
+    import numpy as np
+    from open_hf_l2.rig_io import detect_upstream_rail_clipping as det
+
+    q = lambda v: np.round(v * 32768.0) / 32768.0  # noqa: E731
+    rng = np.random.default_rng(92)
+
+    def band_noise(n: int, fs: float) -> np.ndarray:
+        spec = np.fft.rfft(rng.normal(size=n))
+        f = np.fft.rfftfreq(n, 1.0 / fs)
+        spec[(f < 300) | (f > 2700)] = 0
+        y = np.fft.irfft(spec, n)
+        return y / np.std(y)
+
+    # Clean tones at any amplitude/phase (1500 Hz repeats every 32 samples at 48 kHz) and clean noise.
+    t = np.arange(24_000) / 48_000.0
+    for f in (50.0, 300.0, 1000.0, 1500.0, 2000.0, 2700.0):
+        for amp in np.geomspace(0.004, 0.6, 60):
+            for ph in (0.0, 0.3, 1.1):
+                rep = det(q(amp * np.sin(2 * np.pi * f * t + ph)))
+                assert not rep["clipped"], (f, amp, ph, rep)
+    for amp in (0.003, 0.01, 0.05, 0.3):
+        assert not det(q(amp * rng.normal(size=24_000)))["clipped"]
+        assert not det(q(amp * band_noise(24_000, 48_000.0)))["clipped"]
+        assert not det(q(amp * (band_noise(24_000, 48_000.0) + np.sin(2 * np.pi * 1500 * t))))["clipped"]
+    # M9IAN pattern: noise clipped at a rail then scaled down, at 48 and 44.1 kHz.
+    for fs in (48_000.0, 44_100.0):
+        n = int(fs / 2)
+        for clip_sigma in (1.0, 2.0, 3.0):
+            for att in (826.0 / 32768.0, 0.2):
+                for s in (rng.normal(size=n), band_noise(n, fs)):
+                    rep = det(q(att * np.clip(s / clip_sigma, -1.0, 1.0)))
+                    assert rep["clipped"], (fs, clip_sigma, att, rep)
+    # A clipped pure tone is skipped, not judged.
+    rep = det(q(0.0252 * np.clip(1.25 * np.sin(2 * np.pi * 1000 * t), -1.0, 1.0)))
+    assert rep["skipped_tonal"] and not rep["clipped"], rep
+    # Rust parity: `rail_clip::tests::python_parity_vector_counts_match`.
+    rep = det(rail_clip_parity_vector())
+    assert (rep["rail_samples"], rep["near_rail_samples"], rep["clipped"]) == (1149, 142, True), rep
+    assert rep["density_ratio"] > 150.0, rep
+    print("[PASS] upstream rail-clipping detector: no clean-tone false positives, clipped noise caught")
+
+
+def test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92() -> None:
+    import threading
+
+    import numpy as np
+    from open_hf_l2.rig_io import BaseRigBackend, _RxHealthMixin
+
+    class _FakeLive(_RxHealthMixin, BaseRigBackend):
+        def __init__(self, vec: np.ndarray) -> None:
+            self._level_lock = threading.Lock()
+            self._vec = vec
+            self._init_rx_health()
+
+        def probe_rx_level(self, duration_sec: float = 0.5):
+            with self._level_lock:
+                for i in range(0, len(self._vec), 2400):
+                    self._clip_probe_feed(self._vec[i : i + 2400])
+            return float(np.max(np.abs(self._vec))), float(np.sqrt(np.mean(self._vec**2)))
+
+    probe = _FakeLive(rail_clip_parity_vector()).probe_rx_audio(0.5)
+    assert probe is not None and probe["rail_clip"] is not None
+    assert probe["rail_clip"]["clipped"], probe
+    assert probe["peak"] < 0.03
+
+    short_probe = _FakeLive(np.zeros(128)).probe_rx_audio(0.5)
+    assert short_probe is not None and short_probe["rail_clip"] is None
+
+    t = np.arange(24_000) / 48_000.0
+    tonal_probe = _FakeLive(0.0252 * np.clip(1.25 * np.sin(2 * np.pi * 1000 * t), -1.0, 1.0)).probe_rx_audio(0.5)
+    assert tonal_probe is not None and tonal_probe["rail_clip"] is not None
+    assert tonal_probe["rail_clip"]["skipped_tonal"] and not tonal_probe["rail_clip"]["clipped"]
+    print("[PASS] probe_rx_audio feeds raw RX blocks to the rail-clip detector")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -933,4 +1059,7 @@ if __name__ == "__main__":
     test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
     test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
     test_set_narrow_only_preserves_configured_wide_gears_issue_89()
+    test_busy_crest_db_ignores_muted_zero_blocks()
+    test_upstream_rail_clipping_detector_pr92()
+    test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92()
     print("[PASS] All M3 review hardening tests passed!")

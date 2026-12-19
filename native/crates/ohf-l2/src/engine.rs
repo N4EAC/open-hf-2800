@@ -52,11 +52,11 @@ use crate::mac::{
 };
 use crate::qsy::{
     freq_to_band_name, normalize_auto_bands, pack_qsy_ack_meta, pack_qsy_req_meta,
-    unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage, QsyConfig,
-    QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState, QSY_ACCEPT_TX_TIMEOUT_SEC,
-    QSY_APPROVAL_TIMEOUT_SEC,
-    QSY_DEFAULT_FALLBACK_SEC, QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_PROPOSAL_RETRY_SEC,
-    QSY_PROPOSAL_TIMEOUT_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ, QSY_SETTLE_DELAY_SEC,
+    qsy_proposal_timing, unpack_qsy_ack_meta, unpack_qsy_req_meta, QsyAckPayload, QsyAckStage,
+    QsyConfig, QsyCommitGuard, QsyPhaseEvent, QsyReqPayload, QsyRole, QsyState,
+    QSY_ACCEPT_TX_TIMEOUT_SEC, QSY_APPROVAL_TIMEOUT_SEC, QSY_DEFAULT_FALLBACK_SEC,
+    QSY_MAX_FALLBACK_SEC, QSY_MIN_FALLBACK_SEC, QSY_SAME_BAND_AUTO_MAX_DELTA_HZ,
+    QSY_SETTLE_DELAY_SEC,
 };
 use crate::regulatory::{
     evaluate_bandplan_advisory, evaluate_tx_policy_with_profile, in_profile_acds_narrow,
@@ -1370,6 +1370,41 @@ impl EngineState {
         } else {
             self.init_control_gear
         };
+    }
+
+    /// Count from the end of a `QSY_REQ` transmission, not from when it was queued: an N1 / G0
+    /// frame takes 5-10 s on air and may wait behind LBT/BUSY first, so a timer armed at queue time
+    /// could queue the retry behind the first REQ and key over the peer's `QSY_ACK` (PR #92 review).
+    /// The deadline is also kept at least one retry interval past the last REQ, so the peer always
+    /// gets a full turnaround to answer it.
+    fn rearm_qsy_proposal_after_req_tx_locked(&mut self, req_qid: Option<u16>, now: MonoTime) {
+        let (retry_sec, _) = qsy_proposal_timing(self.control_gear);
+        if let QsyState::Proposing {
+            qid,
+            next_retry_at,
+            deadline,
+            ..
+        } = &mut self.qsy_state
+        {
+            if let Some(rq) = req_qid {
+                if rq != *qid {
+                    return;
+                }
+            }
+            let after = now + Duration::from_secs_f64(retry_sec);
+            if *next_retry_at < after {
+                *next_retry_at = after;
+            }
+            if *deadline < after {
+                *deadline = after;
+            }
+        }
+    }
+
+    fn qsy_req_still_queued_locked(&self) -> bool {
+        self.pending_control_tx
+            .iter()
+            .any(|c| c.frame.ftype == FrameType::QsyReq && c.frame.session_id == self.session_id)
     }
 
     fn apply_qsy_narrow_locked(&mut self, narrow: bool) {
@@ -4245,6 +4280,7 @@ impl OpenHFLinkEngine {
             let c_hz = st.session_carrier_hz;
             st.queue_control_tx_with_reply_locked(frame, ctrl_g, c_hz, true, false, Some(old_hz));
 
+            let (retry_sec, timeout_sec) = qsy_proposal_timing(ctrl_g);
             st.qsy_state = QsyState::Proposing {
                 qid,
                 peer: peer.format_call(),
@@ -4256,9 +4292,9 @@ impl OpenHFLinkEngine {
                 fallback_sec: fb_sec,
                 reason: reason_str.clone(),
                 advisory: advisory.clone(),
-                next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                next_retry_at: now + Duration::from_secs_f64(retry_sec),
                 retries_sent: 0,
-                deadline: now + Duration::from_secs_f64(QSY_PROPOSAL_TIMEOUT_SEC),
+                deadline: now + Duration::from_secs_f64(timeout_sec),
             };
             let ev = QsyPhaseEvent::new(
                 "proposed",
@@ -6726,6 +6762,14 @@ impl EngineCore {
             if sent_ctrl && frm.ftype == FrameType::QsyAck {
                 self.maybe_complete_qsy_tune_after_accept(item_id);
             }
+            if sent_ctrl && frm.ftype == FrameType::QsyReq {
+                let req_qid = unpack_qsy_req_meta(&frm.meta).ok().map(|p| p.qid);
+                let now_req = self.clock.now();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .rearm_qsy_proposal_after_req_tx_locked(req_qid, now_req);
+            }
 
             if (frm.ftype == FrameType::Disconnect || ends_disconnect)
                 && !held_mid_encode
@@ -8876,7 +8920,22 @@ impl EngineCore {
                             ),
                             format!("[QSY] Proposal qid={qid} timed out — staying on {:.4} MHz", old_freq_hz / 1e6),
                         )
-                    } else if now >= next_retry_at && retries_sent < 2 {
+                    } else if now >= next_retry_at
+                        && retries_sent < 2
+                        && st.qsy_req_still_queued_locked()
+                    {
+                        // The previous REQ hasn't gone on air yet: wait for it instead of stacking a
+                        // second one behind it (its TX end re-arms the retry).
+                        let retry_sec = qsy_proposal_timing(st.control_gear).0;
+                        if let QsyState::Proposing { next_retry_at, .. } = &mut st.qsy_state {
+                            *next_retry_at = now + Duration::from_secs_f64(retry_sec);
+                        }
+                        TimerAction::None
+                    } else if now >= next_retry_at
+                        && retries_sent < 2
+                        && now + Duration::from_secs_f64(qsy_proposal_timing(st.control_gear).0)
+                            <= deadline
+                    {
                         if let Some(peer_addr) = st.peer_addr.clone() {
                             let seq = st.alloc_seq();
                             let mut frame =
@@ -8912,7 +8971,8 @@ impl EngineCore {
                             fallback_sec,
                             reason,
                             advisory,
-                            next_retry_at: now + Duration::from_secs_f64(QSY_PROPOSAL_RETRY_SEC),
+                            next_retry_at: now
+                                + Duration::from_secs_f64(qsy_proposal_timing(st.control_gear).0),
                             retries_sent: retries_sent + 1,
                             deadline,
                         };
@@ -12340,6 +12400,103 @@ mod tests {
                 "responder retry timeout ({resp_min:.2}s) must separate cleanly from caller ({caller_max:.2}s)"
             );
         }
+    }
+
+    /// PR #92 review: a `QSY_REQ` still waiting to go on air (BUSY hold) must not get a second
+    /// REQ stacked behind it, and the retry/deadline count from the end of the REQ's TX.
+    #[test]
+    fn qsy_retry_waits_for_queued_req_and_rearms_from_req_tx_end() {
+        use crate::clock::SimClock;
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("M9IAN");
+        let clock = Arc::new(SimClock::new());
+        let eng = OpenHFLinkEngine::new_with_clock(
+            EngineConfig::new("M9IAN"),
+            rig,
+            None,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        let t0 = clock.now();
+        let secs = |s: u64| t0 + Duration::from_secs(s);
+        let req_count = |eng: &OpenHFLinkEngine| {
+            eng.core
+                .state
+                .lock()
+                .unwrap()
+                .pending_control_tx
+                .iter()
+                .filter(|c| c.frame.ftype == FrameType::QsyReq)
+                .count()
+        };
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.link_state = LinkState::Connected;
+            st.session_id = 0x42;
+            st.control_gear = GearId::N1;
+            let peer = CallsignAddress::parse("GM0DYU").unwrap();
+            st.peer_addr = Some(peer.clone());
+            let mut frame = L2Frame::new(FrameType::QsyReq, st.local_addr.clone(), peer);
+            frame.session_id = 0x42;
+            st.queue_control_tx_with_reply_locked(frame, GearId::N1, 1500.0, true, false, None);
+            st.qsy_state = QsyState::Proposing {
+                qid: 2,
+                peer: "GM0DYU".into(),
+                old_freq_hz: 7_044_000.0,
+                target_freq_hz: 7_057_000.0,
+                old_narrow: true,
+                target_narrow: true,
+                is_cross_band: false,
+                fallback_sec: 30,
+                reason: String::new(),
+                advisory: None,
+                next_retry_at: secs(9),
+                retries_sent: 0,
+                deadline: secs(30),
+            };
+        }
+        // Retry is due but REQ #1 is still queued: no second REQ is stacked behind it.
+        eng.core.service_qsy_timers(secs(10));
+        assert_eq!(req_count(&eng), 1);
+        assert!(matches!(
+            eng.core.state.lock().unwrap().qsy_state,
+            QsyState::Proposing { retries_sent: 0, .. }
+        ));
+        // A stale QSY_REQ from another qid must not push back the active proposal's retry.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.pending_control_tx.clear();
+            st.rearm_qsy_proposal_after_req_tx_locked(Some(99), secs(25));
+            let QsyState::Proposing { next_retry_at, deadline, .. } = st.qsy_state.clone() else {
+                panic!("expected Proposing");
+            };
+            assert_eq!(deadline, secs(30));
+            assert!(next_retry_at < secs(34));
+        }
+        // REQ #1 finally finishes on air at 25 s: retry and deadline count from its end.
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            st.rearm_qsy_proposal_after_req_tx_locked(Some(2), secs(25));
+            let QsyState::Proposing { next_retry_at, deadline, .. } = st.qsy_state.clone() else {
+                panic!("expected Proposing");
+            };
+            assert_eq!(next_retry_at, secs(34));
+            assert_eq!(deadline, secs(34));
+        }
+        // Past the original 30 s deadline the peer still has its turnaround to answer.
+        eng.core.service_qsy_timers(secs(31));
+        assert_eq!(eng.core.state.lock().unwrap().qsy_state.label(), "proposing");
+        // Retry due with less than one retry interval left before deadline is skipped (no doomed TX).
+        {
+            let mut st = eng.core.state.lock().unwrap();
+            if let QsyState::Proposing { next_retry_at, deadline, .. } = &mut st.qsy_state {
+                *next_retry_at = secs(29);
+                *deadline = secs(30);
+            }
+        }
+        eng.core.service_qsy_timers(secs(29));
+        assert_eq!(req_count(&eng), 0);
     }
 
     #[test]

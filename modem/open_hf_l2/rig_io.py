@@ -170,6 +170,87 @@ def burst_overlaps_session(burst_hz: float, burst_narrow: bool, session_hz: floa
     return abs(float(burst_hz) - float(session_hz)) < half(burst_narrow) + half(session_narrow)
 
 
+# Attenuated upstream rail clipping (PR #92 review). Same rules as Rust `ohf_rig::rail_clip`:
+# a hard clip piles every over-range sample onto each polarity's peak, so the rail holds several
+# times more samples than the equally wide band just below it. Windows dominated by a few steady
+# tones are skipped: a quantized tone whose period is a whole number of samples (1500 Hz at 48 kHz)
+# has too few distinct values to judge, so a clipped pure tone is not reported either.
+RAIL_CLIP_MIN_SAMPLES = 256
+RAIL_CLIP_MIN_PEAK = 0.005
+RAIL_CLIP_MIN_RAIL_SAMPLES = 20
+RAIL_CLIP_MIN_RATIO = 2.5
+RAIL_CLIP_TONAL_SKIP = 0.95
+_LSB_16 = 1.0 / 32768.0
+
+
+def _tonal_fraction(x: np.ndarray) -> float:
+    """Share of the window's energy in its 4 strongest spectral peaks (each +/-3 bins, Hann window)."""
+    n = len(x)
+    w = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n) / (n - 1))
+    p = np.abs(np.fft.rfft((x - np.mean(x)) * w)) ** 2
+    total = float(np.sum(p))
+    if not np.isfinite(total) or total <= 0.0:
+        return 0.0
+    top = 0.0
+    for _ in range(4):
+        k = int(np.argmax(p))
+        lo, hi = max(0, k - 3), min(len(p), k + 4)
+        top += float(np.sum(p[lo:hi]))
+        p[lo:hi] = 0.0
+    return top / total
+
+
+def detect_upstream_rail_clipping(samples: np.ndarray) -> dict[str, Any]:
+    """Detect digital rail clipping even when a later volume control attenuated it below 0.95.
+
+    Run it on the device's capture before any sample-rate conversion (resampling rings around flat tops).
+    """
+    rep: dict[str, Any] = {
+        "clipped": False,
+        "skipped_tonal": False,
+        "rail_peak": 0.0,
+        "rail_samples": 0,
+        "near_rail_samples": 0,
+        "density_ratio": 0.0,
+        "tonal_fraction": 0.0,
+    }
+    x = np.asarray(samples, dtype=np.float64)
+    if len(x) < RAIL_CLIP_MIN_SAMPLES:
+        return rep
+    x = np.where(np.isfinite(x), x, 0.0)
+    pos = max(0.0, float(np.max(x)))
+    neg = max(0.0, float(-np.min(x)))
+    pk = max(pos, neg)
+    rep["rail_peak"] = pk
+    if pk < RAIL_CLIP_MIN_PEAK:
+        return rep
+    rep["tonal_fraction"] = _tonal_fraction(x)
+    if rep["tonal_fraction"] >= RAIL_CLIP_TONAL_SKIP:
+        rep["skipped_tonal"] = True
+        return rep
+    rms = float(np.sqrt(np.mean(x * x)))
+    eps = min(0.5 * _LSB_16, 1e-3 * pk)
+    width = max(0.05 * rms, 3.0 * _LSB_16)
+    rail = band = 0
+    for sign, top in ((1.0, pos), (-1.0, neg)):
+        if top < 0.5 * pk:
+            continue
+        a = sign * x
+        at = a >= top - eps
+        rail += int(np.count_nonzero(at))
+        band += int(np.count_nonzero(~at & (a >= top - eps - width)))
+    rep["rail_samples"] = rail
+    rep["near_rail_samples"] = band
+    # Normalize the wider near-rail band back to a 1-LSB bin so it compares apples-to-apples with
+    # the rail bin (without this, M9IAN's real ~2.3σ clipping at 0.0252 with an 18-21 LSB band
+    # scored 0.47-0.97x and missed all 5/5 failed-burst WAVs).
+    eff_bins = max(width / _LSB_16, 1.0)
+    band_per_lsb = band / eff_bins
+    rep["density_ratio"] = rail / max(band_per_lsb, 1.0)
+    rep["clipped"] = rail >= RAIL_CLIP_MIN_RAIL_SAMPLES and rep["density_ratio"] >= RAIL_CLIP_MIN_RATIO
+    return rep
+
+
 class BaseRigBackend:
     """Abstract half-duplex radio/audio backend."""
 
@@ -410,6 +491,13 @@ class BaseRigBackend:
     def probe_rx_level(self, duration_sec: float = 0.5) -> tuple[float, float] | None:
         """Sample live RX audio for `duration_sec` and return (peak, rms), or None if not a live audio backend."""
         return None
+
+    def probe_rx_audio(self, duration_sec: float = 0.5) -> dict[str, Any] | None:
+        """Like `probe_rx_level`, plus `rail_clip` (upstream rail-clipping report, or None)."""
+        lv = self.probe_rx_level(duration_sec)
+        if lv is None:
+            return None
+        return {"peak": lv[0], "rms": lv[1], "rail_clip": None}
 
     def close(self) -> None:
         pass
@@ -1317,7 +1405,9 @@ class ChannelBusyDetector:
             nb = len(new) // blk
             if nb:
                 e = np.mean(np.square(new[: nb * blk]).reshape(nb, blk), axis=1)
-                self._blk_hist.extend(float(v) for v in e)
+                # Ignore exact-zero / muted blocks (e.g. TX blanking) so p20 never collapses to 0.0
+                # and spikes `last_crest_db` to ~160 dB right after unkeying.
+                self._blk_hist.extend(float(v) for v in e if v > 1e-18)
                 keep = max(8, int(round(0.5 / 0.005)))
                 if len(self._blk_hist) > keep:
                     del self._blk_hist[: len(self._blk_hist) - keep]
@@ -3583,6 +3673,29 @@ class _RxHealthMixin:
     _RX_EVENT_MIN_GAP_SEC: dict[str, float] = {"audio_overflow": 1.0, "rx_queue_overflow": 1.0, "rx_scans_shed": 5.0}
     _RX_SHED_RECENT_WINDOW_SEC: float = 30.0
 
+    def _clip_probe_feed(self, blk: np.ndarray) -> None:
+        """Called with `_level_lock` held: keep raw RX blocks (up to 2 s) while a probe is running."""
+        buf = getattr(self, "_clip_probe_buf", None)
+        if buf is not None and self._clip_probe_len < int(2 * AUDIO_FS_HZ):
+            buf.append(blk.copy())
+            self._clip_probe_len += len(blk)
+
+    def probe_rx_audio(self, duration_sec: float = 0.5) -> dict[str, Any] | None:
+        with self._level_lock:
+            self._clip_probe_buf = []
+            self._clip_probe_len = 0
+        try:
+            lv = self.probe_rx_level(duration_sec)  # type: ignore[attr-defined]
+        finally:
+            with self._level_lock:
+                blocks = self._clip_probe_buf or []
+                self._clip_probe_buf = None
+        if lv is None:
+            return None
+        samples = np.concatenate(blocks) if blocks else np.zeros(0)
+        rail = detect_upstream_rail_clipping(samples) if len(samples) >= RAIL_CLIP_MIN_SAMPLES else None
+        return {"peak": lv[0], "rms": lv[1], "rail_clip": rail}
+
     def _init_rx_health(self) -> None:
         self.input_overflows: int = 0
         self.rx_queue_drops: int = 0
@@ -3593,6 +3706,8 @@ class _RxHealthMixin:
         self._rx_reported: dict[str, int] = {k: 0 for k in self._RX_EVENT_MIN_GAP_SEC}
         self._rx_reported_mono: dict[str, float] = {k: 0.0 for k in self._RX_EVENT_MIN_GAP_SEC}
         self._rx_report_lock = threading.Lock()
+        self._clip_probe_buf: list[np.ndarray] | None = None
+        self._clip_probe_len = 0
         if not hasattr(self, "on_audio_warning"):
             self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -3784,6 +3899,7 @@ class SoundDeviceBackend(_RxHealthMixin, BaseRigBackend):
             if len(self._recent_peaks) > 12:
                 self._recent_peaks.pop(0)
                 self._recent_rms.pop(0)
+            self._clip_probe_feed(blk)
         try:
             self._raw_rx_q.put_nowait(blk)
         except queue.Full:
@@ -4681,6 +4797,7 @@ class PipeWireCivBackend(_RxHealthMixin, BaseRigBackend):
                 if len(self._recent_peaks) > 12:
                     self._recent_peaks.pop(0)
                     self._recent_rms.pop(0)
+                self._clip_probe_feed(blk)
             try:
                 for pkt in self._detector.push(blk, skip_idle_scan=shed):
                     try:
