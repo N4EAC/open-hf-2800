@@ -675,10 +675,23 @@ jobs:
             RELEASE_TITLE="open-hf-2800 ${TAG} (Preview)"
           fi
 
-          cat <<EOF > release_notes.md
+          NOTES_FILE="packaging/release_notes/${TAG}.md"
+          {
+            cat <<EOF
           ## open-hf-2800 ${TAG} — Native Rust Multi-Platform Release
 
-          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`), terminal UI (\`ohf-tui\`), and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. 100% over-the-air compatible with \`v0.4.0-beta.x\` stations.
+          ${PREVIEW_BANNER}Native compiled Rust desktop GUI (\`ohf-gui\`), terminal UI (\`ohf-tui\`), and Layer 1/Layer 2 HF modem daemon (\`ohf-modemd\`) — no Python, NumPy, or Visual C++ runtime required. Existing \`v0.4.x\` / \`v0.5.x\` L1/L2 air-interface links remain over-the-air compatible.
+          EOF
+
+            if [ -f "$NOTES_FILE" ]; then
+              printf '\n'
+              cat "$NOTES_FILE"
+              printf '\n'
+            elif [ "$IS_PREVIEW" -eq 0 ]; then
+              echo "::warning::No release notes file found at ${NOTES_FILE}; publishing without What's New notes." >&2
+            fi
+
+            cat <<EOF
 
           ### Downloads
 
@@ -706,6 +719,7 @@ jobs:
           - **Rust Crates:** MIT / Apache-2.0 / BSD / MPL-2.0 (see \`licenses/rust/CRATES.txt\`; MPL-2.0 sources for \`option-ext\` and \`serialport\` are bundled).
           - **Windows Hamlib 4.7.2:** Bundled as standalone external executables (\`LGPL-2.1-or-later\` / \`GPL-2.0-or-later\`); official source archive: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>.
           EOF
+          } > release_notes.md
 
           PRERELEASE_FLAG=()
           if [ "$IS_PREVIEW" -eq 1 ] || [[ "$TAG" == *-* ]]; then
