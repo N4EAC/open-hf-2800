@@ -82,13 +82,16 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 | `SET_RELAY` / `RELAY_LAST` *(v0.5.2)* | `enabled: bool` / optional `group`, `text` | Controls attended-only 1-hop skip-zone relay (`StreamId::Relay = 14`; hard-blocked in `--unattended`). |
 | `BULLETIN_SEND` / `BULLETIN_REQ_FILLS` / `BULLETIN_SEND_FILLS` *(v0.5.2)* | `bulletin_id`, `name`, `data_b64`, `missing_blocks` | Sends or requests missing-block fills for FLAMP-style multicast bulletins (`StreamId::Bulletin = 13`, ≤ 64 KiB). |
 | `QSY_PROPOSE` / `QSY_RESPOND` / `QSY_CANCEL` / `SET_QSY_CONFIG` *(v0.5.2)* | `target_freq_hz`, `accept: bool`, `fallback_sec`, `auto_bands` | Orchestrates fail-safe 2-phase coordinated CAT QSY (`QSY_REQ` / `QSY_ACK`) with atomic fallback rollback. |
+| `SET_OHFD_CONFIG` *(v0.6.0)* | optional `enabled: bool`, `center_hz: float` (`400..=3200`), `save_captures: bool` | Updates live `OHFD30/60/120` background receiver & narrow-mode BUSY guard band; changing `center_hz` by `> 0.5 Hz` resets the RX ring. See [docs/21](21-ohfd-deep-snr-and-igate-guide.md). |
+| `OHFD_TX` *(v0.6.0)* | `tier` (`"OHFD30"`\|`"OHFD60"`\|`"OHFD120"`), optional `callsign`, `ssid`, `grid`, `power_dbm`, `seq`, `schema` (`0..=7`), `payload`, `offset_hz` | Transmits an asynchronous `OHFD` burst (requires idle link, clear BUSY, attended mode, own base callsign, and bandplan clearance; extends PTT TOT temporarily up to `125 s`). |
+| `OHFD_DUMP_CAPTURE` *(v0.6.0)* | *(none)* | Writes the rolling 800 Hz baseband ring buffer to `<log_dir>/ohfd_debug/ohfd_window_800hz_*.{cf32,json}` (pruned to newest 3). |
 | `SHUTDOWN` | *(none)* | Unkeys PTT cleanly, sends § 97.119 EOT ID if required, flushes logs, and exits daemon. |
 
 *Note: All boolean and numeric request fields are strictly typed in both `ohf-modemd` and `ohf-daemon`; lines exceeding `32 MiB` are rejected and disconnected.*
 
 ### 3.3 Asynchronous Server Events (`:7350`)
 
-- **`LINK_STATUS`**: Full snapshot matching Phase 3 `OpenHFLinkEngine.get_status()` (`callsign`, `state`, `peer`, `session_id`, `last_disconnect_reason`, `tx_gear`, `tx_bps`, `narrow_only`, `narrow_locked`, `unattended`, `regulatory_blocks`, `channel_busy`, `ignore_busy`, `session_carrier_hz`, `narrow_slots_hz`, `monitor_dgrams`, `dial_freq_hz`, `rx_snr_db`, `rx_evm_db`, `tx_check`, `rx_cfo_hz`, `hum_freq_hz`, `delay_spread_ms`, `doppler_coherence`, `tx_queue_bytes`, `pending_dgrams`, `pending_beacons`, `heard_count`, `in_flight_seq`, `in_flight_rv`, `frames_tx`, `frames_rx`, `harq_repairs_tx`, `harq_repairs_rx`, `bytes_tx_app`, `bytes_rx_app`, `bytes_tx_wire`, `stream_tx_acked`, `stream_tx_queued`, `stream_tx_unacked`, `capabilities`, `peer_capabilities`, `beacon_enabled`, `beacon_grid`, `beacon_interval_sec`, `id_count`, `id_due_in_sec`).
+- **`LINK_STATUS`**: Full snapshot matching Phase 3 `OpenHFLinkEngine.get_status()` (`callsign`, `state`, `peer`, `session_id`, `last_disconnect_reason`, `tx_gear`, `tx_bps`, `narrow_only`, `narrow_locked`, `unattended`, `regulatory_blocks`, `channel_busy`, `ignore_busy`, `session_carrier_hz`, `narrow_slots_hz`, `monitor_dgrams`, `dial_freq_hz`, `rx_snr_db`, `rx_evm_db`, `tx_check`, `rx_cfo_hz`, `hum_freq_hz`, `delay_spread_ms`, `doppler_coherence`, `tx_queue_bytes`, `pending_dgrams`, `pending_beacons`, `heard_count`, `in_flight_seq`, `in_flight_rv`, `frames_tx`, `frames_rx`, `harq_repairs_tx`, `harq_repairs_rx`, `bytes_tx_app`, `bytes_rx_app`, `bytes_tx_wire`, `stream_tx_acked`, `stream_tx_queued`, `stream_tx_unacked`, `capabilities`, `peer_capabilities`, `beacon_enabled`, `beacon_grid`, `beacon_interval_sec`, `id_count`, `id_due_in_sec`, plus `v0.6.0` OHFD/iGate status fields `ohfd_enabled`, `ohfd_center_hz`, `ohfd_rx_count`, `ohfd_tx_count`, `ohfd_last_scan_ms`, `ohfd_last_error`, `ohfd_log_path`, `igate_active`, `igate_aprs_sent`, `igate_sondehub_sent`, `igate_psk_forwarded`, `igate_last_error`, `igate_aprs_passcode_set`).
 - **`STATE`**: `{event:"STATE", state, peer}`
 - **`STREAM_DATA`**: `{event:"STREAM_DATA", stream_id, offset, data_b64, fin}`
 - **`STREAM_RESUME_REQ`**: `{event:"STREAM_RESUME_REQ", stream_id, rx_offset}`
@@ -101,6 +104,8 @@ Every message is a single UTF-8 JSON object terminated by `\n`.
 - **`BULLETIN_RX`** *(v0.5.2)*: `{event:"BULLETIN_RX", phase, bulletin_id, sender, name, blocks_rx, total_blocks, path, sha_ok}`
 - **`QSY`** *(v0.5.2)*: `{event:"QSY", phase, target_freq_hz, origin_freq_hz, peer, reason}`
 - **`WINLINK_STATUS`** *(Phase 4)*: `{event:"WINLINK_STATUS", enabled, control_port, data_port, client_connected, mycall, bw_hz, buffer_bytes}`
+- **`OHFD_RX`** *(v0.6.0)*: `{event:"OHFD_RX", ts_utc, frame_start_utc, tier, src, ssid, full_callsign, grid, power_dbm, seq, schema, payload, carrier_hz, rf_freq_hz, snr_2500_db, drift_hz_per_min, decoder_stage, raw_hex}`
+- **`OHFD_WATERFALL_ROW`** *(v0.6.0)*: `{event:"OHFD_WATERFALL_ROW", center_hz, span_hz, row_sec, bins_u8}` (`256` bins covering `200 Hz` at `0.78125 Hz/bin`, emitted at `1 Hz` for zoomed slow waterfalls).
 - **`DAEMON_ALERT`** *(Phase 4)*: `{event:"DAEMON_ALERT", level:"info"|"warn"|"error", code, message}` (e.g., audio device disconnect, CAT poll failure, TOT tripped, regulatory band block).
 
 ---

@@ -243,7 +243,13 @@ Built for multi-station HF nets, EmComm traffic, and group ragchews on a shared 
   - **Passive Receive & Missing-Block Fills:** All listening stations passively assemble incoming bulletin blocks (shown as live `[have/total]` progress cards keyed by `(origin, bid)`). When every block arrives and verifies **`SHA OK`** (SHA-256), the bulletin saves automatically to your inbox with an **`Open`** button.
   - **`Request Fills` / `Send Fills` / `Rebroadcast All`:** If fading knocked out a few blocks, click **`Request Fills`** on the incomplete card to transmit a compact missing-block list. Either the original sender or **any third station** holding the complete bulletin can click **`Send Fills`** to transmit only the missing blocks (or **`Rebroadcast All`** to resend the entire bulletin). *Safety:* All bulletin TX (send, request fills, send fills) is **attended-only** and disabled/refused in `--unattended` mode; passive bulletin reception remains active.
 
-### Tab 4 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
+### Tab 4 — `Deep-SNR (OHFD)` (Asynchronous `OHFD30/60/120` Beacons & Telemetry, `v0.6.0+`)
+
+- **Zoomed Slow Waterfall & Fine Spectrum (`200 Hz` span):** Monitors `ohfd_center_hz ± 100 Hz` (default `2500–2700 Hz`, shaded with a `D` band on the main RF Deck) at `0.78125 Hz/bin` with toggleable **`1s/row (4m)`** / **`2s/row (8m)`** scroll, **`RX Listening`** toggle, **`Center (Hz)`** tuning, and **`Dump IQ`** rolling 800 Hz capture export.
+- **OHFD TX Composer:** Select **`OHFD30`** (27.5 s / 50 Hz), **`OHFD60`** (55 s / 25 Hz), or **`OHFD120`** (110 s / 12.5 Hz), choose **Beacon** (Schema 0, optional 5-char tag) or **Short Text** (Schema 4, up to 6 chars), leave **Offset Hz** blank for automatic random spread, and click **`Transmit`** (requires an idle link and clear channel).
+- **Decodes Table & Opt-In `ohf-igate`:** Displays live decodes (`UTC`, `Tier`, `Callsign`, `Grid`, `Pwr`, `SNR`, `Drift`, `Stage`, `Audio Hz`, `Payload`) logged to `ohfd_decodes_YYYY-MM-DD.jsonl`, plus a status banner when opt-in **APRS-IS**, **SondeHub Amateur**, or **PSKReporter OHFD** fan-out is enabled in **Setup & Calibration**. See **[docs/21-ohfd-deep-snr-and-igate-guide.md](21-ohfd-deep-snr-and-igate-guide.md)** for the full waveform, 8-schema, and iGate specification.
+
+### Tab 5 — `Winlink / Pat` (VARA-HF Compatible P2P & KISS TNC Bridges)
 
 ![Winlink, Pat, and KISS TNC Bridges tab annotated walkthrough](images/gui_03_winlink.png)
 
@@ -376,7 +382,7 @@ Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - **`F8` / `Ctrl+T`:** Toggle **TX Hold** (halts in-flight TX and pauses queued items).
   - **`F9`:** Send explicit § 97.119 **CW / Station ID** now.
   - **`F2`:** Collapse/expand the live **RF Spectrum & RX/TX Audio Meter Deck**.
-  - **`1`–`6` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Roundtable**, **`4` Queue**, **`5` Setup**, **`6` Help**).
+  - **`1`–`7` / `F1`:** Switch tabs (**`1` Chat**, **`2` Rapid QSO**, **`3` Roundtable**, **`4` Queue**, **`5` Setup**, **`6` Help**, **`7` OHFD Deep-SNR**).
   - **`Ctrl+Q`:** Clean quit (detaches without stopping remote/systemd daemons; stops managed `--local` daemons cleanly).
 - **Command-Bar Slash Commands (press `/` from any tab):**
   - Link: `/connect <CALL> [gear] [carrier_hz]` (`/c`), `/disconnect` (`/d`), `/abort`
@@ -386,6 +392,7 @@ Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.145`, `/qsy 80m`, `/qsy 80m n`, `/qsy -3`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
   - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`
   - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
+  - Deep-SNR OHFD & iGate: `/ohfd [status|log|on|off|freq <400..3200>|tx [OHFD30|OHFD60|OHFD120] [text]|dump]`, `/igate [status|aprs|sondehub|psk [on|off]]` (plus Tab **`7:OHFD`** hotkeys: `t` tier, `b`×2 transmit, `e` toggle RX, `v` 1s/2s scroll, `d` dump IQ, `c` clear list; see [docs/21](21-ohfd-deep-snr-and-igate-guide.md))
   - Logging & support: `/log <CALL> [rst_sent] [rst_rcvd] [grid] [comment]`, `/diag [summary]` (exports an `ohf-report-*.zip`)
   - Updates: `/update` (check GitHub Releases), `/update-install` (install a release found by `/update`)
   - `/help` (`/?`), `/quit` (`/q`, `/exit`)
