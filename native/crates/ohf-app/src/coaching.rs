@@ -185,6 +185,8 @@ impl SessionEfficiencySummary {
             "Live session efficiency"
         } else if self.completed {
             "Session efficiency"
+        } else if self.end_reason.as_deref() == Some("replaced") {
+            "Session efficiency (replaced)"
         } else {
             "Session efficiency (link lost)"
         };
@@ -364,7 +366,7 @@ impl ActiveSessionTrack {
                 .saturating_add(self.last_harq_rx.saturating_sub(self.harq_rx_start)),
             ended: end_reason.is_some(),
             completed: end_reason
-                .is_some_and(|r| !matches!(r, Some("timeout") | Some("aborted"))),
+                .is_some_and(|r| !matches!(r, Some("timeout") | Some("aborted") | Some("replaced"))),
             end_reason: end_reason.flatten().map(str::to_owned),
         })
     }
@@ -627,7 +629,7 @@ impl CoachingMonitor {
             });
             if !same_session {
                 if let Some(prev) = self.active_session.take() {
-                    if let Some(sum) = prev.build_summary(now, Some(st.last_disconnect_reason.as_deref())) {
+                    if let Some(sum) = prev.build_summary(now, Some(Some("replaced"))) {
                         self.last_session_efficiency = Some(sum.clone());
                         finished_summary = Some(sum);
                     }
@@ -1223,5 +1225,36 @@ mod tests {
         assert!(sum.ended && !sum.completed);
         assert_eq!(sum.end_reason.as_deref(), Some("timeout"));
         assert!(sum.one_line_summary().contains("link lost"));
+    }
+
+    #[test]
+    fn session_replacement_marks_previous_summary_not_completed() {
+        let mut mon = CoachingMonitor::default();
+        let t0 = Instant::now();
+        let mut st = sample_status();
+
+        st.state = "CONNECTED".into();
+        st.peer = Some("M9IAN".into());
+        st.session_id = 1;
+        st.narrow_only = true;
+        mon.on_link_status(&st, t0);
+
+        st.rx_channel_seq = 1;
+        st.rx_snr_db = Some(5.0);
+        st.bytes_tx_app = 96;
+        st.bytes_rx_app = 91;
+        mon.on_link_status(&st, t0 + Duration::from_secs(20));
+
+        // Peer reconnects directly with a new session_id (no IDLE / DISCONNECT in between).
+        // Even with a stale `last_disconnect_reason = None`, the replaced session must not
+        // report `completed: true`.
+        st.session_id = 2;
+        st.last_disconnect_reason = None;
+        let sum = mon
+            .on_link_status(&st, t0 + Duration::from_secs(30))
+            .expect("session replacement should emit summary for prior session");
+        assert!(sum.ended && !sum.completed);
+        assert_eq!(sum.end_reason.as_deref(), Some("replaced"));
+        assert!(sum.one_line_summary().contains("replaced"));
     }
 }

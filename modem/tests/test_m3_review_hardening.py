@@ -868,6 +868,52 @@ def test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81() ->
         assert eng._unacked_aborts[-1].frame.meta["epoch"] == epoch_before
     print("[PASS] rx_aborted cleared on reset/FIN, duplicate aborts ignored, lost aborts retried")
 
+
+def test_set_narrow_only_preserves_configured_wide_gears_issue_89() -> None:
+    from open_hf_l2.link_engine import OpenHFLinkEngine
+
+    class _NoopRig:
+        def get_dial_freq_hz(self):
+            return 14_115_000.0
+
+        def has_live_cat_freq(self) -> bool:
+            return True
+
+        def transmit(self, *args, **kwargs):
+            pass
+
+        def receive(self, timeout_sec: float = 0.05):
+            return None
+
+    eng = OpenHFLinkEngine(
+        "IW2OHX-15",
+        _NoopRig(),
+        narrow_only=False,
+        initial_gear="G4",
+        min_gear="G1",
+        max_gear="G6",
+        control_gear="G2",
+        cw_id_enabled=False,
+    )
+    # Redundant set_narrow_only(False) (e.g. BPQ BW2750 after every session) keeps active ACM.
+    eng.acm.current_idx = eng.acm.ladder.index(next(g for g in eng.acm.ladder if g.gear_id == "G5"))
+    assert eng.set_narrow_only(False) is True
+    assert eng.acm.current_gear.gear_id == "G5"
+    assert eng.acm.ladder[eng.acm.min_idx].gear_id == "G1"
+    assert eng.acm.ladder[eng.acm.max_idx].gear_id == "G6"
+    assert eng.control_gear == "G2"
+
+    # Switching narrow -> wide restores configured G4 / G1..G6 / G2, not hardcoded G2 / G0..G7 / G1.
+    assert eng.set_narrow_only(True) is True
+    assert eng.acm.current_gear.gear_id == "N1"
+    assert eng.set_narrow_only(False) is True
+    assert eng.acm.current_gear.gear_id == "G4"
+    assert eng.acm.ladder[eng.acm.min_idx].gear_id == "G1"
+    assert eng.acm.ladder[eng.acm.max_idx].gear_id == "G6"
+    assert eng.control_gear == "G2"
+    print("[PASS] set_narrow_only preserves configured wide gears (#89)")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -882,4 +928,5 @@ if __name__ == "__main__":
     test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81()
     test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
     test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
+    test_set_narrow_only_preserves_configured_wide_gears_issue_89()
     print("[PASS] All M3 review hardening tests passed!")

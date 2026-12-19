@@ -904,15 +904,24 @@ class OpenHFLinkEngine:
                             "live CAT frequency is unknown or outside § 97.221(b) ACDS wide subbands."
                         )
                         return False
+            was_narrow = self.narrow_only
             self.narrow_only = want_narrow
             self._base_narrow_only = want_narrow
             self._session_forced_narrow = False
-            if self.narrow_only:
-                self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
-                self.control_gear = "N1"
-            else:
-                self.acm = ACMController(initial_gear="G2", min_gear="G0", max_gear="G7", narrow_only=False)
-                self.control_gear = "G1"
+            if want_narrow != was_narrow:
+                if self.narrow_only:
+                    self.acm = ACMController(initial_gear="N1", min_gear="G0", max_gear="N3", narrow_only=True)
+                    self.control_gear = "N1"
+                else:
+                    self.acm = ACMController(
+                        initial_gear=self._init_initial_gear,
+                        min_gear=self._init_min_gear,
+                        max_gear=self._init_max_gear,
+                        narrow_only=False,
+                    )
+                    self.control_gear = (
+                        "G1" if self._init_control_gear in ("N1", "N2", "N3") else self._init_control_gear
+                    )
             return True
 
     def _restore_base_narrow_mode(self) -> None:

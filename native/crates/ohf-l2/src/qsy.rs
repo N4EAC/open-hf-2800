@@ -12,7 +12,9 @@ use crate::cbor::{
 };
 use crate::clock::MonoTime;
 
-pub const QSY_DEFAULT_FALLBACK_SEC: u16 = 15;
+/// Default wait on the target frequency before rolling back. Sized to 30 s so 500 Hz `N1`/`G0`
+/// bursts (4.3-12.7 s) plus turnaround/BUSY hold have room for a retry on the new channel.
+pub const QSY_DEFAULT_FALLBACK_SEC: u16 = 30;
 pub const QSY_MIN_FALLBACK_SEC: u16 = 6;
 pub const QSY_MAX_FALLBACK_SEC: u16 = 60;
 pub const QSY_SAME_BAND_AUTO_MAX_DELTA_HZ: f64 = 25_000.0;
@@ -558,6 +560,14 @@ mod tests {
             cbor_kv("freq_hz", CborValue::Integer(144_390_000u64.into())),
         ];
         assert!(unpack_qsy_req_meta(&bad_meta).is_err());
+
+        // Omitted fallback_sec defaults to QSY_DEFAULT_FALLBACK_SEC (30 s for 500 Hz safety margin).
+        assert_eq!(QSY_DEFAULT_FALLBACK_SEC, 30);
+        let default_fb_meta = vec![
+            cbor_kv("qid", CborValue::Integer(2u64.into())),
+            cbor_kv("freq_hz", CborValue::Integer(7_057_000u64.into())),
+        ];
+        assert_eq!(unpack_qsy_req_meta(&default_fb_meta).unwrap().fallback_sec, 30);
 
         // QSY_ACK stages round-trip
         for (stage, ok, reason) in [
