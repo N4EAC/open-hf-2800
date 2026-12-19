@@ -869,6 +869,64 @@ def test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81() ->
     print("[PASS] rx_aborted cleared on reset/FIN, duplicate aborts ignored, lost aborts retried")
 
 
+def test_abort_retries_defer_while_in_flight_is_active_pr93() -> None:
+    """PR 93 parity: mirrors Rust `abort_retries_defer_while_in_flight_is_active`."""
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FrameType, L2Frame
+    from open_hf_l2.link_engine import CAP_STREAM_ABORT
+
+    eng = OpenHFLinkEngine("K5PO", SimRigBackend(SimHFChannelHub(), "K5PO"), cw_id_enabled=False)
+    eng.ack_timeout_sec = 4.0
+    with eng._lock:
+        eng.state = "CONNECTED"
+        eng.peer_addr = CallsignAddress.parse("NT7S")
+        eng.peer_capabilities = [CAP_STREAM_ABORT]
+        eng.session_id = 7
+        eng.open_stream(2).tx_buf = bytearray(b"payload")
+    eng.abort_stream(2, "tx")
+    with eng._lock:
+        seq = eng._unacked_aborts[-1].seq
+        eng._pending_control_tx.clear()  # initial send transmitted
+        data = L2Frame(
+            ftype=FrameType.DATA, src=CallsignAddress.parse("K5PO"), dst=CallsignAddress.parse("NT7S"),
+            seq=20975, session_id=7, stream_id=2, payload=b"x",
+        )
+        eng._set_in_flight(data, "N1", 57)
+
+    # Even well past 2 * ack_timeout_sec, do not re-queue STREAM_RESUME while data is in flight.
+    eng._service_abort_retries(1000.0)
+    eng._service_abort_retries(1020.0)
+    with eng._lock:
+        assert not eng._pending_control_tx, "must defer STREAM_RESUME abort retry while a frame is in flight"
+        assert eng._unacked_aborts[0].retries == 0
+        eng._in_flight = None
+
+    # Once in_flight clears, the abort retry runs on schedule.
+    eng._service_abort_retries(1020.0)
+    eng._service_abort_retries(1029.0)
+    with eng._lock:
+        assert any(p.frame.seq == seq for p in eng._pending_control_tx), "abort retry must resume once in_flight clears"
+        assert eng._unacked_aborts[0].retries == 1
+    eng.stop()
+    print("[PASS] abort retries defer while a frame is in flight (PR 93 parity)")
+
+
+def test_band_calling_freqs_match_rust_ohf_rig_table_pr91() -> None:
+    """PR 91: Python BAND_CALLING_FREQS_HZ must equal Rust `ohf_rig::BAND_CALLING_FREQS_HZ` (30 m moved to 10.145 MHz)."""
+    import re
+    from pathlib import Path
+
+    from open_hf_l2.rig_io import BAND_CALLING_FREQS_HZ
+
+    src = (Path(__file__).resolve().parents[2] / "native/crates/ohf-rig/src/lib.rs").read_text()
+    body = src.split("pub const BAND_CALLING_FREQS_HZ", 1)[1].split("];", 1)[0]
+    rust = {k: float(v.replace("_", "")) for k, v in re.findall(r'\("([^"]+)",\s*([0-9_\.]+)\)', body)}
+    assert rust, "failed to parse the Rust table"
+    assert BAND_CALLING_FREQS_HZ == rust, f"Python/Rust calling table drift: py={BAND_CALLING_FREQS_HZ} rust={rust}"
+    assert BAND_CALLING_FREQS_HZ["30m"] == 10_145_000.0
+    print("[PASS] Python/Rust calling-frequency tables match (PR 91)")
+
+
 def test_set_narrow_only_preserves_configured_wide_gears_issue_89() -> None:
     from open_hf_l2.link_engine import OpenHFLinkEngine
 
@@ -1058,6 +1116,8 @@ if __name__ == "__main__":
     test_stream_abort_epoch_cap_gate_and_mixed_burst_pr81()
     test_stream_abort_no_double_flip_lost_rx_abort_and_thread_safety_pr81()
     test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
+    test_abort_retries_defer_while_in_flight_is_active_pr93()
+    test_band_calling_freqs_match_rust_ohf_rig_table_pr91()
     test_set_narrow_only_preserves_configured_wide_gears_issue_89()
     test_busy_crest_db_ignores_muted_zero_blocks()
     test_upstream_rail_clipping_detector_pr92()

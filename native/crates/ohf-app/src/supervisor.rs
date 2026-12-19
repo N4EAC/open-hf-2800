@@ -46,8 +46,22 @@ fn configure_child_command(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn configure_child_command(_cmd: &mut Command) {}
 
-/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing, crashing, or
-/// force-killing `ohf-gui` always terminates the supervised `ohf-modemd` and its child `rigctld`.
+#[cfg(test)]
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` from the Windows SDK.
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+/// Job limit flags for the supervised `ohf-modemd`. Deliberately *not* kill-on-close: if `ohf-gui`
+/// crashes or is force-killed, the OS closes the job handle and the daemon's stdin pipe at the same
+/// moment, and a kill-on-close job would `TerminateProcess` the daemon before its stdin-EOF
+/// dead-man path can drop PTT — leaving a CAT-keyed rig stuck on the air. The daemon exits on its
+/// own after unkeying, and its managed `rigctld` lives in the daemon's own kill-on-close job. The
+/// job here is only used by [`SupervisedDaemon::stop`] to terminate a hung daemon tree explicitly.
+fn daemon_job_limit_flags() -> u32 {
+    0
+}
+
+/// Windows Job Object grouping the supervised `ohf-modemd` tree so [`SupervisedDaemon::stop`] can
+/// terminate a hung daemon together with any children (see [`daemon_job_limit_flags`]).
 #[cfg(windows)]
 struct WinJobGuard {
     handle: *mut std::ffi::c_void,
@@ -60,12 +74,11 @@ unsafe impl Sync for WinJobGuard {}
 
 #[cfg(windows)]
 impl WinJobGuard {
-    fn create_kill_on_close() -> Option<Self> {
+    fn create(limit_flags: u32) -> Option<Self> {
         use std::ffi::c_void;
         use std::mem::{size_of, zeroed};
 
         const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
         #[repr(C)]
         struct BasicLimitInfo {
@@ -117,7 +130,7 @@ impl WinJobGuard {
                 return None;
             }
             let mut info: ExtendedLimitInfo = zeroed();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.basic_limit_information.limit_flags = limit_flags;
             let ok = SetInformationJobObject(
                 job,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -143,6 +156,19 @@ impl WinJobGuard {
             let _ = AssignProcessToJobObject(self.handle, child.as_raw_handle().cast::<c_void>());
         }
     }
+
+    /// Terminate every process still in the job (used only after a graceful stop timed out).
+    fn terminate(&self) {
+        use std::ffi::c_void;
+        extern "system" {
+            fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -166,11 +192,13 @@ struct WinJobGuard;
 
 #[cfg(not(windows))]
 impl WinJobGuard {
-    fn create_kill_on_close() -> Option<Self> {
+    fn create(_limit_flags: u32) -> Option<Self> {
         None
     }
 
     fn assign_child(&self, _child: &Child) {}
+
+    fn terminate(&self) {}
 }
 
 /// Wait (up to `timeout`) until all non-zero local TCP ports previously owned by a stopped daemon
@@ -855,8 +883,8 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     args
 }
 
-/// Manages a supervised child daemon process. Dropping closes `stdin` so the daemon unkeys & exits,
-/// and on Windows closes the kill-on-close Job Object handle so crashes/force-kills leave no orphans.
+/// Manages a supervised child daemon process. Dropping closes `stdin` so the daemon unkeys & exits;
+/// a GUI crash closes the same pipe, so the daemon's stdin-EOF dead-man unkeys and exits on its own.
 pub struct SupervisedDaemon {
     child: Child,
     // Kept open for the lifetime of the GUI — closing this triggers the daemon's dead-man switch!
@@ -906,7 +934,7 @@ impl SupervisedDaemon {
             .stderr(Stdio::piped());
         configure_child_command(&mut cmd);
 
-        let win_job = WinJobGuard::create_kill_on_close();
+        let win_job = WinJobGuard::create(daemon_job_limit_flags());
         let mut child = cmd.spawn()?;
         if let Some(ref job) = win_job {
             job.assign_child(&child);
@@ -1068,8 +1096,11 @@ impl SupervisedDaemon {
         }
         if !exited {
             let _ = self.child.kill();
-            // Closing the Windows Job Object guarantees any child tree (e.g. managed rigctld) exits.
-            self.win_job.take();
+            // The graceful stop timed out: explicitly terminate the whole daemon tree (e.g. a
+            // managed rigctld) through the Job Object, then release it.
+            if let Some(job) = self.win_job.take() {
+                job.terminate();
+            }
             let kill_deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < kill_deadline {
                 if let Ok(Some(_)) = self.child.try_wait() {
@@ -1566,6 +1597,17 @@ mod tests {
         let off_args = build_daemon_args(&cfg, None);
         assert!(!off_args.iter().any(|a| a == "--save-failed-wavs"));
         assert!(!off_args.iter().any(|a| a == "--max-failed-wavs"));
+    }
+
+    #[test]
+    fn daemon_job_is_not_kill_on_close_so_stdin_deadman_can_unkey() {
+        // A kill-on-close job would TerminateProcess ohf-modemd the instant ohf-gui crashes,
+        // before its stdin-EOF dead-man can drop PTT (stuck CAT-keyed transmitter).
+        assert_eq!(
+            daemon_job_limit_flags() & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0,
+            "supervised daemon job must not kill on close"
+        );
     }
 
     #[test]

@@ -345,7 +345,7 @@ Global **Narrow+OHFD** calling presets are kept clear of every Wide default so w
 | **160m** | **`1.8500`** | **`1.8450`** | `1.8450` | `1.8450` | Above `1.840–1.843` FT8; nighttime NVIS/top-band. US: General/Extra. |
 | **80m** | **`3.5850`** | **`3.5810`** | `3.5810` | **`3.6350`** | Narrow clear of `3.581` wide & `3.590` R1 ACDS. US wide above JS8 (`3.578`) & below § 97.221 ACDS (`3.585–3.600`); R1/R3/UK wide above `3.600–3.620` ACDS & `3.630` DV. US: General/Extra. |
 | **60m** | **`5.3540`** *(non-US)* | **Ch 1–5** *(below)* | `5.3570` *(WRC-15)* | `5.3570` *(R1/R3)*<br>`5.3670` & `5.4035` *(UK)* | US § 97.303(h) 5 discrete USB-D channels: **`5.3305 / 5.3465 / 5.3570 / 5.3715 / 5.4035`** (Ch 2 `5.3465` & Ch 4 `5.3715` are quiet shared Narrow/OHFD; General/Extra, 100 W ERP max, secondary). Non-US Narrow `5.3540` sits below `5.357` wide/FT8. |
-| **40m** | **`7.0440`** | **`7.0880`** | `7.0880` | **`7.0550`** | **Primary regional / NVIS test band.** Narrow clear of `7.0475` FT4 & both Wide defaults. US wide clear of FT8/JS8 (`7.074`/`7.078`) & ACDS (`7.100`). US: General/Extra. |
+| **40m** | **`7.0440`** | **`7.0880`** | `7.0880` | **`7.0580`** | **Primary regional / NVIS test band.** Narrow clear of `7.0475` FT4 & both Wide defaults. US wide clear of FT8/JS8 (`7.074`/`7.078`) & ACDS (`7.100`); R1/R3/UK wide clears `7.058` LSB activity. US: General/Extra. |
 | **30m** | **`10.1450`** | *(Narrow-only)* | *(Narrow-only)* | *(Narrow-only)* | 500 Hz etiquette globally; clear of JS8 (`10.130`), FT8 (`10.136`), WSPR/FT4 (`10.140`), PSK31 (`10.142`), and VARA (`10.144`). US: General/Extra (200 W max). |
 | **20m** | **`14.0850`** | **`14.1450`** | `14.1450` | `14.1450` | **Unified global 20m wide calling channel** (fits US `≤14.150`, UK/IARU `14.125–14.350`; clear of `14.100` IBP & `14.101–14.112` ACDS; QSY off-channel for long sessions). Narrow sits below `14.089` ACDS. US: General/Extra. |
 | **17m** | **`18.1062`** | **`18.0950`** | `18.0950` | **`18.1220`** | Global DX Narrow clears WSPR & `18.109` IBP guard. US/R2 wide below `18.100` FT8 & `18.105–18.110` ACDS (§ 97.305(c) prohibits data above `18.1105` in US). R1/R3/UK wide above `18.111–18.120` ACDS. US: General/Extra. |
@@ -355,7 +355,7 @@ Global **Narrow+OHFD** calling presets are kept clear of every Wide default so w
 | **6m** | **`50.3350`** | **`50.3300`** | `50.3300` | `50.3300` | Clear of `50.313` FT8, `50.318` FT4/JS8, & `50.323` FT8 DX. US `50.0–50.1` is CW-only (§ 97.305(c)); **Tech** / General / Extra. |
 | **4m** | **`70.2750`** *(UK)* | — | — | `70.2700` *(uk-rsgb)* | UK 4m MGM CoA (clear of `70.154` FT8); `uk-rsgb` profile only. |
 
-*Note:* The **`unrestricted`** profile (`wide_max_bw_hz = 2800`) includes all global Narrow+OHFD presets above plus `1.8450`, both `3.5810` & `3.6350` (80m), `5.3570` (60m), both `7.0550` & `7.0880` (40m), `14.1450`, `18.0950`, `21.1650`, `24.9080`, `28.1100`, and `50.3300` MHz.
+*Note:* The **`unrestricted`** profile (`wide_max_bw_hz = 2800`) includes all global Narrow+OHFD presets above plus `1.8450`, both `3.5810` & `3.6350` (80m), `5.3570` (60m), both `7.0580` & `7.0880` (40m), `14.1450`, `18.0950`, `21.1650`, `24.9080`, `28.1100`, and `50.3300` MHz.
 
 ---
 

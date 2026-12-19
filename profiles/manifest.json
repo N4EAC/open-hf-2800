@@ -1,65 +1,65 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-19T16:30:00Z",
+  "updated_utc": "2026-12-19T20:20:00Z",
   "profiles": [
     {
       "id": "us-fcc",
       "name": "United States (FCC Part 97)",
       "iaru_region": 2,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2024-01-08",
       "file": "us-fcc.toml",
-      "sha256": "c73b083330c2e950f3b164151e38ac353b60c78dd40b22786cf9bb12234e696f",
+      "sha256": "8349d86a68457fcf99229e9a0f18cc94115f4ce1f1ed4aeb2894478775952615",
       "summary": "US FCC Part 97 legal subbands (2.8 kHz max, 60m discrete channels, \u00a7 97.221 ACDS, \u00a7 97.119 10-min ID)."
     },
     {
       "id": "uk-rsgb",
       "name": "United Kingdom (Ofcom / RSGB)",
       "iaru_region": 1,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2026-01-25",
       "file": "uk-rsgb.toml",
-      "sha256": "624226cae6476848aee44d7924708c9a9189e70c94003a8adef036266b7aa827",
+      "sha256": "9d91873e1d5facb28cb78deec5ea20c121dfea916674b4d22618f3eb5d69af2e",
       "summary": "UK Ofcom licence + RSGB 2026 bandplan (2.7 kHz wide & 500/200 Hz narrow segments, UK 60m bandlets, 6m/4m, 15-min ID)."
     },
     {
       "id": "iaru-r1",
       "name": "IARU Region 1 (Europe / Africa)",
       "iaru_region": 1,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2026-01-01",
       "file": "iaru-r1.toml",
-      "sha256": "fa9324e60b2ade640db56d5df6fbbd15e52ea822a73fa099dc8f39830cdad62b",
+      "sha256": "13a656aa9bb13d3039fe6aae7d43afc0ec4ba41fa241a549daffd0b255ca47ac",
       "summary": "General IARU Region 1 HF bandplan (2.7 kHz wide & 500 Hz narrow segments, WRC-15 60m, 10-min ID)."
     },
     {
       "id": "iaru-r2",
       "name": "IARU Region 2 (Americas, Non-US)",
       "iaru_region": 2,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2026-01-01",
       "file": "iaru-r2.toml",
-      "sha256": "00dd40009ea727d2abc2b2112aebc03895cb15cb205a6585d24817e8c963d882",
+      "sha256": "3cadbba2e9b706552dfcb8c7d4b4db91c0315ff64ff115a5ed6931a9a9dbc2c5",
       "summary": "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
     },
     {
       "id": "iaru-r3",
       "name": "IARU Region 3 (Asia-Pacific)",
       "iaru_region": 3,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2026-01-01",
       "file": "iaru-r3.toml",
-      "sha256": "bb5944bb923c823387f7ee9cd663424de911228e31b5fb05763613e4abad487d",
+      "sha256": "e014841d3a0a3a8f552d18c477f6109d7c03171b08705dca0bdea4ed2bf3edb9",
       "summary": "General IARU Region 3 HF bandplan (Asia-Pacific, 2.7 kHz wide & 500 Hz narrow tiers, WRC-15 60m)."
     },
     {
       "id": "unrestricted",
       "name": "Unrestricted (Operator Responsibility)",
       "iaru_region": 0,
-      "revision": "2026-12-19",
+      "revision": "2026-12-19.2",
       "effective_date": "2026-01-01",
       "file": "unrestricted.toml",
-      "sha256": "3fd65eec6e28b90633fd8fc2811061d7592a724b5d044dd7ffd98b28e5104441",
+      "sha256": "e42d84af41a6d1881423ea28275151a25bc6aeb73fe1fbed8e26594f9d4a7136",
       "summary": "No statutory subband blocks; keeps NCDXF/IARU beacon keep-out warnings and editable global calling presets."
     }
   ]

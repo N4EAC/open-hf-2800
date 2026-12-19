@@ -1379,10 +1379,9 @@ fn main() -> ExitCode {
                     cli.ohfd_center_hz as f64,
                 ));
                 let eng_pause = Arc::clone(&engine);
-                svc.set_pause_scans_fn(Some(Arc::new(move || {
-                    let st = eng_pause.get_status();
-                    st.state != "IDLE" || st.rx_scans_shed_recent > 0
-                })));
+                // Polled per audio block once the scan cooldown elapses: use the cheap accessor,
+                // not a full `get_status()` snapshot.
+                svc.set_pause_scans_fn(Some(Arc::new(move || eng_pause.ohfd_scans_should_pause())));
                 api.set_ohfd(Arc::clone(&svc), tx_fn);
                 Some(svc)
             }

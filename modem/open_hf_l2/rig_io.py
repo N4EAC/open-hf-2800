@@ -105,7 +105,7 @@ BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "60m5": 5_403_500.0,      # US 60m Ch 5 USB dial (center 5405.0 kHz)
     "60mch5": 5_403_500.0,
     "40m": 7_088_000.0,
-    "30m": 10_133_000.0,
+    "30m": 10_145_000.0,  # PR 91: unified Narrow+OHFD 30 m calling dial (matches Rust ohf-rig)
     "20m": 14_145_000.0,
     "17m": 18_095_000.0,
     "15m": 21_165_000.0,
@@ -570,6 +570,10 @@ class _StatBaseline:
 
 class ChannelBusyDetector:
     """Mode-independent SSB passband channel-busy detector for LBT & Winlink BUSY.
+
+    Deliberate Rust/Python difference: Rust `ohf-modemd` excludes the OHFD beacon sub-band
+    (ohfd_center +/-120 Hz) from BUSY in Narrow mode (`effective_busy_exclude_band`, ohf-l2). The
+    Python reference has no OHFD receiver, so it always monitors the whole passband.
 
     Detects non-protocol HF activity (CW, FT8/WSJT, RTTY, PSK, SSB voice, VARA, wideband data)
     across any receiver filter width (500 Hz narrow through 2.8 kHz wide) using an adaptive

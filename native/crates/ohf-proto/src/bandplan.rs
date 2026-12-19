@@ -1052,22 +1052,28 @@ mod tests {
         ("us-fcc", "2026-12-14", "839abf06c130a54e2a23ee56ac13d0a8247006c8f105fce6d9d665f9f5a3e6f4"),
         ("us-fcc", "2026-12-15", "ae3928ac146f57ef1b5646bb35d65fb27b8bc104406a0be7f1f195d8c0ca3032"),
         ("us-fcc", "2026-12-19", "c73b083330c2e950f3b164151e38ac353b60c78dd40b22786cf9bb12234e696f"),
+        ("us-fcc", "2026-12-19.2", "8349d86a68457fcf99229e9a0f18cc94115f4ce1f1ed4aeb2894478775952615"),
         ("uk-rsgb", "2026-12-13", "13c454a55f0af78db72fbae02e9d9098a4651c9bffb7bf5e8d87bf018bc3d0f0"),
         ("uk-rsgb", "2026-12-14", "c91e6c96747d539ffeffd1cd60f18e5a83655d0f65291d9f2f8eed45bfbb5b03"),
         ("uk-rsgb", "2026-12-15", "7cc30a2a2cbc812f07e7121d9203db5d83f5ce54b6746e2c2ba0344b08f3f807"),
         ("uk-rsgb", "2026-12-19", "624226cae6476848aee44d7924708c9a9189e70c94003a8adef036266b7aa827"),
+        ("uk-rsgb", "2026-12-19.2", "9d91873e1d5facb28cb78deec5ea20c121dfea916674b4d22618f3eb5d69af2e"),
         ("iaru-r1", "2026-12-13", "2c0e9700b3c58432032bcec24429528918bec315ad77a3ceb0a8adc9dbb64cd5"),
         ("iaru-r1", "2026-12-15", "298d62855d0bc1a19c052d7599ba11a7acdec158c48bc27b90528df124717526"),
         ("iaru-r1", "2026-12-19", "fa9324e60b2ade640db56d5df6fbbd15e52ea822a73fa099dc8f39830cdad62b"),
+        ("iaru-r1", "2026-12-19.2", "13a656aa9bb13d3039fe6aae7d43afc0ec4ba41fa241a549daffd0b255ca47ac"),
         ("iaru-r2", "2026-12-13", "d60c9eaaa78ea5e56ab906f43be9724c3fa76aab61b58e793925d88d8c0b0d5d"),
         ("iaru-r2", "2026-12-15", "29867cb3a794c196b7b1dc870bcd5415b6e5f6b56d6cdadafacde79aaac7ac8d"),
         ("iaru-r2", "2026-12-19", "00dd40009ea727d2abc2b2112aebc03895cb15cb205a6585d24817e8c963d882"),
+        ("iaru-r2", "2026-12-19.2", "3cadbba2e9b706552dfcb8c7d4b4db91c0315ff64ff115a5ed6931a9a9dbc2c5"),
         ("iaru-r3", "2026-12-13", "12fe0b95b9e8c25ea2d3ff343e036f7adba44c23d6edf1e7e4ddfab079a0bfd2"),
         ("iaru-r3", "2026-12-15", "572cde9fb4597e1be1993a84a02f5f440c71169e01e6ce02a9945113d0326567"),
         ("iaru-r3", "2026-12-19", "bb5944bb923c823387f7ee9cd663424de911228e31b5fb05763613e4abad487d"),
+        ("iaru-r3", "2026-12-19.2", "e014841d3a0a3a8f552d18c477f6109d7c03171b08705dca0bdea4ed2bf3edb9"),
         ("unrestricted", "2026-12-13", "bf4d949ea9b927a84dd3be63d3bc879cafe993f36359aa2b110d7dad61ef0b00"),
         ("unrestricted", "2026-12-15", "2916c2e833fcc238172e1a0b099d806c4146c1e882286d9ce3c4bf63bedda98f"),
         ("unrestricted", "2026-12-19", "3fd65eec6e28b90633fd8fc2811061d7592a724b5d044dd7ffd98b28e5104441"),
+        ("unrestricted", "2026-12-19.2", "e42d84af41a6d1881423ea28275151a25bc6aeb73fe1fbed8e26594f9d4a7136"),
     ];
 
     #[test]
@@ -1114,7 +1120,7 @@ mod tests {
         let uk = builtin_profile("uk-rsgb").unwrap();
         assert_eq!(uk.resolve_calling_preset("80m"), Some((3_635_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("80m n"), Some((3_585_000.0, CallingMode::Narrow)));
-        assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_055_000.0, CallingMode::Wide)));
+        assert_eq!(uk.resolve_calling_preset("40m wide"), Some((7_058_000.0, CallingMode::Wide)));
         assert_eq!(uk.resolve_calling_preset("40m narrow"), Some((7_044_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("30m"), Some((10_145_000.0, CallingMode::Narrow)));
         assert_eq!(uk.resolve_calling_preset("4m n"), Some((70_275_000.0, CallingMode::Narrow)));

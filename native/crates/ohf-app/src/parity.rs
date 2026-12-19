@@ -33,6 +33,7 @@ pub enum UiFeature {
     PskReporterSpotting,
     DeepSnrOhfd,
     IgateFanout,
+    PerBandTxGain,
 }
 
 impl UiFeature {
@@ -62,6 +63,7 @@ impl UiFeature {
         Self::PskReporterSpotting,
         Self::DeepSnrOhfd,
         Self::IgateFanout,
+        Self::PerBandTxGain,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -91,6 +93,7 @@ impl UiFeature {
             Self::PskReporterSpotting => "Opt-In PSKReporter Spotting (receiver-only)",
             Self::DeepSnrOhfd => "Deep-SNR OHFD30/60/120 Beacon & Telemetry (2600 Hz)",
             Self::IgateFanout => "Opt-In iGate Fan-Out (APRS-IS, SondeHub, PSKReporter OHFD)",
+            Self::PerBandTxGain => "Per-Band Digital TX Gain (remembered & applied on band change)",
         }
     }
 }
@@ -187,7 +190,8 @@ mod tests {
                 | UiFeature::CoordinatedCatQsy
                 | UiFeature::PskReporterSpotting
                 | UiFeature::DeepSnrOhfd
-                | UiFeature::IgateFanout => seen.contains(&f),
+                | UiFeature::IgateFanout
+                | UiFeature::PerBandTxGain => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

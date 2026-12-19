@@ -1143,6 +1143,12 @@ class OpenHFLinkEngine:
             if self.state != "CONNECTED":
                 self._unacked_aborts.clear()
                 return
+            # Do not re-queue a STREAM_RESUME abort while a data/control frame is in flight: it
+            # collides with the peer's returning SACK in half-duplex (Rust `service_abort_retries`).
+            # This cannot starve retries: `_run_tick` handles the SACK (clearing `_in_flight`) before
+            # calling this, and only arms the next in-flight frame later in the same tick.
+            if self._in_flight is not None:
+                return
             timeout = max(1.0, self.ack_timeout_sec * 2.0)
             queued = {p.frame.seq for p in self._pending_control_tx if p.frame.ftype == FrameType.STREAM_RESUME}
             keep: list[_UnackedAbort] = []

@@ -910,6 +910,40 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
    `qsy_proposal_timing`.
 5. **Docs.** `docs/08` section 8 documents the HARD-CLIPPED upstream warning and `rail_check: skipped_tonal`.
 
+## PRs #91–#96, #98 (v0.6.0-beta.3 release batch): Claude's review fixes (2026-12-19)
+
+1. **PR 95: the Windows daemon job no longer kills on close.** With `KILL_ON_JOB_CLOSE`, a crashed
+   or force-killed `ohf-gui` closed the job and the daemon's stdin together, so `ohf-modemd` was
+   terminated before its stdin-EOF dead-man could drop PTT (a CAT-keyed rig stuck on the air). The
+   job now has no limit flags (`daemon_job_limit_flags`). `SupervisedDaemon::stop` calls
+   `TerminateJobObject` only after the 4 s graceful stop times out. The daemon's managed `rigctld`
+   is still in the daemon's own kill-on-close job. Test:
+   `daemon_job_is_not_kill_on_close_so_stdin_deadman_can_unkey` (the Windows calls themselves are
+   untested on Linux CI).
+2. **PR 93: abort-retry deferral now in Python too.** `_service_abort_retries` skips while
+   `_in_flight` is set, like Rust. This cannot starve retries: `run_tick` / `_run_tick` handle the
+   SACK (clearing in-flight) before the retry check, and arm the next data frame later in the
+   same tick. Test: `test_abort_retries_defer_while_in_flight_is_active_pr93`.
+3. **PR 91: Python 30 m calling dial is 10.145 MHz**, matching Rust. Test:
+   `test_band_calling_freqs_match_rust_ohf_rig_table_pr91` parses the Rust
+   `BAND_CALLING_FREQS_HZ` and compares the whole table. The ohf-bench scenarios still simulate at
+   10.133 MHz; that is a valid 30 m frequency, not a calling preset.
+4. **PR 93: BUSY guard band.** `sync_busy_ohfd_guard` pushes the exclusion to the backend only
+   when it changes (`applied_busy_exclude`). Previously every `emit_status` locked the BUSY
+   detector. `effective_busy_exclude_band` also drops the exclusion when a narrow slot's signal
+   (±200 Hz) overlaps the guard band, so that slot is never BUSY-blind. The default slots keep the
+   guard. Test: `busy_ohfd_guard_is_pushed_only_on_change_and_never_blinds_an_overlapping_slot`.
+5. **PR 93: the OHFD pause check is cheap.** `ohf-modemd` polls
+   `OpenHFLinkEngine::ohfd_scans_should_pause` (one state lock plus the RX-health snapshot) instead
+   of `get_status()` on every audio block. Test:
+   `ohfd_scans_should_pause_matches_link_status_predicate`, an equivalence test; the per-block
+   saving itself has no test.
+6. **PR 93: new `UiFeature::PerBandTxGain`**, wired in `GuiParity` and `TuiParity`.
+
+**Deliberate Rust/Python difference (documented):** the narrow-mode OHFD BUSY exclusion is
+Rust-only, because the Python reference has no OHFD receiver. It is commented in
+`effective_busy_exclude_band` (ohf-l2) and `ChannelBusyDetector` (`rig_io.py`).
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

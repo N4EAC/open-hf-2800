@@ -88,6 +88,9 @@ impl FrontendParity for TuiParity {
             UiFeature::IgateFanout => {
                 FeatureSupport::Supported("Tab 5 Setup opt-in APRS-IS iGate, SondeHub Amateur & PSKReporter OHFD fields + /igate command")
             }
+            UiFeature::PerBandTxGain => {
+                FeatureSupport::Supported("Tab 5 Setup TX Gain field and /tx-gain save the gain for the active band; applied automatically on band change")
+            }
         }
     }
 }

@@ -761,6 +761,25 @@ struct LastSentSack {
     retried: bool,
 }
 
+/// Half-width (Hz) of a 500 Hz narrow slot's occupied signal (about 400 Hz wide).
+const NARROW_SLOT_OCC_HALF_HZ: f64 = 200.0;
+
+/// BUSY exclusion band for the current mode: the OHFD guard band in Narrow mode only, and never
+/// when a configured narrow slot's signal overlaps it (that slot would otherwise be BUSY-blind).
+/// Rust-only: the Python reference has no OHFD receiver, so it never excludes a sub-band.
+fn effective_busy_exclude_band(
+    narrow_only: bool,
+    guard: Option<(f64, f64)>,
+    slots_hz: &[f32],
+) -> Option<(f64, f64)> {
+    let (lo, hi) = guard.filter(|_| narrow_only)?;
+    let overlaps = slots_hz.iter().any(|&f| {
+        let f = f64::from(f);
+        f + NARROW_SLOT_OCC_HALF_HZ > lo && f - NARROW_SLOT_OCC_HALF_HZ < hi
+    });
+    (!overlaps).then_some((lo, hi))
+}
+
 struct EngineState {
     local_addr: CallsignAddress,
     local_aliases: Vec<CallsignAddress>,
@@ -774,6 +793,9 @@ struct EngineState {
     session_forced_narrow: bool,
     narrow_locked: bool,
     ohfd_guard_band: Option<(f64, f64)>,
+    /// BUSY exclusion last pushed to the backend (`None` = never pushed). Lets `emit_status` skip
+    /// the backend call, which locks the BUSY detector, unless the exclusion actually changed.
+    applied_busy_exclude: Option<Option<(f64, f64)>>,
     unattended: bool,
     ignore_busy: bool,
     profile: Arc<BandplanProfile>,
@@ -2330,6 +2352,7 @@ impl OpenHFLinkEngine {
             session_forced_narrow: false,
             narrow_locked,
             ohfd_guard_band: None,
+            applied_busy_exclude: None,
             unattended,
             ignore_busy,
             profile,
@@ -4867,6 +4890,14 @@ impl OpenHFLinkEngine {
             Some(self.core.clock.now() - Duration::from_secs_f64(st.id_tracker.max_interval_sec + 10.0));
     }
 
+    /// True while OHFD deep-SNR scans should pause: a link is not idle, or the RX path recently
+    /// shed scans under CPU load. Cheap (one state lock + RX-health snapshot) so the OHFD worker can
+    /// poll it per audio block instead of building a full [`LinkStatus`] with `get_status`.
+    pub fn ohfd_scans_should_pause(&self) -> bool {
+        let busy_link = self.core.state.lock().unwrap().link_state != LinkState::Idle;
+        busy_link || self.core.backend.rx_health().rx_scans_shed_recent > 0
+    }
+
     /// Test helper: expose current link state.
     pub fn link_state(&self) -> LinkState {
         self.core.state.lock().unwrap().link_state
@@ -5102,13 +5133,15 @@ impl EngineCore {
     }
 
     fn sync_busy_ohfd_guard(&self) {
+        let slots = self.backend.get_narrow_slots_hz();
         let exclude = {
-            let st = self.state.lock().unwrap();
-            if st.narrow_only {
-                st.ohfd_guard_band
-            } else {
-                None
+            let mut st = self.state.lock().unwrap();
+            let exclude = effective_busy_exclude_band(st.narrow_only, st.ohfd_guard_band, &slots);
+            if st.applied_busy_exclude == Some(exclude) {
+                return;
             }
+            st.applied_busy_exclude = Some(exclude);
+            exclude
         };
         self.backend.set_busy_exclude_band_hz(exclude);
     }
@@ -10343,6 +10376,9 @@ impl EngineCore {
         // Do not re-queue a STREAM_RESUME abort while a data/control frame is in flight:
         // retransmitting it mid-exchange collides with the peer's returning SACK in half-duplex
         // (seen in the 2026-12-19 K5PO<->NT7S 15m log, 8-13 ms behind NT7S's SACKs).
+        // This cannot starve retries during continuous traffic: `run_tick` handles the SACK
+        // (clearing `in_flight`) before calling this, and only arms the next data frame later in
+        // the same tick. Python `_service_abort_retries` mirrors this deferral.
         if st.in_flight.is_some() {
             return;
         }
@@ -13614,6 +13650,84 @@ mod tests {
             st.apply_qsy_narrow_locked(false);
             assert_eq!(st.control_gear, expected, "QSY, configured {configured:?}");
         }
+    }
+
+    #[test]
+    fn busy_ohfd_guard_is_pushed_only_on_change_and_never_blinds_an_overlapping_slot() {
+        type Pushes = Arc<Mutex<Vec<Option<(f64, f64)>>>>;
+        struct ExcludeRig {
+            slots: Mutex<Vec<f32>>,
+            pushes: Pushes,
+        }
+        impl L2RigBackend for ExcludeRig {
+            fn transmit(&self, _bb: &[num_complex::Complex64], _usb: &[f64]) {}
+            fn receive(&self, _timeout: Duration) -> Option<RxBurstPacket> {
+                None
+            }
+            fn get_narrow_slots_hz(&self) -> Vec<f32> {
+                self.slots.lock().unwrap().clone()
+            }
+            fn set_narrow_slots_hz(&self, slots_hz: &[f64]) -> Option<Vec<f32>> {
+                let v: Vec<f32> = slots_hz.iter().map(|&f| f as f32).collect();
+                *self.slots.lock().unwrap() = v.clone();
+                Some(v)
+            }
+            fn set_busy_exclude_band_hz(&self, band_hz: Option<(f64, f64)>) {
+                self.pushes.lock().unwrap().push(band_hz);
+            }
+        }
+
+        let guard = Some((2480.0, 2720.0));
+        // Default slots (2250 Hz occupies up to 2450 Hz) keep the guard; a 2600 Hz slot drops it.
+        let defaults: Vec<f32> = ohf_proto::DEFAULT_NARROW_SLOTS_HZ.to_vec();
+        assert_eq!(effective_busy_exclude_band(true, guard, &defaults), guard);
+        assert_eq!(effective_busy_exclude_band(true, guard, &[600.0, 2600.0]), None);
+        assert_eq!(effective_busy_exclude_band(false, guard, &defaults), None);
+
+        let pushes: Pushes = Arc::new(Mutex::new(Vec::new()));
+        let rig = Arc::new(ExcludeRig {
+            slots: Mutex::new(defaults),
+            pushes: Arc::clone(&pushes),
+        });
+        let mut cfg = EngineConfig::new("NT7S");
+        cfg.narrow_only = true;
+        let eng = OpenHFLinkEngine::new(cfg, rig, None, None).unwrap();
+        pushes.lock().unwrap().clear();
+
+        eng.set_ohfd_guard_band_hz(guard);
+        for _ in 0..5 {
+            eng.core.emit_status();
+        }
+        assert_eq!(
+            *pushes.lock().unwrap(),
+            vec![guard],
+            "status emissions must not re-push an unchanged exclusion (it locks the BUSY detector)"
+        );
+
+        // A narrow slot inside the guard band must stay BUSY-monitored.
+        eng.set_narrow_slots_hz(&[600.0, 2600.0]).unwrap();
+        assert_eq!(pushes.lock().unwrap().last().copied(), Some(None));
+        eng.stop();
+    }
+
+    #[test]
+    fn ohfd_scans_should_pause_matches_link_status_predicate() {
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S");
+        let eng = OpenHFLinkEngine::new(EngineConfig::new("NT7S"), rig, None, None).unwrap();
+        let from_status = |e: &OpenHFLinkEngine| {
+            let st = e.get_status();
+            st.state != "IDLE" || st.rx_scans_shed_recent > 0
+        };
+        assert!(!eng.ohfd_scans_should_pause());
+        assert_eq!(eng.ohfd_scans_should_pause(), from_status(&eng));
+        for ls in [LinkState::Connecting, LinkState::Connected, LinkState::Disconnecting] {
+            eng.core.state.lock().unwrap().link_state = ls;
+            assert!(eng.ohfd_scans_should_pause(), "{ls:?}");
+            assert_eq!(eng.ohfd_scans_should_pause(), from_status(&eng), "{ls:?}");
+        }
+        eng.core.state.lock().unwrap().link_state = LinkState::Idle;
+        eng.stop();
     }
 
     #[test]

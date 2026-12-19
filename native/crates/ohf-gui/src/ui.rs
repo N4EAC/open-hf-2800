@@ -6597,6 +6597,9 @@ impl FrontendParity for GuiParity {
             UiFeature::IgateFanout => FeatureSupport::Supported(
                 "Setup opt-in APRS-IS iGate, SondeHub Amateur & PSKReporter OHFD toggles + host/port, env-only passcode status badge, and live counters in Setup & Deep-SNR tab",
             ),
+            UiFeature::PerBandTxGain => FeatureSupport::Supported(
+                "Setup and Step 4 Digital TX Gain sliders save the gain for the active band; the saved gain is applied automatically on band change",
+            ),
         }
     }
 }
