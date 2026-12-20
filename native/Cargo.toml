@@ -15,10 +15,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0-beta.3"
+version = "0.6.0-beta.5"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/NT7S/open-hf-2800"
+repository = "https://github.com/N4EAC/open-hf-2800"
 rust-version = "1.95"
 
 [workspace.dependencies]
