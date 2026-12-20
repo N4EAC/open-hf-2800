@@ -184,7 +184,7 @@ impl SetupField {
             Self::RemoteTelemetryPort => "Remote Telemetry Port",
             Self::AudioIn => "Audio Input Device",
             Self::AudioOut => "Audio Output Device",
-            Self::TxGain => "Digital TX Gain (0.05..1.00)",
+            Self::TxGain => "Digital TX Gain (0.05..5.00)",
             Self::PttKind => "PTT / CAT Driver (Enter=cycle)",
             Self::RigPath => "CAT / Serial Port / Rig Path",
             Self::BusySensitivity => "BUSY Sensitivity (Enter=toggle)",
@@ -1453,7 +1453,7 @@ impl TuiApp {
                 SetupField::AudioIn => st.config.audio_in = trimmed.to_owned(),
                 SetupField::AudioOut => st.config.audio_out = trimmed.to_owned(),
                 SetupField::TxGain => match trimmed.parse::<f32>() {
-                    Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
+                    Ok(g) if g.is_finite() && (0.05..=5.0).contains(&g) => {
                         let band = st
                             .link_status
                             .as_ref()
@@ -1462,7 +1462,7 @@ impl TuiApp {
                         st.config.set_tx_gain_for_band(band, g);
                         live_gain = Some(g);
                     }
-                    _ => err = Some("TX Gain must be 0.05..=1.50".into()),
+                    _ => err = Some("TX Gain must be 0.05..=5.00".into()),
                 },
                 SetupField::RigPath => match st.config.ptt_kind {
                     PttKind::Rigctld => {

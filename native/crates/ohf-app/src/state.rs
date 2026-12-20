@@ -3554,7 +3554,7 @@ impl AppController {
 
     pub fn set_tx_gain(&self, gain: f32) {
         let clamped = if gain.is_finite() {
-            gain.clamp(0.05, 1.0)
+            gain.clamp(0.05, 5.0)
         } else {
             return;
         };
@@ -3597,7 +3597,7 @@ impl AppController {
             self.stop_calibrate_tx();
             return;
         }
-        let gain = self.state.lock().unwrap().config.tx_gain.clamp(0.05, 1.0);
+        let gain = self.state.lock().unwrap().config.tx_gain.clamp(0.05, 5.0);
         let dur = duration_sec.clamp(1.0, 15.0);
         self.send_cmd_async(ControlCmd::CalibrateTx {
             mode,

@@ -467,7 +467,7 @@ impl L2RigBackend for UdpAudioBackend {
         if !gain.is_finite() {
             return self.get_tx_gain();
         }
-        let clamped = gain.clamp(0.05, 1.0);
+        let clamped = gain.clamp(0.05, 5.0);
         self.tx_gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
         clamped
     }

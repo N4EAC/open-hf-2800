@@ -391,7 +391,7 @@ Press **`3`** in `[NORMAL]` mode to open the **Roundtable** tab (active `#TALKGR
   - Calling: `/cq [text]`, `/autocq [start [interval_s] [timeout_m] [msg] | stop]`, `/beacon`, `/id`
   - Roundtable & Bulletins: `/join <#GROUP>`, `/leave <#GROUP>`, `/groups`, `/say <#GROUP> <message>`, `/relay [on|off|last [#GROUP]]`, `/bulletin list`, `/bulletin send <#GROUP|QST> <title> | <text>`, `/bulletin file <#GROUP|QST> <path>`, `/bulletin req <ORIG> <BID> [DST]`, `/bulletin fill <BID> [DST]`
   - Files & queue: `/file <path>`, `/cancel [seq|all]`, `/hold [on|off]`, `/tx-expire <seconds|off>`
-  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.145`, `/qsy 80m`, `/qsy 80m n`, `/qsy -3`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..1.50>`, `/ptt-test [ms]`
+  - Radio: `/qsy <freq|band|+kHz|-kHz>` (e.g. `/qsy 14.145`, `/qsy 80m`, `/qsy 80m n`, `/qsy -3`), `/qsy-peer <freq|band|+kHz|-kHz> [fallback_s] [--narrow] [--confirm]`, `/qsy-accept`, `/qsy-decline`, `/qsy-cancel`, `/narrow on|off`, `/tx-gain <0.05..5.00>`, `/ptt-test [ms]`
   - Bandplan profiles: `/profile` (list), `/profile <id>`, `/profile sync`, `/profile import [--force] <path.toml>`, `/profile duplicate <new-id> [name]`, `/profile enforce on|off`, `/profile reload`
   - Channel: `/busy <normal|low> [extra_offset_db]`, `/ignore-busy [on|off]`, `/clear-heard`
   - Deep-SNR OHFD & iGate: `/ohfd [status|log|on|off|freq <400..3200>|tx [OHFD30|OHFD60|OHFD120] [text]|dump]`, `/igate [status|aprs|sondehub|psk [on|off]]` (plus Tab **`7:OHFD`** hotkeys: `t` tier, `b`×2 transmit, `e` toggle RX, `v` 1s/2s scroll, `d` dump IQ, `c` clear list; see [docs/21](21-ohfd-deep-snr-and-igate-guide.md))

@@ -624,7 +624,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         "--backend".into(),
         if cfg.ptt_kind == PttKind::TciAudio { "tci".into() } else { cfg.audio_backend.clone() },
         "--tx-gain".into(),
-        format!("{:.2}", cfg.tx_gain.clamp(0.05, 1.0)),
+        format!("{:.2}", cfg.tx_gain.clamp(0.05, 5.0)),
         "--ptt".into(),
         cfg.ptt_kind.cli_name().into(),
         "--initial-gear".into(),

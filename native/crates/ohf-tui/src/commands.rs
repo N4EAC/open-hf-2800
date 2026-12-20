@@ -1162,10 +1162,10 @@ pub fn execute_input_line(
 
         "/tx-gain" => {
             let Some(val) = rest.first() else {
-                return CommandOutcome::Error("Usage: /tx-gain <0.05..1.50>".into());
+                return CommandOutcome::Error("Usage: /tx-gain <0.05..5.00>".into());
             };
             match val.parse::<f32>() {
-                Ok(g) if g.is_finite() && (0.05..=1.5).contains(&g) => {
+                Ok(g) if g.is_finite() && (0.05..=5.0).contains(&g) => {
                     match ctrl.set_tx_gain_for_active_band(g, true) {
                         Some(b) => CommandOutcome::Notice(format!(
                             "TX gain set to {g:.2} (saved for {b})."
@@ -1173,7 +1173,7 @@ pub fn execute_input_line(
                         None => CommandOutcome::Notice(format!("TX gain set to {g:.2}.")),
                     }
                 }
-                _ => CommandOutcome::Error("TX gain must be between 0.05 and 1.50".into()),
+                _ => CommandOutcome::Error("TX gain must be between 0.05 and 5.00".into()),
             }
         }
 

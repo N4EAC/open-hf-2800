@@ -1241,7 +1241,7 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /qsy-peer <target> [--confirm] /qsy-accept /qsy-decline /qsy-cancel"),
         Line::from("  /hold [on|off]                /ignore-busy [on|off]"),
         Line::from("  /busy <normal|low> [dB]       /tx-expire <sec|off>"),
-        Line::from("  /tx-gain <0.05..1.5>          /ptt-test [ms]"),
+        Line::from("  /tx-gain <0.05..5.0>          /ptt-test [ms]"),
         Line::from("  /cancel [seq|all]             /clear-heard"),
         Line::from("  /log <CALL> [rst_s] [rst_r]   /diag [summary]"),
         Line::from("  /update   /update-install     /quit"),

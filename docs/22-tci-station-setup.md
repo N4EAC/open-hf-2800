@@ -50,3 +50,11 @@ These are software interoperability tests against an AetherSDR-shaped mock. Actu
 ### AetherSDR 26.12.3 compatibility (beta.6)
 
 Beta.5 incorrectly treated the first reserved header word as a required incrementing packet counter. AetherSDR 26.12.3 leaves all eight reserved words zero. Only the first TX_CHRONO was processed (usually startup silence), then the modem falsely declared a stall, closed the session, and reported CAT offline. Beta.6 processes every valid chrono message, regardless of reserved-word values; WebSocket/TCP preserves message order. The mock now emits the released server's identical zero-filled headers, including a calibration regression lasting beyond the two-second stall deadline.
+
+### TX gain range (beta.7)
+
+Digital TX Gain accepts 0.05–5.00 as a linear amplitude multiplier (1.00 = unity). Both GUI sliders and TUI `/tx-gain` use this range, including live calibration and saved per-band settings. The existing output-sample limiter is unchanged.
+
+### Separate-audio DAX output discovery (beta.7)
+
+On macOS, the DAX output is named **AetherSDR TX**, not AetherSDR DAX 1. The latter is an RX-only input. CPAL 0.15.3 incorrectly used an input audio unit to query output configuration; the AetherSDR output-only device failed with Invalid property value and was omitted from the picker. Beta.7 upgrades CPAL to 0.16, whose query uses the correct direction. Live enumeration now lists AetherSDR TX as a 24 kHz output; refresh devices after installing the updated app. This verifies discovery, not RF output. The existing resampler converts modem audio to the device's rate.

@@ -245,14 +245,14 @@ pub trait L2RigBackend: Send + Sync {
         false
     }
 
-    /// Current digital TX gain (`0.05..=1.00`).
+    /// Current digital TX gain (`0.05..=5.00`).
     fn get_tx_gain(&self) -> f64 {
         1.0
     }
 
-    /// Update live digital TX gain (clamped to `0.05..=1.00`), returning applied value.
+    /// Update live digital TX gain (clamped to `0.05..=5.00`), returning applied value.
     fn set_tx_gain(&self, gain: f64) -> f64 {
-        gain.clamp(0.05, 1.0)
+        gain.clamp(0.05, 5.0)
     }
 
     /// PTT hardware watchdog ceiling in seconds.
@@ -870,7 +870,7 @@ impl L2RigBackend for SimRigBackend {
     }
 
     fn set_tx_gain(&self, gain: f64) -> f64 {
-        let clamped = gain.clamp(0.05, 1.0);
+        let clamped = gain.clamp(0.05, 5.0);
         self.state.lock().unwrap().tx_gain = clamped;
         clamped
     }

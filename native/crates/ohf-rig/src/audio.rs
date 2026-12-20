@@ -90,8 +90,13 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
         .map_err(|e| AudioError::Host(e.to_string()))?;
     for (idx, dev) in devices.enumerate() {
         let name = dev.name().unwrap_or_else(|_| format!("dev-{idx}"));
-        let in_cfg = pick_stream_config(&dev, true).ok();
-        let out_cfg = pick_stream_config(&dev, false).ok();
+        let in_result = pick_stream_config(&dev, true);
+        let out_result = pick_stream_config(&dev, false);
+        if let (Err(input), Err(output)) = (&in_result, &out_result) {
+            eprintln!("[audio-probe] Skipping {name}: input: {input}; output: {output}");
+        }
+        let in_cfg = in_result.ok();
+        let out_cfg = out_result.ok();
         let is_in = in_cfg.is_some();
         let is_out = out_cfg.is_some();
         if !is_in && !is_out {
@@ -1458,7 +1463,7 @@ impl SoundcardRigBackend {
         let cat = CatPoller::new(ptt_trait);
 
         let tx_gain = if cfg.tx_gain.is_finite() {
-            cfg.tx_gain.clamp(0.05, 1.0)
+            cfg.tx_gain.clamp(0.05, 5.0)
         } else {
             0.5
         };
@@ -2508,7 +2513,7 @@ impl L2RigBackend for SoundcardRigBackend {
         if !gain.is_finite() {
             return self.get_tx_gain();
         }
-        let clamped = gain.clamp(0.05, 1.0);
+        let clamped = gain.clamp(0.05, 5.0);
         self.tx_gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
         clamped
     }

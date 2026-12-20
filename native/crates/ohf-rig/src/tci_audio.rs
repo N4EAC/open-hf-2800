@@ -733,6 +733,30 @@ mod tests {
     }
 
     #[test]
+    fn gain_five_reaches_tci_audio_at_startup_and_after_live_adjustment() {
+        let mock = Mock::start();
+        let session = mock.session();
+        let backend = SoundcardRigBackend::open(SoundcardConfig {
+            tci_audio: Some(session),
+            tx_gain: 5.0,
+            ptt_lead_ms: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(backend.get_tx_gain(), 5.0);
+        for (gain, peak_expected) in [(5.0, 0.1_f32), (2.0, 0.04_f32)] {
+            assert_eq!(backend.set_tx_gain(gain), gain);
+            while mock.audio.try_recv().is_ok() {}
+            backend.transmit(&[], &[0.02; 2400]);
+            assert!(!backend.was_tx_aborted());
+            let peak = mock.nonzero().iter().fold(0.0_f32, |p, v| p.max(v.abs()));
+            assert!((peak - peak_expected).abs() < 1e-6);
+        }
+        assert_eq!(backend.set_tx_gain(8.0), 5.0);
+        backend.close();
+    }
+
+    #[test]
     fn aethersdr_26_12_3_zero_reserved_chrono_streams_beyond_stall_timeout() {
         // Released AetherSDR 26.12.3 zero-fills words 8..15. Every chrono is
         // a new clock tick even though the entire header can be identical.

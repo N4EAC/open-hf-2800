@@ -571,7 +571,7 @@ pub struct LinkStatus {
     /// True while live/momentary calibration TX (`CALIBRATE_TX`) is keyed.
     #[serde(default)]
     pub calibrating_tx: bool,
-    /// Current live digital TX gain (`0.05..=1.00`) applied by the daemon.
+    /// Current live digital TX gain (`0.05..=5.00`) applied by the daemon.
     #[serde(default)]
     pub tx_gain: Option<f32>,
     /// Cumulative RX audio drops (PortAudio input overflows + RX queue overflows).

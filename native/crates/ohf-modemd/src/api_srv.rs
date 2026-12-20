@@ -2410,6 +2410,10 @@ mod tests {
         assert_eq!((r["ok"].clone(), r["fps"].clone()), (json!(true), json!(240)));
         let r = call(json!({"cmd": "SET_TX_GAIN", "gain": 0.42}));
         assert_eq!((r["ok"].clone(), r["gain"].clone()), (json!(true), json!(0.42)));
+        for (requested, expected) in [(2.0, 2.0), (5.0, 5.0), (8.0, 5.0)] {
+            let r = call(json!({"cmd": "SET_TX_GAIN", "gain": requested}));
+            assert_eq!((r["ok"].clone(), r["gain"].clone()), (json!(true), json!(expected)));
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0-beta.6"
+version = "0.6.0-beta.7"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/N4EAC/open-hf-2800"
@@ -37,7 +37,7 @@ rustfft = "6"
 realfft = "3"
 flate2 = "1"
 zstd = "0.13"
-cpal = "0.15"
+cpal = "0.16"
 serialport = "4"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }

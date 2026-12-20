@@ -2851,7 +2851,7 @@ impl OhfGuiApp {
         if !is_connected || !gain.is_finite() {
             return;
         }
-        let g = gain.clamp(0.05, 1.0);
+        let g = gain.clamp(0.05, 5.0);
         let unchanged = self
             .last_live_tx_gain
             .map(|prev| (prev - g).abs() < 0.0005)
@@ -6446,7 +6446,8 @@ mod cat_ui_tests {
         assert_eq!(step_tx_gain(0.80, 1), 0.81);
         assert_eq!(step_tx_gain(0.80, -1), 0.79);
         assert_eq!(step_tx_gain(0.05, -1), 0.05);
-        assert_eq!(step_tx_gain(1.00, 1), 1.00);
+        assert_eq!(step_tx_gain(1.00, 1), 1.01);
+        assert_eq!(step_tx_gain(5.00, 1), 5.00);
         // Guard against binary floating-point drift over repeated 0.01 steps.
         let mut g = 0.05f32;
         for _ in 0..95 {
@@ -6683,9 +6684,9 @@ impl FrontendParity for GuiParity {
     }
 }
 
-/// Step Digital TX Gain in exact 0.01 increments clamped to `[0.05, 1.00]`.
+/// Step Digital TX Gain in exact 0.01 increments clamped to `[0.05, 5.00]`.
 fn step_tx_gain(cur: f32, steps: i32) -> f32 {
-    let cents = ((cur * 100.0).round() as i32 + steps).clamp(5, 100);
+    let cents = ((cur * 100.0).round() as i32 + steps).clamp(5, 500);
     cents as f32 / 100.0
 }
 
@@ -6695,8 +6696,8 @@ fn step_tx_gain(cur: f32, steps: i32) -> f32 {
 /// Returns `(response, changed, force_immediate_send)`.
 fn tx_gain_slider(ui: &mut egui::Ui, gain: &mut f32) -> (egui::Response, bool, bool) {
     let resp = ui
-        .add(egui::Slider::new(gain, 0.05..=1.00).step_by(0.01))
-        .on_hover_text("Drag, or use Left/Right arrows or mouse wheel for 0.01 fine steps");
+        .add(egui::Slider::new(gain, 0.05..=5.00).step_by(0.01))
+        .on_hover_text("Linear amplitude multiplier: 1.00 = unity, maximum 5.00. Drag, or use Left/Right arrows or mouse wheel for 0.01 fine steps");
 
     // Keep keyboard focus on the slider after clicking or dragging it with the mouse.
     if resp.dragged() || resp.drag_stopped() || resp.clicked() {

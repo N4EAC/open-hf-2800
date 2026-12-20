@@ -623,7 +623,7 @@ impl L2RigBackend for DuplexStationBackend {
     }
 
     fn set_tx_gain(&self, gain: f64) -> f64 {
-        let clamped = gain.clamp(0.05, 1.0);
+        let clamped = gain.clamp(0.05, 5.0);
         *self.tx_gain.lock().unwrap() = clamped;
         clamped
     }
