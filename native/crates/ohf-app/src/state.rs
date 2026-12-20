@@ -1088,7 +1088,7 @@ impl AppState {
                 }
                 let prev_cat_live = self.link_status.as_ref().and_then(|p| p.cat_live);
                 if st.cat_live == Some(false) && prev_cat_live != Some(false) {
-                    let msg = "CAT offline — rigctld/transceiver is not answering. Check CAT connection or Settings.";
+                    let msg = "CAT offline — the radio control connection (CAT/TCI) is not answering. Check the daemon log and connection settings.";
                     self.set_last_notice(msg);
                     if prev_cat_live == Some(true) {
                         self.push_chat("CAT", msg, false, true);

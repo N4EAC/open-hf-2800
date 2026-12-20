@@ -28,15 +28,15 @@ Remote TUI attachment does not reconfigure an already-running remote daemon's st
 
 ## Wire format and timing
 
-The client explicitly negotiates 48000 Hz, float32, and two channels, then subscribes using `audio_start:<receiver>`. The implementation follows AetherSDR's 16-word, 64-byte little-endian stream header: receiver, rate, format, codec, CRC, scalar sample count, stream type, channels, packet count, and reserved words. Source references: [TciAudioHeader.h](https://github.com/aethersdr/AetherSDR/blob/main/src/core/TciAudioHeader.h), [TciIoWorker.cpp](https://github.com/aethersdr/AetherSDR/blob/main/src/core/TciIoWorker.cpp), and [TCI specification](https://github.com/ExpertSDR3/TCI).
+The client explicitly negotiates 48000 Hz, float32, and two channels, then subscribes using `audio_start:<receiver>`. The implementation follows AetherSDR's 16-word, 64-byte little-endian stream header: receiver, rate, format, codec, CRC, scalar sample count, stream type, channels, eight reserved words (newer servers may use the first as a packet count). Source references: [TciAudioHeader.h](https://github.com/aethersdr/AetherSDR/blob/main/src/core/TciAudioHeader.h), [TciIoWorker.cpp](https://github.com/aethersdr/AetherSDR/blob/main/src/core/TciIoWorker.cpp), and [TCI specification](https://github.com/ExpertSDR3/TCI).
 
 RX type 1 frames are validated and converted from interleaved PCM to mono before entering the existing receive meter, audio taps, bounded queue, busy detector, and burst detector. Valid mono frames are also handled. IQ and Line Out streams are not used. A changed rate, unsupported format, malformed selected-receiver frame, or non-finite audio ends the session rather than interpreting it with the wrong format.
 
-TX uses `trx:<receiver>,true,tci`. Type 3 TX_CHRONO frames pull the requested scalar sample count from the existing TX renderer; the reply uses type 2, matching rate/channels/count, and duplicated mono audio for stereo. AetherSDR's 2048-scalar / 1024-stereo-frame requests are covered by tests. Each frame is generated when requested; there is no transport queue of old TX PCM to replay. Idle/aborted renderer output is silence. Existing gain, calibration, CW/beacon paths, TX Hold, Abort, watchdog, and tail handling are reused.
+TX uses `trx:<receiver>,true,tci`. Type 3 TX_CHRONO frames pull the requested scalar sample count from the existing TX renderer; the reply uses type 2, matching rate/channels and preserved reserved words, and duplicated mono audio for stereo. AetherSDR's 2048-scalar / 1024-stereo-frame requests are covered by tests. Each frame is generated when requested; there is no transport queue of old TX PCM to replay. Idle/aborted renderer output is silence. Existing gain, calibration, CW/beacon paths, TX Hold, Abort, watchdog, and tail handling are reused.
 
 ## Failure behavior and limits
 
-An acknowledgement timeout, disconnect, malformed selected stream, unexpected remote unkey, or stalled/duplicated TX_CHRONO sequence terminates the session. The worker attempts unkey and audio unsubscribe before closing. An active backend transmission is aborted and future transmissions cannot rekey that session. Restart the modem to reconnect; no reconnect automatically replays PTT or audio. Network loss cannot guarantee delivery of the unkey request to the radio.
+An acknowledgement timeout, disconnect, malformed selected stream, unexpected remote unkey, or stalled TX_CHRONO stream terminates the session. The worker attempts unkey and audio unsubscribe before closing. An active backend transmission is aborted and future transmissions cannot rekey that session. Restart the modem to reconnect; no reconnect automatically replays PTT or audio. Network loss cannot guarantee delivery of the unkey request to the radio.
 
 Supported endpoints are plain `ws://` on a trusted station network, receiver 0 or 1, and VFO A. TLS/authentication, split/VFO B, mode selection, and automatic reconnection are not implemented. The negotiated format must be accepted by the server. This implementation targets the AetherSDR header layout, not undocumented legacy TCI layouts.
 
@@ -45,3 +45,8 @@ Supported endpoints are plain `ws://` on a trusted station network, receiver 0 o
 Streaming mock-server tests cover negotiation, stereo-to-mono RX, TX_CHRONO output, gain, calibration abort and subsequent silence, one-shot completion, malformed/oversized frames, lost pacing, and disconnect during TX. An encoded Open-HF burst travels through TCI RX, the real detector, and the PHY decoder with its payload recovered. Shared-config and TUI tests cover combined transport selection and omission of saved soundcard settings.
 
 These are software interoperability tests against an AetherSDR-shaped mock. Actual AetherSDR/radio TX audio, timing, and RF behavior still require station testing; no live-radio keying was performed during development.
+
+
+### AetherSDR 26.12.3 compatibility (beta.6)
+
+Beta.5 incorrectly treated the first reserved header word as a required incrementing packet counter. AetherSDR 26.12.3 leaves all eight reserved words zero. Only the first TX_CHRONO was processed (usually startup silence), then the modem falsely declared a stall, closed the session, and reported CAT offline. Beta.6 processes every valid chrono message, regardless of reserved-word values; WebSocket/TCP preserves message order. The mock now emits the released server's identical zero-filled headers, including a calibration regression lasting beyond the two-second stall deadline.

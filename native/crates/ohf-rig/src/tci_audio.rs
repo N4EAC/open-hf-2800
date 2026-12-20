@@ -44,7 +44,6 @@ struct Header {
     length: usize,
     kind: u32,
     channels: usize,
-    count: u32,
 }
 impl Header {
     fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -59,7 +58,6 @@ impl Header {
             length: word(5) as usize,
             kind: word(6),
             channels: word(7) as usize,
-            count: word(8),
         };
         if !matches!(h.kind, 1 | 3) {
             return Ok(h);
@@ -257,7 +255,6 @@ fn run(
     let mut pending: Option<(Command, Instant)> = None;
     let mut keyed = false;
     let mut last_chrono = Instant::now();
-    let mut last_count = None;
     let result = (|| -> Result<(), String> {
         while !state.stop.load(Ordering::Acquire) {
             if pending.is_none() {
@@ -291,7 +288,6 @@ fn run(
                                 let (command, _) = pending.take().unwrap();
                                 if command.text.starts_with("trx:") {
                                     keyed = command.text.contains(",true");
-                                    last_count = None;
                                     last_chrono = Instant::now();
                                 }
                                 let _ = command.reply.send(Ok(lower.clone()));
@@ -330,13 +326,9 @@ fn run(
                             handler(&mono);
                         }
                     } else if h.kind == 3 {
-                        if last_count.is_some_and(|previous: u32| {
-                            let delta = h.count.wrapping_sub(previous);
-                            delta == 0 || delta > u32::MAX / 2
-                        }) {
-                            continue;
-                        }
-                        last_count = Some(h.count);
+                        // TCI 2.0 reserves words 8..15; released AetherSDR zero-fills
+                        // them. TCP/WebSocket already preserves message ordering. Each
+                        // valid chrono is a new tick, even with an identical header.
                         last_chrono = Instant::now();
                         let mut samples = vec![0.0_f32; h.length];
                         if keyed && !state.stop.load(Ordering::Acquire) {
@@ -442,7 +434,6 @@ mod tests {
                 let mut socket = tungstenite::accept(stream).unwrap();
                 let mut keyed = false;
                 let mut chrono = true;
-                let mut count = 0;
                 let mut last = Instant::now();
                 while !stop_worker.load(Ordering::Acquire) {
                     if let Ok(action) = actions.try_recv() {
@@ -481,14 +472,11 @@ mod tests {
                     if keyed && chrono && last.elapsed() >= Duration::from_millis(20) {
                         // AetherSDR header-only chrono: 2048 scalar float samples, 1024 stereo frames.
                         if socket
-                            .send(Message::Binary(
-                                packet(3, 0, count, &vec![0.0; 2048]).into(),
-                            ))
+                            .send(Message::Binary(packet(3, 0, 0, &vec![0.0; 2048]).into()))
                             .is_err()
                         {
                             return;
                         }
-                        count += 1;
                         last = Instant::now();
                     }
                     match socket.read() {
@@ -499,7 +487,6 @@ mod tests {
                                     "vfo:0,0,14105000".to_string()
                                 } else if command.starts_with("trx:") {
                                     keyed = command.contains(",true");
-                                    count = 0;
                                     command.trim_end_matches(",tci").to_string()
                                 } else {
                                     command.to_string()
@@ -572,7 +559,6 @@ mod tests {
         let frame = packet(3, 1, 77, &[0.0; 2048]);
         let header = Header::read(&frame).unwrap();
         assert_eq!(header.receiver, 1);
-        assert_eq!(header.count, 77);
         assert_eq!(header.length, 2048);
         for (offset, value) in [
             (4, 24000_u32),
@@ -743,6 +729,29 @@ mod tests {
         backend.transmit(&[], &[0.4; 2400]);
         assert!(!backend.was_tx_keyed());
         assert!(backend.was_tx_aborted());
+        backend.close();
+    }
+
+    #[test]
+    fn aethersdr_26_12_3_zero_reserved_chrono_streams_beyond_stall_timeout() {
+        // Released AetherSDR 26.12.3 zero-fills words 8..15. Every chrono is
+        // a new clock tick even though the entire header can be identical.
+        let mock = Mock::start();
+        let session = mock.session();
+        let backend = SoundcardRigBackend::open(SoundcardConfig {
+            tci_audio: Some(session),
+            ptt_lead_ms: 120.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = backend.transmit_continuous(&[0.5; 480], 3.0);
+        assert!(result.keyed);
+        assert!(
+            !result.aborted,
+            "identical valid chrono headers must continue pacing TX"
+        );
+        assert!(result.timed_out && result.elapsed_sec >= 3.0);
+        assert!(mock.nonzero().iter().any(|v| v.abs() > 0.01));
         backend.close();
     }
 
