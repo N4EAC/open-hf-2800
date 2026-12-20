@@ -62,10 +62,8 @@ const GRID_MAX_VALID: u32 = 18 * 18 * 10 * 10 * 24 * 24;
 const PWR_NA_IDX: u8 = 31;
 
 /// Extended WSPR `0/3/7` power sequence covering `-30 dBm` (1 uW) through `+60 dBm` (1 kW).
-pub const OHFD_POWER_TABLE_DBM: [i8; 28] = [
-    -30, -27, -23, -20, -17, -13, -10, -7, -3, 0, 3, 7, 10, 13, 17, 20, 23, 27, 30, 33, 37, 40,
-    43, 47, 50, 53, 57, 60,
-];
+/// Canonical 5-bit `OHFD` wire power table in dBm (`-30..=+60` in `0/3/7` steps; index `31` = N/A).
+pub use ohf_proto::OHFD_POWER_TABLE_DBM;
 
 /// 6-bit cleartext alphabet (`64` unique printable ASCII chars) for Schema 0/4 short text/tags.
 const TEXT6_ALPHABET: &[u8; 64] =

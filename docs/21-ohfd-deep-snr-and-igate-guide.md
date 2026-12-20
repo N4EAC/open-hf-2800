@@ -96,7 +96,8 @@ Schemas 0 and 4 use the 64-character 6-bit text alphabet (`TEXT6_ALPHABET`: spac
 1. **Pick a Narrow+OHFD calling preset** from the top-bar band dropdown (amber **`[Narrow+OHFD]`** entries, e.g., `20m N` `14.0850 MHz`, `40m N` `7.0440 MHz`, `30m N` `10.1450 MHz`). The main RF Deck shades the active 200 Hz OHFD sub-band with a `D` marker at `ohfd_center_hz ± 100 Hz`.
 2. **Open the `Deep-SNR (OHFD)` tab:**
    - Toggle **`RX Listening`** live (`SET_OHFD_CONFIG`), tune **`Center (Hz)`** (`400–3200 Hz`, default `2600 Hz`), switch the zoomed 200 Hz slow waterfall between **`1s/row (4m)`** and **`2s/row (8m)`**, or click **`Dump IQ`** to save the current rolling 800 Hz baseband window for offline analysis.
-   - **Transmit a beacon:** Choose **`OHFD30`** (27.5 s), **`OHFD60`** (55 s), or **`OHFD120`** (110 s), pick **Beacon** (Schema 0, optional 5-char tag) or **Short Text** (Schema 4, up to 6 chars), leave **Offset Hz** blank for automatic random spread inside `±80 Hz` (or enter a specific offset), and click **`Transmit`**.
+   - **Transmit a beacon:** Choose **`OHFD30`** (27.5 s), **`OHFD60`** (55 s), or **`OHFD120`** (110 s), pick **Beacon** (Schema 0, optional 5-char tag) or **Short Text** (Schema 4, up to 6 chars), leave **Offset Hz** blank for automatic random spread inside `±80 Hz` (or enter a specific offset), and click **`Transmit`**. While keying, the red **`Stop TX`** button (`OHFD_ABORT`) immediately unkeys PTT without latching global TX Hold.
+   - **OHFD-only TX Drive & Payload Power:** Because OHFD is a constant-envelope (0 dB PAPR) 100%-duty-cycle signal lasting 27.5–110 s, keying at your normal OFDM `tx_gain` can drive a rig much hotter than high-PAPR OFDM bursts. Use **`OHFD Drive`** (`0` down to `-30 dB`, default **`-10 dB`** = 1/10 power) to attenuate OHFD audio independently without altering your OFDM `tx_gain`. The live **`Est. out`** readout estimates RF output watts from your Station Setup **Rig Max / Nominal Power** (`pwr_dbm`) scaled by the dB attenuation. Use **`Payload Pwr`** to choose **`Auto`** (tracks `Est. out` quantized to the 5-bit power table), **`N/A (omit)`**, or any explicit dBm/watt step from `-30 dBm (1 µW)` to `60 dBm (1 kW)`.
      - *Safety & TOT:* `OHFD_TX` requires an **idle** link, clear channel (`BUSY` off), attended operation, bandplan clearance, and your own base callsign (§ 97.119). `ohf-modemd` temporarily extends its PTT watchdog timeout for long `OHFD60`/`OHFD120` bursts (capped at 125 s) and restores it automatically on unkey.
    - **Heard / Decodes table:** Displays newest-first decodes (`UTC`, `Tier`, `Callsign`, `Grid`, `Pwr`, `SNR`, `Drift`, `Stage`, `Audio Hz`, `Payload`) plus the active `ohfd_decodes_YYYY-MM-DD.jsonl` path.
 3. **Setup & Calibration tab:** Configure startup defaults under **`Deep-SNR (OHFD)`** and **`iGate / Fan-Out (opt-in)`** (APRS-IS host/port, SondeHub, PSKReporter OHFD).
@@ -104,12 +105,15 @@ Schemas 0 and 4 use the 64-character 6-bit text alphabet (`TEXT6_ALPHABET`: spac
 ### 4.2 Terminal UI (`ohf-tui`)
 
 - **Tab `7:OHFD`** (press **`7`** in `[NORMAL]` mode): Displays live OHFD status, a Unicode zoomed slow waterfall (`1s`/`2s` scroll), and the 10-column decodes table.
-  - Keys on Tab 7: `j`/`k` (or `Up`/`Down`) navigate decodes, **`t`** cycle TX tier (`OHFD30` → `OHFD60` → `OHFD120`), **`b`** (press twice within 3 s) transmit beacon, **`e`** toggle live RX, **`v`** toggle `1s`/`2s` waterfall scroll, **`d`** dump 800 Hz IQ capture, **`c`** clear list.
+  - Keys on Tab 7: `j`/`k` (or `Up`/`Down`) navigate decodes, **`t`** cycle TX tier (`OHFD30` → `OHFD60` → `OHFD120`), **`b`** (press twice within 3 s) transmit beacon, **`x`** abort active OHFD TX, **`-`/`+`** adjust OHFD TX drive backoff in 1 dB steps, **`e`** toggle live RX, **`v`** toggle `1s`/`2s` waterfall scroll, **`d`** dump 800 Hz IQ capture, **`c`** clear list.
 - **Slash commands (from any tab):**
-  - `/ohfd [status|log]` — live status + recent decodes
+  - `/ohfd [status|log]` — live status, drive/power settings + recent decodes
   - `/ohfd on|off` — toggle background OHFD RX live
   - `/ohfd freq <400..3200>` — change sub-band center live
+  - `/ohfd backoff <0..30>` (or `/ohfd drive <-30..0>`) — set OHFD-only TX audio attenuation in dB and show estimated output watts
+  - `/ohfd pwr <auto|na|-30..60>` — set OHFD payload power mode (`auto` tracks estimated output, `na` omits, or explicit dBm)
   - `/ohfd tx [OHFD30|OHFD60|OHFD120] [text]` — transmit Beacon (empty text) or ShortText (up to 6 chars)
+  - `/ohfd abort` (or `stop`) — immediately abort an active OHFD transmission
   - `/ohfd dump` — write rolling 800 Hz IQ capture to `<log_dir>/ohfd_debug/`
   - `/igate [status]` and `/igate aprs|sondehub|psk [on|off]` — inspect or toggle iGate config (apply via Setup Tab `5` → Save & reconnect)
 
@@ -133,7 +137,7 @@ Schemas 0 and 4 use the 64-character 6-bit text alphabet (`TEXT6_ALPHABET`: spac
 | `--sondehub-url <URL>` | `https://api.v2.sondehub.org/amateur/telemetry` | SondeHub Amateur ingest endpoint. |
 | `--pskreporter-ohfd` / `--no-pskreporter-ohfd` | OFF | Forward OHFD decodes into the `--pskreporter` IPFIX worker (requires `--pskreporter`). |
 
-**`client.toml` / `config.toml` keys (`ohf-app`):** `ohfd_enabled = true`, `ohfd_center_hz = 2600.0`, `aprs_igate_enabled = false`, `aprs_host = "rotate.aprs2.net"`, `aprs_port = 14580`, `sondehub_enabled = false`, `pskreporter_ohfd_enabled = false`. *(Passcodes are intentionally never stored in `client.toml`.)*
+**`client.toml` / `config.toml` keys (`ohf-app`):** `ohfd_enabled = true`, `ohfd_center_hz = 2600.0`, `ohfd_tx_backoff_db = 10.0`, `ohfd_tx_power_mode = "auto"` (`"auto" | "fixed" | "omit"`), `ohfd_tx_power_dbm = 37`, `aprs_igate_enabled = false`, `aprs_host = "rotate.aprs2.net"`, `aprs_port = 14580`, `sondehub_enabled = false`, `pskreporter_ohfd_enabled = false`. *(Passcodes are intentionally never stored in `client.toml`.)*
 
 **Durable local decode log:** Every valid OHFD decode appends one JSON line to `<log_dir>/ohfd_decodes_YYYY-MM-DD.jsonl` (preserving `ts_utc`, `reporter_callsign`, `reporter_grid`, `mode`, `rf_freq_hz`, `carrier_hz`, `snr_2500_db`, `drift_hz_per_min`, `start_sec`, `decoder_stage`, `src`, `ssid`, `full_callsign`, `grid`, `power_dbm`, `seq`, `schema`, `payload`, and `raw_hex`). Up to 2 newest decode logs (and optional `ohfd_debug/` captures) are automatically bundled in `ohf-report-*.zip` diagnostic exports.
 
@@ -179,6 +183,6 @@ For solar pico-balloons, battery QRP beacons, or standalone RF exciters, `ohf-ph
 ## 7. Related Documentation
 
 - **[docs/08-operator-setup-guide.md](08-operator-setup-guide.md#6-recommended-operating-frequencies--regional-bandplan-profiles)** — Full 160 m–4 m Wide and Narrow+OHFD calling frequency table across all 6 regional profiles.
-- **[docs/15-daemon-ipc-and-telemetry.md](15-daemon-ipc-and-telemetry.md)** — `:7350` JSON-lines IPC (`SET_OHFD_CONFIG`, `OHFD_TX`, `OHFD_DUMP_CAPTURE`, `OHFD_RX`, `OHFD_WATERFALL_ROW`) and `:7351` `OHFT` telemetry.
+- **[docs/15-daemon-ipc-and-telemetry.md](15-daemon-ipc-and-telemetry.md)** — `:7350` JSON-lines IPC (`SET_OHFD_CONFIG`, `OHFD_TX`, `OHFD_ABORT`, `OHFD_DUMP_CAPTURE`, `OHFD_RX`, `OHFD_WATERFALL_ROW`) and `:7351` `OHFT` telemetry.
 - **[docs/16-gui-operator-guide.md](16-gui-operator-guide.md)** — `ohf-gui` and `ohf-tui` operator walkthroughs and QSO playbooks.
 - **[native/crates/ohf-phy/c_ref/examples/si5351_ohfd_beacon/README.md](../native/crates/ohf-phy/c_ref/examples/si5351_ohfd_beacon/README.md)** — Hardware wiring and Arduino IDE build steps for Si5351 OHFD beacons.

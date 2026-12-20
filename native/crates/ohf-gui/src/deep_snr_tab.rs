@@ -5,8 +5,11 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
-use ohf_app::{colormap_rgb, AppController, ColormapKind, OhfdRxRecord};
-use ohf_proto::u8_to_dbfs;
+use ohf_app::{colormap_rgb, AppController, ColormapKind, OhfdRxRecord, OhfdTxPowerMode};
+use ohf_proto::{
+    dbm_to_watts, format_ohfd_drive_db, format_ohfd_power_dbm, format_power_watts,
+    quantize_ohfd_power_dbm, u8_to_dbfs, OHFD_MAX_TX_BACKOFF_DB, OHFD_POWER_TABLE_DBM,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OhfdTxSchema {
@@ -62,6 +65,9 @@ pub fn show_deep_snr_tab(
 ) {
     let mut deferred_cfg: Option<(Option<bool>, Option<f32>)> = None;
     let mut deferred_tx: Option<(String, bool, String, Option<f32>)> = None;
+    let mut abort_tx_clicked = false;
+    let mut deferred_backoff: Option<(f32, bool)> = None;
+    let mut deferred_pwr_setting: Option<(OhfdTxPowerMode, Option<i8>)> = None;
     let mut dump_clicked = false;
     let mut clear_log_clicked = false;
     let mut clear_wf_clicked = false;
@@ -72,6 +78,7 @@ pub fn show_deep_snr_tab(
         cfg_center_hz,
         rx_count,
         tx_count,
+        tx_active,
         scan_ms,
         last_err,
         log_path,
@@ -92,6 +99,12 @@ pub fn show_deep_snr_tab(
         peak_hold,
         records,
         igate_snap,
+        rig_pwr_dbm,
+        cfg_backoff_db,
+        cfg_pwr_mode,
+        cfg_fixed_pwr_dbm,
+        auto_pwr_dbm,
+        est_tx_watts,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -108,6 +121,7 @@ pub fn show_deep_snr_tab(
             chz,
             ls.map(|l| l.ohfd_rx_count).unwrap_or(0),
             ls.map(|l| l.ohfd_tx_count).unwrap_or(0),
+            ls.map(|l| l.ohfd_tx_active).unwrap_or(false),
             ls.and_then(|l| l.ohfd_last_scan_ms).unwrap_or(0.0),
             ls.and_then(|l| l.ohfd_last_error.clone()),
             ls.and_then(|l| l.ohfd_log_path.clone()),
@@ -136,6 +150,12 @@ pub fn show_deep_snr_tab(
                     l.igate_last_error.clone(),
                 )
             }),
+            st.config.pwr_dbm.min(60),
+            st.config.ohfd_tx_backoff_db_clamped(),
+            st.config.ohfd_tx_power_mode,
+            quantize_ohfd_power_dbm(st.config.ohfd_tx_power_dbm.clamp(-30, 60)),
+            st.config.auto_ohfd_tx_power_dbm(),
+            st.config.estimated_ohfd_tx_watts(),
         )
     };
 
@@ -205,6 +225,16 @@ pub fn show_deep_snr_tab(
         }
 
         ui.separator();
+        if tx_active {
+            ui.label(
+                RichText::new("● TX ACTIVE")
+                    .strong()
+                    .monospace()
+                    .size(10.5)
+                    .color(Color32::from_rgb(255, 95, 85)),
+            );
+            ui.separator();
+        }
         ui.label(
             RichText::new(format!(
                 "Span {wf_span_hz:.0} Hz ({wf_hz_per_bin:.2} Hz/bin) · RX {rx_count} · TX {tx_count} · {cfg_center_hz:.0} Hz · scan {scan_ms:.0} ms"
@@ -527,7 +557,7 @@ pub fn show_deep_snr_tab(
                 ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 130, 120)));
             }
 
-            let can_tx = is_connected && tab.tx_offset_err.is_none();
+            let can_tx = is_connected && !tx_active && tab.tx_offset_err.is_none();
             if ui
                 .add_enabled(can_tx, egui::Button::new("Transmit"))
                 .on_hover_text("Transmit a single asynchronous Deep-SNR frame on the configured sub-band")
@@ -544,6 +574,109 @@ pub fn show_deep_snr_tab(
                 let is_short_text = tab.tx_schema == OhfdTxSchema::ShortText;
                 deferred_tx = Some((tab.tx_tier.clone(), is_short_text, tab.tx_text.clone(), off));
             }
+
+            if tx_active {
+                let stop_btn = egui::Button::new(
+                    RichText::new("Stop TX").strong().color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(185, 45, 45));
+                if ui
+                    .add(stop_btn)
+                    .on_hover_text("Immediately abort the active OHFD transmission and unkey PTT (without latching TX Hold)")
+                    .clicked()
+                {
+                    abort_tx_clicked = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("OHFD Drive:").strong())
+                .on_hover_text(
+                    "OHFD-only audio drive attenuation (0 to -30 dB). Does not change your normal OFDM Digital TX Gain. Constant-envelope OHFD runs at 100% duty cycle for 27.5–110 s, so dialing back -6 to -15 dB protects your PA.",
+                );
+            let mut drive_db = if cfg_backoff_db < 0.05 {
+                0.0_f32
+            } else {
+                -cfg_backoff_db
+            };
+            let slider_resp = ui.add(
+                egui::Slider::new(&mut drive_db, -(OHFD_MAX_TX_BACKOFF_DB)..=0.0)
+                    .step_by(1.0)
+                    .fixed_decimals(0)
+                    .suffix(" dB"),
+            );
+            if slider_resp.changed() {
+                let raw = (-drive_db).clamp(0.0, OHFD_MAX_TX_BACKOFF_DB);
+                let new_backoff = if raw == 0.0 { 0.0 } else { raw };
+                let persist = !slider_resp.dragged();
+                deferred_backoff = Some((new_backoff, persist));
+            } else if slider_resp.drag_stopped() {
+                deferred_backoff = Some((cfg_backoff_db, true));
+            }
+
+            let rig_watts_str = format_power_watts(dbm_to_watts(rig_pwr_dbm as f64));
+            let est_watts_str = format_power_watts(est_tx_watts);
+            let drive_str = format_ohfd_drive_db(cfg_backoff_db);
+            let est_color = if est_tx_watts >= 25.0 {
+                Color32::from_rgb(245, 175, 85)
+            } else {
+                Color32::from_rgb(130, 225, 165)
+            };
+            ui.label(
+                RichText::new(format!("Est. out: ~{est_watts_str}"))
+                    .monospace()
+                    .strong()
+                    .color(est_color),
+            )
+            .on_hover_text(format!(
+                "Estimated RF output assuming your Station Setup power ({rig_pwr_dbm} dBm / {rig_watts_str}) at 0 dB drive and linear SSB-DATA audio scaling ({drive_str} drive). Always verify actual output and ALC on your rig's meter."
+            ));
+            ui.label(
+                RichText::new(format!("(from {rig_watts_str} rig)"))
+                    .small()
+                    .color(Color32::from_rgb(145, 165, 185)),
+            );
+
+            ui.separator();
+            ui.label(RichText::new("Payload Pwr:").strong())
+                .on_hover_text(
+                    "TX power encoded into the outgoing OHFD frame header (quantized to the 5-bit OHFD power table). Choose Auto to follow Est. out, or pick an explicit value if you turned down your rig's RF Power knob.",
+                );
+            let pwr_selected_label = match cfg_pwr_mode {
+                OhfdTxPowerMode::Auto => format!("Auto ({})", format_ohfd_power_dbm(auto_pwr_dbm)),
+                OhfdTxPowerMode::Fixed => format_ohfd_power_dbm(cfg_fixed_pwr_dbm),
+                OhfdTxPowerMode::Omit => "N/A (omit)".to_owned(),
+            };
+            egui::ComboBox::from_id_salt("ohfd_tx_power_dbm")
+                .width(175.0)
+                .selected_text(pwr_selected_label)
+                .show_ui(ui, |ui| {
+                    let auto_lbl = format!("Auto ({})", format_ohfd_power_dbm(auto_pwr_dbm));
+                    if ui
+                        .selectable_label(cfg_pwr_mode == OhfdTxPowerMode::Auto, auto_lbl)
+                        .clicked()
+                    {
+                        deferred_pwr_setting = Some((OhfdTxPowerMode::Auto, None));
+                    }
+                    if ui
+                        .selectable_label(cfg_pwr_mode == OhfdTxPowerMode::Omit, "N/A (omit)")
+                        .clicked()
+                    {
+                        deferred_pwr_setting = Some((OhfdTxPowerMode::Omit, None));
+                    }
+                    ui.separator();
+                    for &dbm in OHFD_POWER_TABLE_DBM.iter().rev() {
+                        let sel = cfg_pwr_mode == OhfdTxPowerMode::Fixed && cfg_fixed_pwr_dbm == dbm;
+                        if ui
+                            .selectable_label(sel, format_ohfd_power_dbm(dbm))
+                            .clicked()
+                        {
+                            deferred_pwr_setting = Some((OhfdTxPowerMode::Fixed, Some(dbm)));
+                        }
+                    }
+                });
         });
     });
 
@@ -628,6 +761,15 @@ pub fn show_deep_snr_tab(
     }
     if let Some((tier, is_short_text, text, off)) = deferred_tx {
         ctrl.send_ohfd_beacon_or_text(&tier, is_short_text, &text, off);
+    }
+    if abort_tx_clicked {
+        ctrl.abort_ohfd_tx();
+    }
+    if let Some((backoff_db, persist)) = deferred_backoff {
+        ctrl.set_ohfd_tx_backoff_db(backoff_db, persist);
+    }
+    if let Some((mode, fixed_dbm)) = deferred_pwr_setting {
+        ctrl.set_ohfd_tx_power_setting(mode, fixed_dbm);
     }
     if dump_clicked {
         ctrl.dump_ohfd_capture();

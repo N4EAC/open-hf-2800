@@ -1387,6 +1387,9 @@ pub struct SoundcardRigBackend {
     last_tx_aborted: AtomicBool,
     last_tx_keyed: AtomicBool,
     tx_lock: Mutex<()>,
+    /// `true` while the burst that owns the transmitter is an OHFD beacon, so
+    /// [`Self::abort_long_beacon`] can never abort an engine (L2) frame by mistake.
+    beacon_owns_tx: AtomicBool,
 
     detector: Arc<Mutex<MultiSlotBurstDetector>>,
     channel_busy_flag: Arc<AtomicBool>,
@@ -1871,6 +1874,7 @@ impl SoundcardRigBackend {
             last_tx_aborted: AtomicBool::new(false),
             last_tx_keyed: AtomicBool::new(false),
             tx_lock: Mutex::new(()),
+            beacon_owns_tx: AtomicBool::new(false),
             detector,
             channel_busy_flag,
             burst_active_flag,
@@ -1999,8 +2003,14 @@ impl SoundcardRigBackend {
     /// temporarily extending the [`PttWatchdog`] TOT to `duration + 5 s` (max `125 s`) via an
     /// RAII guard so the safety watchdog always remains active and restores automatically.
     /// Returns `true` if this call actually keyed PTT, or `false` if skipped (busy/aborted/held).
-    pub fn transmit_long_beacon(&self, usb_audio: &[f64]) -> bool {
+    ///
+    /// `abort` is the caller's own per-beacon abort request (PR #100 review): it is checked when
+    /// this call claims the transmitter, so an operator abort that lands before keying is never
+    /// wiped by the claim's reset of the shared `tx_abort` flag. Pair it with
+    /// [`Self::abort_long_beacon`] to stop a beacon that is already on air.
+    pub fn transmit_long_beacon(&self, usb_audio: &[f64], abort: &AtomicBool) -> bool {
         if usb_audio.is_empty()
+            || abort.load(Ordering::SeqCst)
             || self.tx_active.load(Ordering::SeqCst)
             || self.tx_inhibit.load(Ordering::SeqCst)
             || self.tx_stopped.load(Ordering::SeqCst)
@@ -2011,16 +2021,38 @@ impl SoundcardRigBackend {
         let dur_sec = (usb_audio.len() as f64) / (AUDIO_FS_HZ as f64);
         let _guard = self.ptt.with_extended_timeout(dur_sec + 5.0);
         // Use this call's own outcome: the shared `last_tx_*` flags belong to the engine thread.
-        let out = self.transmit_burst(usb_audio, false);
+        let out = self.transmit_burst(usb_audio, Some(abort));
         out.started && out.keyed && !out.aborted
+    }
+
+    /// Stop the OHFD beacon currently on air (unkey PTT and wake the playback wait). Does nothing
+    /// when the transmitter is idle or owned by an engine frame, and never touches the engine's
+    /// `last_tx_*` status. Set the beacon's `abort` flag *before* calling this: together with the
+    /// check in `transmit_burst` that guarantees a beacon about to key sees the request.
+    ///
+    /// Serialized under `tx_lock` against `transmit_burst()`'s ownership claim, keying, and
+    /// release so an abort racing with beacon completion can never touch a subsequent L2 frame.
+    pub fn abort_long_beacon(&self) {
+        let _g = self.tx_lock.lock().unwrap();
+        if !self.beacon_owns_tx.load(Ordering::SeqCst) {
+            return;
+        }
+        self.tx_abort.store(true, Ordering::SeqCst);
+        {
+            let _cv = self.tx_abort_cv.0.lock().unwrap();
+            self.tx_abort_cv.1.notify_all();
+        }
+        let _ = self.ptt.set_ptt(false);
     }
 
     /// One-shot burst playback shared by the engine's `transmit()` and `transmit_long_beacon()`.
     ///
-    /// Returns this call's own outcome. With `publish = false` (OHFD beacons running on their own
-    /// thread) the shared `last_tx_keyed` / `last_tx_aborted` flags the engine reads after its own
-    /// `transmit()` are left untouched, so a beacon can never overwrite an engine frame's status.
-    fn transmit_burst(&self, usb_audio: &[f64], publish: bool) -> BurstOutcome {
+    /// Returns this call's own outcome. With `beacon_abort = Some(..)` (OHFD beacons running on
+    /// their own thread) the shared `last_tx_keyed` / `last_tx_aborted` flags the engine reads
+    /// after its own `transmit()` are left untouched, so a beacon can never overwrite an engine
+    /// frame's status.
+    fn transmit_burst(&self, usb_audio: &[f64], beacon_abort: Option<&AtomicBool>) -> BurstOutcome {
+        let publish = beacon_abort.is_none();
         let mut keyed = false;
         let mut aborted;
         {
@@ -2037,6 +2069,16 @@ impl SoundcardRigBackend {
             }
             aborted = self.tx_stopped.load(Ordering::SeqCst);
             self.tx_abort.store(aborted, Ordering::SeqCst);
+            if let Some(req) = beacon_abort {
+                // Publish ownership, then re-check the beacon's own abort request (both SeqCst).
+                // `abort_long_beacon` sets the request first and checks ownership second, so
+                // either it sees this burst and sets `tx_abort`, or this load sees its request.
+                self.beacon_owns_tx.store(true, Ordering::SeqCst);
+                if req.load(Ordering::SeqCst) {
+                    aborted = true;
+                    self.tx_abort.store(true, Ordering::SeqCst);
+                }
+            }
             if publish {
                 self.last_tx_aborted.store(aborted, Ordering::SeqCst);
             }
@@ -2119,7 +2161,11 @@ impl SoundcardRigBackend {
             self.channel_busy_flag.store(false, Ordering::Relaxed);
             self.burst_active_flag.store(false, Ordering::Relaxed);
         }
-        self.tx_active.store(false, Ordering::SeqCst);
+        {
+            let _g = self.tx_lock.lock().unwrap();
+            self.beacon_owns_tx.store(false, Ordering::SeqCst);
+            self.tx_active.store(false, Ordering::SeqCst);
+        }
         BurstOutcome { started: true, keyed, aborted }
     }
 
@@ -2157,7 +2203,7 @@ impl L2RigBackend for SoundcardRigBackend {
     }
 
     fn transmit(&self, _baseband_iq: &[Complex64], usb_audio: &[f64]) {
-        let out = self.transmit_burst(usb_audio, true);
+        let out = self.transmit_burst(usb_audio, None);
         if !out.started {
             // Refused because an OHFD beacon (or another burst) owns the transmitter: report this
             // call as not keyed / aborted so `account_tx` retries rather than counting a lost frame.
@@ -2574,10 +2620,16 @@ mod tests {
 
     /// Opens a backend on ALSA's `null` PCM (real-time sink, no hardware); `None` when unavailable.
     fn open_null_backend() -> Option<SoundcardRigBackend> {
+        open_null_backend_with_lead(0.0)
+    }
+
+    /// As [`open_null_backend`], with a PTT lead time. The `null` sink drains faster than real
+    /// time, so tests that need a burst to stay "on air" use the (abortable) lead wait instead.
+    fn open_null_backend_with_lead(ptt_lead_ms: f64) -> Option<SoundcardRigBackend> {
         let cfg = SoundcardConfig {
             input_device: Some("alsa-pcm:null".into()),
             output_device: Some("alsa-pcm:null".into()),
-            ptt_lead_ms: 0.0,
+            ptt_lead_ms,
             ptt_tail_ms: 0.0,
             ..Default::default()
         };
@@ -2603,7 +2655,7 @@ mod tests {
 
         let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize * 2);
         let b2 = Arc::clone(&be);
-        let beacon = thread::spawn(move || b2.transmit_long_beacon(&tone));
+        let beacon = thread::spawn(move || b2.transmit_long_beacon(&tone, &AtomicBool::new(false)));
         let t0 = Instant::now();
         while !be.tx_active.load(Ordering::SeqCst) {
             assert!(t0.elapsed() < Duration::from_secs(3), "beacon never started");
@@ -2619,10 +2671,65 @@ mod tests {
 
         // A beacon on its own must leave the engine's last frame status exactly as it was.
         let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize);
-        assert!(be.transmit_long_beacon(&tone));
+        assert!(be.transmit_long_beacon(&tone, &AtomicBool::new(false)));
         assert!(
             !be.was_tx_keyed() && be.was_tx_aborted(),
             "beacon must not publish its keyed/aborted state into the engine's flags"
+        );
+    }
+
+    /// PR #100 review: an OHFD abort requested before the beacon claims the transmitter must not
+    /// be wiped by the claim (beacon never keys), an abort on air must stop the beacon early, and
+    /// `abort_long_beacon` must never abort an engine frame that owns the transmitter.
+    #[test]
+    fn ohfd_abort_is_scoped_to_the_beacon_and_never_lost_before_keying_pr100() {
+        // 2 s PTT lead: a keyed burst sits in an abortable wait, i.e. "on air", for 2 s.
+        let Some(be) = open_null_backend_with_lead(2_000.0) else { return };
+        let be = Arc::new(be);
+        let tone = sine_wave(AUDIO_FS_HZ, 1000.0, AUDIO_FS_HZ as usize / 10);
+
+        // (1) Abort requested before keying: the beacon must not key.
+        let pre = AtomicBool::new(true);
+        assert!(!be.transmit_long_beacon(&tone, &pre), "pre-aborted beacon must not report sent");
+        // Same request arriving after the early check but before the claim: exercise the claim's
+        // own re-check directly.
+        let t0 = Instant::now();
+        let out = be.transmit_burst(&tone, Some(&pre));
+        assert!(out.started && !out.keyed && out.aborted, "claim must honour the beacon's abort: {out:?}");
+        assert!(t0.elapsed() < Duration::from_secs(1), "an aborted claim must not sit in the lead wait");
+        assert!(!be.beacon_owns_tx.load(Ordering::SeqCst));
+
+        // (2) Abort while the beacon is keyed stops it well before its 2 s lead even ends.
+        let flag = Arc::new(AtomicBool::new(false));
+        let (b2, f2, t2) = (Arc::clone(&be), Arc::clone(&flag), tone.clone());
+        let t0 = Instant::now();
+        let beacon = thread::spawn(move || b2.transmit_long_beacon(&t2, &f2));
+        while !be.beacon_owns_tx.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(3), "beacon never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::SeqCst);
+        be.abort_long_beacon();
+        assert!(!beacon.join().unwrap(), "aborted beacon must not report sent");
+        assert!(t0.elapsed() < Duration::from_millis(1_500), "abort must cut the beacon short");
+        assert!(!be.beacon_owns_tx.load(Ordering::SeqCst));
+
+        // (3) An engine frame owning the transmitter is untouched by an OHFD abort.
+        let (b3, frame) = (Arc::clone(&be), tone.clone());
+        let t0 = Instant::now();
+        let engine_tx = thread::spawn(move || L2RigBackend::transmit(&*b3, &[], &frame));
+        while !be.tx_active.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(3), "engine frame never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        be.abort_long_beacon();
+        engine_tx.join().unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(1_900), "engine frame must run its full lead");
+        assert!(
+            be.was_tx_keyed() && !be.was_tx_aborted(),
+            "OHFD abort must not abort an engine frame"
         );
     }
 

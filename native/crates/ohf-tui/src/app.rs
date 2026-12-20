@@ -891,9 +891,37 @@ impl TuiApp {
                     'b',
                     &format!("Press b again within 3 s to transmit {tier} beacon."),
                 ) {
+                    let seq_before = self.ctrl.state.lock().unwrap().last_notice_seq;
                     self.ctrl.send_ohfd_beacon(tier, None);
-                    self.set_notice(format!("Queued {tier} beacon transmission..."), false);
+                    self.set_command_notice(
+                        format!("Queued {tier} beacon transmission..."),
+                        false,
+                        seq_before,
+                    );
                 }
+                true
+            }
+            KeyCode::Char('x') => {
+                self.ctrl.abort_ohfd_tx();
+                self.set_notice("Requested OHFD TX abort...", false);
+                true
+            }
+            KeyCode::Char('-') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                let delta: f32 = if matches!(key.code, KeyCode::Char('-')) {
+                    1.0 // more backoff = lower drive
+                } else {
+                    -1.0 // less backoff = higher drive
+                };
+                let cur = self.ctrl.state.lock().unwrap().config.ohfd_tx_backoff_db_clamped();
+                let next = self.ctrl.set_ohfd_tx_backoff_db(cur + delta, true);
+                let est = ohf_proto::format_power_watts(
+                    self.ctrl.state.lock().unwrap().config.estimated_ohfd_tx_watts(),
+                );
+                let drive_s = ohf_proto::format_ohfd_drive_db(next);
+                self.set_notice(
+                    format!("OHFD TX drive set to {drive_s} (est. ~{est})."),
+                    false,
+                );
                 true
             }
             KeyCode::Char('d') => {

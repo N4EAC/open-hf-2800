@@ -273,4 +273,50 @@ mod tests {
         assert_eq!(v["bursts"].as_object().unwrap().len(), 22);
         assert_eq!(v["l2_frames"].as_object().unwrap().len(), 9);
     }
+
+    #[test]
+    fn ohfd_power_table_quantization_watts_and_control_cmds() {
+        assert_eq!(quantize_ohfd_power_dbm(50), 50);
+        assert_eq!(quantize_ohfd_power_dbm(49), 50);
+        assert_eq!(quantize_ohfd_power_dbm(38), 37);
+        assert_eq!(quantize_ohfd_power_dbm(-30), -30);
+        assert_eq!(quantize_ohfd_power_dbm(60), 60);
+
+        assert_eq!(format_ohfd_power_dbm(60), "60 dBm (1 kW)");
+        assert_eq!(format_ohfd_power_dbm(50), "50 dBm (100 W)");
+        assert_eq!(format_ohfd_power_dbm(47), "47 dBm (50 W)");
+        assert_eq!(format_ohfd_power_dbm(40), "40 dBm (10 W)");
+        assert_eq!(format_ohfd_power_dbm(37), "37 dBm (5 W)");
+        assert_eq!(format_ohfd_power_dbm(33), "33 dBm (2 W)");
+        assert_eq!(format_ohfd_power_dbm(30), "30 dBm (1 W)");
+        assert_eq!(format_ohfd_power_dbm(27), "27 dBm (500 mW)");
+        assert_eq!(format_ohfd_power_dbm(0), "0 dBm (1 mW)");
+        assert_eq!(format_ohfd_power_dbm(-30), "-30 dBm (1 µW)");
+        assert_eq!(format_power_watts(2.5), "2.5 W");
+        assert_eq!(format_ohfd_drive_db(0.0), "0 dB");
+        assert_eq!(format_ohfd_drive_db(-0.0), "0 dB");
+        assert_eq!(format_ohfd_drive_db(10.0), "-10 dB");
+        assert_eq!(format_ohfd_drive_db(6.5), "-6.5 dB");
+        assert_eq!(format_ohfd_drive_db(0.4), "-0.4 dB");
+
+        let tx_json = serde_json::to_value(ControlCmd::OhfdTx {
+            tier: "OHFD30".into(),
+            callsign: Some("NT7S".into()),
+            ssid: 0,
+            grid: Some("CN85".into()),
+            power_dbm: Some(37),
+            seq: None,
+            schema: 0,
+            payload: serde_json::json!({"kind": "beacon"}),
+            offset_hz: None,
+            tx_backoff_db: Some(10.0),
+        })
+        .unwrap();
+        assert_eq!(tx_json["cmd"], "OHFD_TX");
+        assert_eq!(tx_json["tx_backoff_db"], 10.0);
+        assert_eq!(tx_json["power_dbm"], 37);
+
+        let abort_json = serde_json::to_value(ControlCmd::OhfdAbort).unwrap();
+        assert_eq!(abort_json["cmd"], "OHFD_ABORT");
+    }
 }

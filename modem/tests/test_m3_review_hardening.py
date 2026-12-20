@@ -911,6 +911,51 @@ def test_abort_retries_defer_while_in_flight_is_active_pr93() -> None:
     print("[PASS] abort retries defer while a frame is in flight (PR 93 parity)")
 
 
+def test_file_rx_sanitizes_windows_paths_like_rust_pr100() -> None:
+    """PR 100: received file names collapse POSIX and Windows paths exactly like Rust `sanitize_filename`."""
+    import hashlib
+    import struct
+    import tempfile
+
+    from open_hf_l2.cbor_codec import cbor_dumps
+    from open_hf_l2.file_transfer import AutoFileReceiver, _sanitize_filename
+
+    cases = {
+        "qsl_card.png": "qsl_card.png",
+        "/tmp/dir/sub/qsl_card.png": "qsl_card.png",
+        r"C:\Users\op\workspace\artifacts\qsl\k5po_qsl.png": "k5po_qsl.png",
+        r"workspace\artifacts\qsl\k5po_qsl.png": "k5po_qsl.png",
+        r"..\secret.txt": "secret.txt",
+        "C:foo.txt": "foo.txt",
+        "C:..": "received_file.bin",
+        "C:\\": "received_file.bin",
+        "C:": "received_file.bin",
+        "..": "received_file.bin",
+        ".": "received_file.bin",
+        "///": "received_file.bin",
+        "": "received_file.bin",
+    }
+    for raw, want in cases.items():
+        got = _sanitize_filename(raw)
+        assert got == want, f"{raw!r}: expected {want!r}, got {got!r}"
+
+    # End to end: a Windows-path name from a peer is saved (and announced) under its bare filename.
+    body = b"QSL" * 100
+    meta = cbor_dumps(
+        {"name": r"C:\Users\op\qsl\k5po_qsl.png", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    )
+    framed = struct.pack(">I", len(meta)) + meta + body
+    with tempfile.TemporaryDirectory() as tmpdir:
+        inbox = Path(tmpdir) / "inbox"
+        evs: list[dict] = []
+        rx = AutoFileReceiver(inbox, on_event=evs.append)
+        rx.feed_chunk(0, framed, fin=True, peer="K5PO")
+        assert (inbox / "k5po_qsl.png").read_bytes() == body, sorted(p.name for p in inbox.iterdir())
+        starts = [e for e in evs if e.get("phase") == "start"]
+        assert starts and starts[0]["name"] == "k5po_qsl.png", starts
+    print("[PASS] received file names collapse POSIX + Windows paths (PR 100 Rust parity)")
+
+
 def test_band_calling_freqs_match_rust_ohf_rig_table_pr91() -> None:
     """PR 91: Python BAND_CALLING_FREQS_HZ must equal Rust `ohf_rig::BAND_CALLING_FREQS_HZ` (30 m moved to 10.145 MHz)."""
     import re
@@ -1118,6 +1163,7 @@ if __name__ == "__main__":
     test_abort_flag_cleared_duplicates_ignored_and_lost_aborts_retried_pr81()
     test_abort_retries_defer_while_in_flight_is_active_pr93()
     test_band_calling_freqs_match_rust_ohf_rig_table_pr91()
+    test_file_rx_sanitizes_windows_paths_like_rust_pr100()
     test_set_narrow_only_preserves_configured_wide_gears_issue_89()
     test_busy_crest_db_ignores_muted_zero_blocks()
     test_upstream_rail_clipping_detector_pr92()

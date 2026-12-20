@@ -140,10 +140,20 @@ pub fn unpack_file_stream_payload(
 }
 
 fn sanitize_filename(name: &str) -> String {
-    Path::new(name)
+    // Split on both POSIX '/' and Windows '\' separators, and strip any leading Windows drive
+    // prefix (e.g. `C:foo.txt` or `C:\`) so Linux/macOS receivers behave identically to Windows.
+    let mut base = name
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let bytes = base.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        base = &base[2..];
+    }
+    Path::new(base)
         .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or("received_file.bin")
         .to_owned()
 }
@@ -719,5 +729,27 @@ mod tests {
         assert_eq!(done_b.expect("replacement file completes").sha_ok, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_filename_strips_both_posix_and_windows_paths() {
+        assert_eq!(sanitize_filename("qsl_card.png"), "qsl_card.png");
+        assert_eq!(sanitize_filename("/tmp/dir/sub/qsl_card.png"), "qsl_card.png");
+        assert_eq!(
+            sanitize_filename(r"C:\Users\op\workspace\artifacts\qsl\k5po_qsl.png"),
+            "k5po_qsl.png"
+        );
+        assert_eq!(
+            sanitize_filename(r"workspace\artifacts\qsl\k5po_qsl.png"),
+            "k5po_qsl.png"
+        );
+        assert_eq!(sanitize_filename(r"..\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_filename("C:foo.txt"), "foo.txt");
+        assert_eq!(sanitize_filename("C:.."), "received_file.bin");
+        assert_eq!(sanitize_filename(r"C:\"), "received_file.bin");
+        assert_eq!(sanitize_filename("C:"), "received_file.bin");
+        assert_eq!(sanitize_filename(".."), "received_file.bin");
+        assert_eq!(sanitize_filename("///"), "received_file.bin");
+        assert_eq!(sanitize_filename(""), "received_file.bin");
     }
 }

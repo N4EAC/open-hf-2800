@@ -944,6 +944,35 @@ behave like `SoundcardRigBackend`, not like the zero-latency simulators:
 Rust-only, because the Python reference has no OHFD receiver. It is commented in
 `effective_busy_exclude_band` (ohf-l2) and `ChannelBusyDetector` (`rig_io.py`).
 
+## PR #100 (v0.6.0-beta.4 OHFD drive backoff / payload power / Stop TX): Claude's review fixes (2026-12-19)
+
+1. **OHFD abort is beacon-scoped and never lost before keying.** `OhfdTxFn` now takes the
+   beacon's own abort flag (`OhfdService::tx_abort_flag`, reset by `try_begin_tx`). The soundcard
+   `transmit_long_beacon(audio, abort)` re-checks it when `transmit_burst` claims the transmitter,
+   after publishing `beacon_owns_tx`; `OHFD_ABORT` sets the flag first, then calls
+   `SoundcardRigBackend::abort_long_beacon`, which only acts while `beacon_owns_tx` is set (so it
+   can never abort an engine L2 frame) and never touches the engine's `last_tx_*` flags. Tests:
+   `ohfd_abort_is_scoped_to_the_beacon_and_never_lost_before_keying_pr100` (ohf-rig; skips if the
+   ALSA `null` device is missing) and `ohfd_abort_stops_active_tx_and_rejects_when_idle` (modemd).
+2. **UDP backend models OHFD air time.** `UdpAudioBackend::transmit_long_beacon` holds `tx_active`
+   for the frame's real duration (polling the abort flag, TX Hold and shutdown every 20 ms) and
+   delivers the audio only afterwards; an abort drops the frame undelivered. Engine transmits are
+   refused as "not keyed, aborted" (retried) while a beacon is on air, as on the soundcard backend.
+   Test: `ohfd_beacon_holds_air_time_and_abort_drops_it_pr100`.
+3. **Older daemons cannot silently ignore the backoff.** New `LinkStatus.ohfd_tx_backoff_supported`
+   (set by `decorate_status` when OHFD is active, serde default `false`). `send_ohfd_payload` refuses
+   a non-zero backoff to a daemon that does not advertise it, with a notice (0 dB still goes out).
+   Tests in `ohfd_tx_splits_station_ssid_into_native_field` (ohf-app) and
+   `ohfd_tx_applies_tx_backoff_db_and_rejects_invalid_values` (modemd).
+4. **Python `file_transfer.py` received names match Rust `sanitize_filename`** (split on `/` and
+   `\`, reject `.`/`..`), for saved files and FILE_RX events. Test:
+   `test_file_rx_sanitizes_windows_paths_like_rust_pr100` (test_m3_review_hardening).
+5. **New `UiFeature` variants** `OhfdTxDriveAndPower`, `OhfdTxAbort`, `RigNominalPower`, wired in
+   `GuiParity` and `TuiParity` (TUI rig power is the existing Tab 5 TX Power (dBm) field).
+6. **Status poll sees OHFD changes.** The poll loop fingerprints the *decorated* status
+   (`poll_status_and_key`), and the fingerprint now includes `ohfd_tx_active`, `ohfd_tx_count`,
+   `ohfd_rx_count` and `ohfd_last_error`, so TX ACTIVE / Stop TX update within one 1 s poll.
+
 ## Ground rules that apply to all of the above
 
 - **GUI ↔ TUI parity contract (`ohf-app/src/parity.rs`):** Keep all protocol, state, formatting, and business logic in `ohf-app` (`AppController` + `AppState`), never in `ohf-gui` or `ohf-tui`. Whenever you add a new operator-facing capability, add a variant to `UiFeature` in `ohf-app/src/parity.rs`: both `ohf-gui` (`GuiParity`) and `ohf-tui` (`TuiParity`) implement `FrontendParity` with exhaustive `match` statements (no `_ =>` wildcard), so the compiler enforces wiring the feature into both frontends (or explicitly opting out as `FeatureSupport::GuiOnly` with rationale for visual-only features like PNG preview / GPU scatter plots).

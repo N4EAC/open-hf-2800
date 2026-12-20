@@ -407,6 +407,40 @@ impl AutoCqStatus {
     }
 }
 
+/// Notice to show instead of sending `OHFD_TX` when the operator set a non-zero OHFD drive backoff
+/// but the connected daemon's status does not advertise support for it (PR #100 review).
+///
+/// When connected (`is_connected == true`) but `ls` has not arrived yet, fails closed for non-zero
+/// backoff so a fast send right after connect/reconnect cannot bypass the check against an older
+/// remote daemon. When offline (`is_connected == false`), returns `None` so `send_cmd_async`
+/// reports the normal offline notice.
+pub(crate) fn ohfd_backoff_unsupported_notice(
+    ls: Option<&LinkStatus>,
+    is_connected: bool,
+    backoff_db: f32,
+) -> Option<String> {
+    if backoff_db <= 0.0 {
+        return None;
+    }
+    let drive_s = ohf_proto::format_ohfd_drive_db(backoff_db);
+    let Some(ls) = ls else {
+        if is_connected {
+            return Some(format!(
+                "OHFD TX not sent yet: waiting for daemon status before applying {drive_s} OHFD Drive. Try again in a moment."
+            ));
+        }
+        return None;
+    };
+    if ls.ohfd_tx_backoff_supported {
+        return None;
+    }
+    Some(format!(
+        "OHFD TX not sent: this daemon is too old to apply the {drive_s} OHFD Drive and \
+         would transmit at full drive. Upgrade the daemon, or set OHFD Drive to 0 dB and lower \
+         your rig's power by hand."
+    ))
+}
+
 /// Complete client UI snapshot shared by `ohf-gui` and `ohf-tui`.
 /// Split a station callsign such as `NT7S-7` into `("NT7S", 7)` for `OHFD_TX`, whose frame
 /// carries the SSID natively. Anything that is not `BASE-<0..=15>` is returned unchanged with
@@ -899,6 +933,7 @@ impl AppState {
             ls.nav_source = None;
             ls.csma_backoff_sec = 0.0;
             ls.bandplan_advisory = None;
+            ls.ohfd_tx_active = false;
         }
     }
 
@@ -4305,6 +4340,10 @@ impl AppController {
     }
 
     /// Transmit an `OHFD30` / `OHFD60` / `OHFD120` frame with explicit schema, JSON payload, and optional Hz offset.
+    ///
+    /// Refused (with a notice) when a non-zero OHFD drive backoff is set but the connected daemon
+    /// does not advertise `ohfd_tx_backoff_supported`: an older daemon would drop the field and key
+    /// the constant-envelope frame at full drive (PR #100 review).
     pub fn send_ohfd_payload(
         &self,
         tier: &str,
@@ -4312,17 +4351,28 @@ impl AppController {
         payload: serde_json::Value,
         offset_hz: Option<f32>,
     ) {
-        let (callsign, grid, pwr_dbm) = {
+        let (callsign, grid, pwr_dbm, backoff_db) = {
             let st = self.state.lock().unwrap();
             (
                 st.config.callsign.trim().to_ascii_uppercase(),
                 st.config.grid.trim().to_ascii_uppercase(),
-                st.config.pwr_dbm.min(60) as i8,
+                st.config.effective_ohfd_tx_power_dbm(),
+                st.config.ohfd_tx_backoff_db_clamped(),
             )
         };
         if callsign.is_empty() || callsign == "N0CALL" {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Set your callsign first before transmitting an OHFD beacon.");
+            (self.wake_ui)();
+            return;
+        }
+        let is_connected = self.conn.lock().unwrap().is_some();
+        if let Some(msg) = {
+            let st = self.state.lock().unwrap();
+            ohfd_backoff_unsupported_notice(st.link_status.as_ref(), is_connected, backoff_db)
+        } {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(msg);
             (self.wake_ui)();
             return;
         }
@@ -4338,12 +4388,54 @@ impl AppController {
             callsign: Some(base_call),
             ssid,
             grid: if grid.is_empty() { None } else { Some(grid) },
-            power_dbm: Some(pwr_dbm),
+            power_dbm: pwr_dbm,
             seq: None,
             schema,
             payload,
             offset_hz,
+            tx_backoff_db: Some(backoff_db),
         });
+    }
+
+    /// Immediately abort an active `OHFD` transmission without latching global TX Hold.
+    pub fn abort_ohfd_tx(&self) {
+        self.send_cmd_async(ControlCmd::OhfdAbort);
+    }
+
+    /// Update and optionally persist the OHFD-only TX audio drive backoff (`0..=30 dB`).
+    pub fn set_ohfd_tx_backoff_db(&self, backoff_db: f32, persist: bool) -> f32 {
+        let raw = if backoff_db.is_finite() {
+            backoff_db.clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
+        } else {
+            ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
+        };
+        let clamped = if raw == 0.0 { 0.0 } else { raw };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.ohfd_tx_backoff_db = clamped;
+        }
+        if persist {
+            self.save_config();
+        }
+        (self.wake_ui)();
+        clamped
+    }
+
+    /// Update and persist how the `OHFD` payload `power_dbm` field is chosen (`Auto`, `Fixed(dbm)`, or `Omit`).
+    pub fn set_ohfd_tx_power_setting(
+        &self,
+        mode: crate::config::OhfdTxPowerMode,
+        fixed_dbm: Option<i8>,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.config.ohfd_tx_power_mode = mode;
+            if let Some(dbm) = fixed_dbm {
+                st.config.ohfd_tx_power_dbm = ohf_proto::quantize_ohfd_power_dbm(dbm.clamp(-30, 60));
+            }
+        }
+        self.save_config();
+        (self.wake_ui)();
     }
 
     /// Clear the in-memory OHFD heard list (does not delete the durable JSONL log).

@@ -25,6 +25,122 @@ pub const DEFAULT_NARROW_SLOTS_HZ: [f32; 4] = [600.0, 1_150.0, 1_700.0, 2_250.0]
 pub const OHFD_DEFAULT_CENTER_HZ: f32 = 2_600.0;
 /// Nominal bandwidth (Hz) of the Deep-SNR `OHFD30/60/120` sub-band.
 pub const OHFD_SUBBAND_BW_HZ: f32 = 200.0;
+/// Maximum OHFD-only TX audio drive backoff in dB (`0..=30 dB`).
+pub const OHFD_MAX_TX_BACKOFF_DB: f32 = 30.0;
+/// Default GUI/TUI OHFD-only TX audio drive backoff in dB (`-10 dB` = 1/10 power, protecting
+/// transceivers calibrated for high-PAPR OFDM when keying constant-envelope 27.5–110 s OHFD).
+pub const OHFD_DEFAULT_TX_BACKOFF_DB: f32 = 10.0;
+/// Canonical 5-bit `OHFD` wire power table in dBm (`-30..=+60` in `0/3/7` 1-2-5 steps; index `31` = N/A).
+pub const OHFD_POWER_TABLE_DBM: [i8; 28] = [
+    -30, -27, -23, -20, -17, -13, -10, -7, -3, 0, 3, 7, 10, 13, 17, 20, 23, 27, 30, 33, 37, 40,
+    43, 47, 50, 53, 57, 60,
+];
+
+/// Quantize a TX power in dBm (`-30..=+60`) to the nearest wire-encoded [`OHFD_POWER_TABLE_DBM`] entry.
+pub fn quantize_ohfd_power_dbm(dbm: i8) -> i8 {
+    let mut best = OHFD_POWER_TABLE_DBM[0];
+    let mut best_err = i16::MAX;
+    for &p in &OHFD_POWER_TABLE_DBM {
+        let err = (p as i16 - dbm as i16).abs();
+        if err < best_err {
+            best_err = err;
+            best = p;
+        }
+    }
+    best
+}
+
+/// Convert dBm to watts (`10^((dbm - 30) / 10)`).
+pub fn dbm_to_watts(dbm: f64) -> f64 {
+    10.0_f64.powf((dbm - 30.0) / 10.0)
+}
+
+/// Format RF power in watts into a compact operator-friendly string (`1 kW`, `100 W`, `5 W`,
+/// `2.5 W`, `500 mW`, `10 µW`, etc.).
+pub fn format_power_watts(watts: f64) -> String {
+    if !watts.is_finite() || watts <= 0.0 {
+        return "0 W".to_owned();
+    }
+    let fmt_unit = |val: f64, unit: &str| -> String {
+        if val >= 9.95 {
+            format!("{} {unit}", val.round() as u64)
+        } else {
+            let r1 = (val * 10.0).round() / 10.0;
+            if (r1 - r1.round()).abs() < 1e-6 {
+                format!("{} {unit}", r1.round() as u64)
+            } else {
+                format!("{r1:.1} {unit}")
+            }
+        }
+    };
+    if watts >= 995.0 {
+        fmt_unit(watts / 1_000.0, "kW")
+    } else if watts >= 0.995 {
+        fmt_unit(watts, "W")
+    } else if watts >= 0.000_995 {
+        fmt_unit(watts * 1_000.0, "mW")
+    } else {
+        fmt_unit(watts * 1_000_000.0, "µW")
+    }
+}
+
+/// Format an OHFD TX drive attenuation (`0.0..=30.0 dB` backoff) for display (`0 dB`, `-10 dB`,
+/// `-6.5 dB`), avoiding `-0 dB` and preserving fractional tenths when set via config/CLI.
+pub fn format_ohfd_drive_db(backoff_db: f32) -> String {
+    let b = if backoff_db.is_finite() {
+        backoff_db.clamp(0.0, OHFD_MAX_TX_BACKOFF_DB)
+    } else {
+        OHFD_DEFAULT_TX_BACKOFF_DB
+    };
+    if b < 0.05 {
+        "0 dB".to_owned()
+    } else if (b - b.round()).abs() < 0.05 {
+        format!("-{:.0} dB", b.round())
+    } else {
+        format!("-{b:.1} dB")
+    }
+}
+
+/// Format an integer dBm value with its nominal watts readout, e.g. `40 dBm (10 W)` or
+/// `27 dBm (500 mW)`. Uses exact 1-2-5 nominal labels for the 28 canonical [`OHFD_POWER_TABLE_DBM`]
+/// entries (avoiding `501 mW` / `501 W` rounding artifacts on `*7 dBm` steps).
+pub fn format_ohfd_power_dbm(dbm: i8) -> String {
+    let nominal = match dbm {
+        60 => Some("1 kW"),
+        57 => Some("500 W"),
+        53 => Some("200 W"),
+        50 => Some("100 W"),
+        47 => Some("50 W"),
+        43 => Some("20 W"),
+        40 => Some("10 W"),
+        37 => Some("5 W"),
+        33 => Some("2 W"),
+        30 => Some("1 W"),
+        27 => Some("500 mW"),
+        23 => Some("200 mW"),
+        20 => Some("100 mW"),
+        17 => Some("50 mW"),
+        13 => Some("20 mW"),
+        10 => Some("10 mW"),
+        7 => Some("5 mW"),
+        3 => Some("2 mW"),
+        0 => Some("1 mW"),
+        -3 => Some("500 µW"),
+        -7 => Some("200 µW"),
+        -10 => Some("100 µW"),
+        -13 => Some("50 µW"),
+        -17 => Some("20 µW"),
+        -20 => Some("10 µW"),
+        -23 => Some("5 µW"),
+        -27 => Some("2 µW"),
+        -30 => Some("1 µW"),
+        _ => None,
+    };
+    match nominal {
+        Some(lbl) => format!("{dbm} dBm ({lbl})"),
+        None => format!("{dbm} dBm ({})", format_power_watts(dbm_to_watts(dbm as f64))),
+    }
+}
 /// Largest file body accepted by Profile 1 file transfer (shared with Python `file_transfer.py`).
 /// Senders refuse larger files; receivers reject a header that declares more.
 pub const MAX_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024;

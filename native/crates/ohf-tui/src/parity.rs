@@ -91,6 +91,15 @@ impl FrontendParity for TuiParity {
             UiFeature::PerBandTxGain => {
                 FeatureSupport::Supported("Tab 5 Setup TX Gain field and /tx-gain save the gain for the active band; applied automatically on band change")
             }
+            UiFeature::OhfdTxDriveAndPower => FeatureSupport::Supported(
+                "Tab 7 (OHFD) -/+ drive hotkeys, Drive / Payload Pwr status line, /ohfd backoff|drive|pwr",
+            ),
+            UiFeature::OhfdTxAbort => {
+                FeatureSupport::Supported("Tab 7 (OHFD) [x] Stop TX hotkey, [TX ACTIVE] badge, /ohfd abort")
+            }
+            UiFeature::RigNominalPower => {
+                FeatureSupport::Supported("Tab 5 Setup TX Power (dBm) field")
+            }
         }
     }
 }

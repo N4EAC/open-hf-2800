@@ -3051,6 +3051,37 @@ impl OhfGuiApp {
                     ui.text_edit_singleline(&mut cfg.grid);
                     ui.end_row();
 
+                    ui.label("Rig Max / Nominal Power:")
+                        .on_hover_text("Nominal full-drive rig output power (used for beacons, QSL cards, and OHFD estimated output power).");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut cfg.pwr_dbm)
+                                .range(0..=60)
+                                .suffix(" dBm"),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "≈ {}",
+                                ohf_proto::format_power_watts(ohf_proto::dbm_to_watts(
+                                    cfg.pwr_dbm as f64
+                                ))
+                            ))
+                            .monospace(),
+                        );
+                        for &(label, dbm) in &[
+                            ("5W", 37u8),
+                            ("10W", 40),
+                            ("25W", 44),
+                            ("50W", 47),
+                            ("100W", 50),
+                        ] {
+                            if ui.selectable_label(cfg.pwr_dbm == dbm, label).clicked() {
+                                cfg.pwr_dbm = dbm;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Daemon Connection Mode:");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut cfg.daemon_mode, DaemonMode::ManagedLocal, "Managed Local (Auto-Start)");
@@ -6599,6 +6630,15 @@ impl FrontendParity for GuiParity {
             ),
             UiFeature::PerBandTxGain => FeatureSupport::Supported(
                 "Setup and Step 4 Digital TX Gain sliders save the gain for the active band; the saved gain is applied automatically on band change",
+            ),
+            UiFeature::OhfdTxDriveAndPower => FeatureSupport::Supported(
+                "Deep-SNR tab OHFD Drive slider (0 to -30 dB) with Est. out readout and Payload Pwr dropdown (Auto / N/A / 28 table steps)",
+            ),
+            UiFeature::OhfdTxAbort => FeatureSupport::Supported(
+                "Deep-SNR tab TX ACTIVE badge and red Stop TX button while an OHFD beacon is on air",
+            ),
+            UiFeature::RigNominalPower => FeatureSupport::Supported(
+                "Setup Step 1 Rig Max / Nominal Power (dBm with watts readout and 5/10/25/50/100 W quick picks)",
             ),
         }
     }

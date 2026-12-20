@@ -24,6 +24,21 @@ MAX_FILE_META_BYTES = 16_384
 MAX_FILE_SIZE_BYTES = 16 * 1024 * 1024
 
 
+def _sanitize_filename(name: str) -> str:
+    """Bare filename from a peer-supplied name (mirrors Rust `ohf-l2` `sanitize_filename`).
+
+    Splits on both POSIX `/` and Windows `\\` separators on every platform, strips any leading
+    Windows drive prefix (`C:foo.txt`, `C:\\`), and rejects `.`/`..`.
+    """
+    base = next((seg for seg in reversed(name.replace("\\", "/").split("/")) if seg), "")
+    if len(base) >= 2 and base[0].isascii() and base[0].isalpha() and base[1] == ":":
+        base = base[2:]
+    base = Path(base).name
+    if not base or base in (".", ".."):
+        return "received_file.bin"
+    return base
+
+
 def _unique_dest_path(out_dir: Path, safe_name: str) -> Path:
     """Return a non-colliding destination path inside `out_dir`, appending `_1`, `_2`, ... if needed."""
     first = out_dir / safe_name
@@ -151,7 +166,7 @@ class AutoFileReceiver:
         had_active = self._hdr is not None or len(self._buf) > 0 or self._announced_start
         if self._hdr is not None:
             name, size, sha, hdr_len = self._hdr
-            safe_name = Path(name).name or "received_file.bin"
+            safe_name = _sanitize_filename(name)
             body_rx = min(size, max(0, len(self._buf) - hdr_len))
             pct = round(100.0 * body_rx / max(1, size), 1)
         else:
@@ -202,7 +217,7 @@ class AutoFileReceiver:
         Emits `start` then `error`, so clients that track transfers by `start` show it.
         """
         name, size, sha, _ = fields
-        safe_name = Path(name).name or "received_file.bin"
+        safe_name = _sanitize_filename(name)
         self._buf.clear()
         self._hdr = None
         self._announced_start = False
@@ -298,7 +313,7 @@ class AutoFileReceiver:
                     {
                         "event": "FILE_RX",
                         "phase": "start",
-                        "name": Path(name).name,
+                        "name": _sanitize_filename(name),
                         "size": size,
                         "sha256": sha,
                         "snr_db": snr_db,
@@ -308,7 +323,7 @@ class AutoFileReceiver:
                 {
                     "event": "FILE_RX",
                     "phase": "progress",
-                    "name": Path(name).name,
+                    "name": _sanitize_filename(name),
                     "received": body_rx,
                     "total": size,
                     "pct": round(pct, 1),
@@ -334,7 +349,7 @@ class AutoFileReceiver:
         # Transfer finished: verify SHA-256, save file, clear `.part`, reset for next file!
         try:
             name, size, sha, body, sha_ok = unpack_file_stream_payload(bytes(self._buf))
-            safe_name = Path(name).name or "received_file.bin"
+            safe_name = _sanitize_filename(name)
             target_name = safe_name if sha_ok else f"{safe_name}.corrupt"
             dest = _unique_dest_path(self.out_dir, target_name)
             dest.write_bytes(body)

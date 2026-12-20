@@ -1308,7 +1308,14 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         .unwrap_or(st.config.ohfd_center_hz);
     let rx_cnt = ls.map(|l| l.ohfd_rx_count).unwrap_or(0);
     let tx_cnt = ls.map(|l| l.ohfd_tx_count).unwrap_or(0);
+    let tx_active = ls.map(|l| l.ohfd_tx_active).unwrap_or(false);
     let scan_ms = ls.and_then(|l| l.ohfd_last_scan_ms).unwrap_or(0.0);
+    let backoff_db = st.config.ohfd_tx_backoff_db_clamped();
+    let est_w = ohf_proto::format_power_watts(st.config.estimated_ohfd_tx_watts());
+    let pwr_lbl = match st.config.effective_ohfd_tx_power_dbm() {
+        Some(p) => ohf_proto::format_ohfd_power_dbm(p),
+        None => "N/A".to_owned(),
+    };
     let tier = match app.ohfd_tier_idx % 3 {
         1 => "OHFD60",
         2 => "OHFD120",
@@ -1319,24 +1326,45 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(5),
             Constraint::Length(wf_rows_h + 3),
             Constraint::Min(5),
         ])
         .split(area);
 
     // 1. Controls & status bar
-    let ctrl_line = Line::from(vec![
+    let mut ctrl_spans = vec![
         Span::styled(
             if enabled { "RX: ON " } else { "RX: OFF" },
             Style::default()
                 .fg(if enabled { Color::Green } else { Color::DarkGray })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            "  Center: {center_hz:.0} Hz (±100)  Scroll: {:.0}s/row  TX Tier: {tier}  |  RX {rx_cnt}  TX {tx_cnt}  scan {scan_ms:.0}ms",
-            wf.effective_row_sec()
-        )),
+    ];
+    if tx_active {
+        ctrl_spans.push(Span::styled(
+            "  [TX ACTIVE]",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    ctrl_spans.push(Span::raw(format!(
+        "  Center: {center_hz:.0} Hz (±100)  Scroll: {:.0}s/row  Tier: {tier}  |  RX {rx_cnt}  TX {tx_cnt}  scan {scan_ms:.0}ms",
+        wf.effective_row_sec()
+    )));
+    let ctrl_line = Line::from(ctrl_spans);
+    let drive_str = ohf_proto::format_ohfd_drive_db(backoff_db);
+    let drive_line = Line::from(vec![
+        Span::styled(
+            format!("Drive: {drive_str} (~{est_w})"),
+            Style::default().fg(if st.config.estimated_ohfd_tx_watts() >= 25.0 {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            }),
+        ),
+        Span::raw(format!("  |  Payload Pwr: {pwr_lbl}")),
     ]);
     let help_line = if let Some(err) = ls.and_then(|l| l.ohfd_last_error.as_deref()) {
         Line::from(Span::styled(
@@ -1345,11 +1373,11 @@ fn render_deep_snr(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppStat
         ))
     } else {
         Line::from(Span::styled(
-            "[b]x2 TX Beacon  [t] Tier  [e] RX On/Off  [v] Scroll 1s/2s  [d] Dump IQ  [c] Clear  |  /ohfd tx [tier] [text]",
+            "[b]x2 TX  [x] Stop TX  [-/+] Drive  [t] Tier  [e] RX  [v] Scroll  [d] Dump  [c] Clear  |  /ohfd backoff|pwr|abort",
             Style::default().fg(Color::DarkGray),
         ))
     };
-    let ctrl_box = Paragraph::new(vec![ctrl_line, help_line]).block(
+    let ctrl_box = Paragraph::new(vec![ctrl_line, drive_line, help_line]).block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Deep-SNR Asynchronous Sub-Band (OHFD30/60/120) "),
@@ -1834,6 +1862,49 @@ mod tests {
         // Tiny terminal degrades cleanly without panicking.
         let tiny = render_to_string(&app, 15, 5);
         assert!(tiny.contains("Terminal") || !tiny.is_empty());
+    }
+
+    #[test]
+    fn deep_snr_tab_renders_drive_power_help_and_error_without_clipping_and_preserves_refusal() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::DeepSnr;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.pwr_dbm = 50;
+            st.config.ohfd_tx_backoff_db = 10.0;
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.ohfd_tx_active = true;
+                ls.ohfd_tx_backoff_supported = false;
+                ls.ohfd_last_error = None;
+            }
+        }
+        let out_help = render_to_string(&app, 120, 30);
+        assert!(out_help.contains("[TX ACTIVE]"), "missing TX ACTIVE:\n{out_help}");
+        assert!(out_help.contains("Drive: -10 dB (~10 W)"), "missing Drive line:\n{out_help}");
+        assert!(out_help.contains("Payload Pwr: 40 dBm (10 W)"), "missing Payload Pwr:\n{out_help}");
+        assert!(out_help.contains("[x] Stop TX"), "help_line was clipped:\n{out_help}");
+
+        // Error line must also render cleanly inside the 5-row header box.
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            if let Some(ls) = st.link_status.as_mut() {
+                ls.ohfd_last_error = Some("OHFD TX aborted by operator".into());
+            }
+        }
+        let out_err = render_to_string(&app, 120, 30);
+        assert!(
+            out_err.contains("ERR: OHFD TX aborted by operator"),
+            "ERR line was clipped:\n{out_err}"
+        );
+
+        // Pressing [b] twice against an old daemon must show the refusal notice, not "Queued...".
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('b')));
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('b')));
+        let out_refused = render_to_string(&app, 120, 30);
+        assert!(
+            out_refused.contains("too old"),
+            "old-daemon backoff refusal notice was hidden behind Queued banner:\n{out_refused}"
+        );
     }
 
     #[test]

@@ -1365,15 +1365,29 @@ fn main() -> ExitCode {
         ) {
             Ok(svc) => {
                 let svc = Arc::new(svc);
-                let tx_fn: api_srv::OhfdTxFn = if let Some(ref sc) = soundcard_backend {
-                    let sc_c = Arc::clone(sc);
-                    Arc::new(move |audio: &[f64]| sc_c.transmit_long_beacon(audio))
-                } else if let Some(ref ub) = udp_backend {
-                    let ub_c = Arc::clone(ub);
-                    Arc::new(move |audio: &[f64]| ub_c.transmit_long_beacon(audio))
-                } else {
-                    Arc::new(|_audio: &[f64]| false)
-                };
+                let (tx_fn, abort_fn): (api_srv::OhfdTxFn, api_srv::OhfdAbortFn) =
+                    if let Some(ref sc) = soundcard_backend {
+                        let sc_tx = Arc::clone(sc);
+                        let sc_ab = Arc::clone(sc);
+                        (
+                            Arc::new(move |audio: &[f64], abort: &AtomicBool| {
+                                sc_tx.transmit_long_beacon(audio, abort)
+                            }),
+                            // Beacon-scoped: never aborts an engine frame (PR #100 review).
+                            Arc::new(move || sc_ab.abort_long_beacon()),
+                        )
+                    } else if let Some(ref ub) = udp_backend {
+                        let ub_tx = Arc::clone(ub);
+                        (
+                            Arc::new(move |audio: &[f64], abort: &AtomicBool| {
+                                ub_tx.transmit_long_beacon(audio, abort)
+                            }),
+                            // The UDP beacon polls its abort flag during its air time.
+                            Arc::new(|| {}),
+                        )
+                    } else {
+                        (Arc::new(|_audio: &[f64], _abort: &AtomicBool| false), Arc::new(|| {}))
+                    };
                 engine.set_ohfd_guard_band_hz(ohfd::ohfd_guard_band_hz(
                     ohfd_enabled,
                     cli.ohfd_center_hz as f64,
@@ -1382,7 +1396,7 @@ fn main() -> ExitCode {
                 // Polled per audio block once the scan cooldown elapses: use the cheap accessor,
                 // not a full `get_status()` snapshot.
                 svc.set_pause_scans_fn(Some(Arc::new(move || eng_pause.ohfd_scans_should_pause())));
-                api.set_ohfd(Arc::clone(&svc), tx_fn);
+                api.set_ohfd(Arc::clone(&svc), tx_fn, abort_fn);
                 Some(svc)
             }
             Err(e) => {

@@ -202,11 +202,30 @@ impl SessionEfficiencySummary {
     }
 }
 
+fn serialize_rounded_f32_vec<S>(vals: &[f32], s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(vals.len()))?;
+    for &v in vals {
+        let r = if v.is_finite() {
+            let rounded = ((v as f64) * 10.0).round() / 10.0;
+            if rounded == 0.0 { 0.0 } else { rounded }
+        } else {
+            0.0
+        };
+        seq.serialize_element(&r)?;
+    }
+    seq.end()
+}
+
 /// Snapshot of active coaching alerts & latest passband stats (for `ohf-gui` and `report.json`).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CoachingSnapshot {
     pub tx_drive_alert: Option<TxDriveAlert>,
     pub narrow_filter_alert: Option<NarrowFilterAlert>,
+    #[serde(serialize_with = "serialize_rounded_f32_vec")]
     pub latest_h_profile_db: Vec<f32>,
     pub latest_h_profile_wide: bool,
     pub passband_edges: Option<PassbandEdgeStats>,
@@ -981,6 +1000,8 @@ mod tests {
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
+            ohfd_tx_backoff_supported: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -1286,5 +1307,18 @@ mod tests {
             .expect("summary on teardown");
         assert!(sum.ended && !sum.completed);
         assert!(sum.one_line_summary().contains("link lost"));
+    }
+
+    #[test]
+    fn coaching_snapshot_serializes_h_profile_without_f32_noise() {
+        let snap = CoachingSnapshot {
+            latest_h_profile_db: vec![-0.2_f32, -1.3_f32, -0.02_f32, -0.0_f32, -12.7_f32],
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&snap).unwrap();
+        assert!(
+            raw.contains("\"latest_h_profile_db\":[-0.2,-1.3,0.0,0.0,-12.7]"),
+            "expected cleanly rounded 0.1 dB entries without -0.0, got: {raw}"
+        );
     }
 }

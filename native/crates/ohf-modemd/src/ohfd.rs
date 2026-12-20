@@ -441,6 +441,7 @@ pub struct OhfdStatusSnapshot {
     pub center_hz: f32,
     pub rx_count: u64,
     pub tx_count: u64,
+    pub tx_active: bool,
     pub last_scan_ms: Option<f32>,
     pub last_error: Option<String>,
     pub log_path: Option<String>,
@@ -530,6 +531,10 @@ pub struct OhfdService {
     closed: Arc<AtomicBool>,
     rx_count: Arc<AtomicU64>,
     tx_count: Arc<AtomicU64>,
+    tx_running: Arc<AtomicBool>,
+    /// Per-transmission abort flag held while an OHFD TX is active (mutex-guarded so
+    /// `try_begin_tx` and `request_tx_abort` never race across a slot transition).
+    active_tx_abort: Mutex<Option<Arc<AtomicBool>>>,
     rx_drops: Arc<AtomicU64>,
     log_dir: PathBuf,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -797,6 +802,8 @@ impl OhfdService {
             closed,
             rx_count,
             tx_count,
+            tx_running: Arc::new(AtomicBool::new(false)),
+            active_tx_abort: Mutex::new(None),
             rx_drops,
             log_dir,
             worker: Mutex::new(Some(worker)),
@@ -879,12 +886,46 @@ impl OhfdService {
         }
     }
 
+    /// Atomically claim the single OHFD TX slot and return its dedicated abort flag.
+    /// Returns `None` if a transmission is already active.
+    pub fn try_begin_tx(&self) -> Option<Arc<AtomicBool>> {
+        let mut slot = self.active_tx_abort.lock().unwrap();
+        if slot.is_some() {
+            return None;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        *slot = Some(Arc::clone(&flag));
+        self.tx_running.store(true, Ordering::SeqCst);
+        Some(flag)
+    }
+
+    /// Release the OHFD TX slot when the TX thread completes (or if spawning fails).
+    pub fn finish_tx(&self) {
+        let mut slot = self.active_tx_abort.lock().unwrap();
+        *slot = None;
+        self.tx_running.store(false, Ordering::SeqCst);
+    }
+
+    /// Mark that the operator explicitly requested an abort of the currently active OHFD TX.
+    /// Returns `false` if no OHFD transmission is active.
+    pub fn request_tx_abort(&self) -> bool {
+        let slot = self.active_tx_abort.lock().unwrap();
+        if let Some(ref flag) = *slot {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn is_tx_running(&self) -> bool {
-        self.tx_thread
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
+        self.tx_running.load(Ordering::SeqCst)
+            || self
+                .tx_thread
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
     }
 
     pub fn status(&self) -> OhfdStatusSnapshot {
@@ -894,6 +935,7 @@ impl OhfdService {
             center_hz: st.center_hz as f32,
             rx_count: self.rx_count.load(Ordering::Relaxed),
             tx_count: self.tx_count.load(Ordering::Relaxed),
+            tx_active: self.is_tx_running(),
             last_scan_ms: st.last_scan_ms,
             last_error: st.last_error.clone(),
             log_path: st.last_log_path.clone(),
@@ -925,12 +967,14 @@ impl OhfdService {
         write_ohfd_capture(&self.log_dir, &buf, meta)
     }
 
-    /// Encode an `OHFD` frame into 48 kHz real USB audio with optional offset inside `±80 Hz`.
+    /// Encode an `OHFD` frame into 48 kHz real USB audio with optional offset inside `±80 Hz`
+    /// and optional OHFD-only TX audio backoff in dB (`0.0..=30.0`).
     pub fn build_tx_audio(
         frame: &OhfdFrame,
         tier: OhfdTier,
         center_hz: f64,
         offset_hz: Option<f32>,
+        tx_backoff_db: f64,
     ) -> Result<(Vec<f64>, f64, f64), String> {
         let syms = encode_ohfd_symbols(frame, tier).map_err(|e| e.to_string())?;
         let bw = tier.bandwidth_hz();
@@ -944,7 +988,18 @@ impl OhfdService {
             }
         };
         let tone0_hz = (center_hz + off).clamp(300.0, 3_400.0 - bw);
-        let audio = modulate_ohfd_audio(&syms, tier, tone0_hz, None);
+        let mut audio = modulate_ohfd_audio(&syms, tier, tone0_hz, None);
+        let backoff = if tx_backoff_db.is_finite() {
+            tx_backoff_db.clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB as f64)
+        } else {
+            0.0
+        };
+        if backoff > 0.0 {
+            let scale = 10.0_f64.powf(-backoff / 20.0);
+            for s in &mut audio {
+                *s *= scale;
+            }
+        }
         Ok((audio, tone0_hz, tier.frame_duration_sec()))
     }
 
@@ -1274,7 +1329,7 @@ mod tests {
             },
         };
         let (audio, tone0_hz, _dur) =
-            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(-10.0)).unwrap();
+            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(-10.0), 0.0).unwrap();
         // Add 0.5 s lead-in and 1.0 s tail silence so the frame sits cleanly inside the window.
         let mut full = Vec::with_capacity(24_000 + audio.len() + 48_000);
         full.resize(24_000, 0.0_f64);
@@ -1333,5 +1388,43 @@ mod tests {
         assert!((cd - 19.75).abs() < 1e-6, "got {cd}");
         // Very slow scan caps at 60 s.
         assert_eq!(ohfd_scan_cooldown_sec(15.0, Some(40_000.0)), 60.0);
+    }
+
+    #[test]
+    fn build_tx_audio_scales_amplitude_by_tx_backoff_db() {
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85KB".to_owned()),
+            power_dbm: Some(37),
+            seq: 1,
+            payload: OhfdPayload::Beacon {
+                caps: 0,
+                tag: "QRP".to_owned(),
+            },
+        };
+        let (a0, _, _) =
+            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(0.0), 0.0).unwrap();
+        let (a6, _, _) =
+            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(0.0), 6.0).unwrap();
+        let (a20, _, _) =
+            OhfdService::build_tx_audio(&frame, OhfdTier::Ohfd30, 2600.0, Some(0.0), 20.0).unwrap();
+
+        let peak = |xs: &[f64]| xs.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let p0 = peak(&a0);
+        let p6 = peak(&a6);
+        let p20 = peak(&a20);
+        assert!((p0 - 1.0).abs() < 1e-3, "expected ~1.0 at 0 dB, got {p0}");
+        let exp6 = 10.0_f64.powf(-6.0 / 20.0);
+        assert!(
+            (p6 / p0 - exp6).abs() < 1e-4,
+            "expected ratio {exp6:.5} at -6 dB, got {:.5}",
+            p6 / p0
+        );
+        assert!(
+            (p20 / p0 - 0.1).abs() < 1e-4,
+            "expected ratio 0.1 at -20 dB, got {:.5}",
+            p20 / p0
+        );
     }
 }

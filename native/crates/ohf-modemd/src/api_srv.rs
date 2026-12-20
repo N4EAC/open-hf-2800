@@ -29,8 +29,12 @@ struct ClientEntry {
 }
 
 pub type ShutdownCb = Arc<dyn Fn(&str) + Send + Sync>;
-/// Returns `true` if the TX backend actually keyed and emitted the OHFD audio frame.
-pub type OhfdTxFn = Arc<dyn Fn(&[f64]) -> bool + Send + Sync>;
+/// Returns `true` if the TX backend actually keyed and emitted the OHFD audio frame. The flag is
+/// the beacon's own abort request, which the backend must honour up to the moment it keys.
+pub type OhfdTxFn = Arc<dyn Fn(&[f64], &AtomicBool) -> bool + Send + Sync>;
+/// Stops the OHFD beacon currently on air. Must only ever affect an OHFD beacon, never an engine
+/// (L2) frame that owns the transmitter.
+pub type OhfdAbortFn = Arc<dyn Fn() + Send + Sync>;
 
 struct ApiInner {
     engine: Arc<OpenHFLinkEngine>,
@@ -46,6 +50,7 @@ struct ApiInner {
     pskreporter_active: AtomicBool,
     ohfd: Mutex<Option<Arc<crate::ohfd::OhfdService>>>,
     ohfd_tx_fn: Mutex<Option<OhfdTxFn>>,
+    ohfd_abort_fn: Mutex<Option<OhfdAbortFn>>,
     igate: Mutex<Option<Arc<ohf_igate::OhfIgate>>>,
     /// `(aprs passcode present, startup notice)` reported by the daemon for the iGate.
     igate_daemon_status: Mutex<(Option<bool>, Option<String>)>,
@@ -60,6 +65,8 @@ impl ApiInner {
             st.ohfd_center_hz = Some(snap.center_hz);
             st.ohfd_rx_count = snap.rx_count;
             st.ohfd_tx_count = snap.tx_count;
+            st.ohfd_tx_active = snap.tx_active;
+            st.ohfd_tx_backoff_supported = true;
             st.ohfd_last_scan_ms = snap.last_scan_ms;
             st.ohfd_last_error = snap.last_error;
             st.ohfd_log_path = snap.log_path;
@@ -124,7 +131,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -179,7 +186,21 @@ impl ApiInner {
             st.qsy_auto_same_band,
             st.qsy_auto_bands,
             st.narrow_slots_hz,
+            // OHFD fields (PR #100 review): the TX ACTIVE badge / Stop TX must update within one
+            // poll, not wait for the 2 s forced refresh.
+            st.ohfd_tx_active,
+            st.ohfd_tx_count,
+            st.ohfd_rx_count,
+            st.ohfd_last_error,
         )
+    }
+
+    /// Decorated status plus its change fingerprint for the poll loop. Decorating first matters:
+    /// the OHFD / iGate fields only exist after `decorate_status` (PR #100 review).
+    fn poll_status_and_key(&self) -> (LinkStatus, String) {
+        let st = self.decorate_status(self.engine.get_status());
+        let key = Self::status_change_fingerprint(&st);
+        (st, key)
     }
 
     fn broadcast_status(&self, status: Option<LinkStatus>) {
@@ -1330,6 +1351,22 @@ impl ApiInner {
                     }
                     None => None,
                 };
+                let tx_backoff_db = match req_opt_f64!("tx_backoff_db") {
+                    Some(v)
+                        if v.is_finite()
+                            && (0.0..=ohf_proto::OHFD_MAX_TX_BACKOFF_DB as f64).contains(&v) =>
+                    {
+                        v
+                    }
+                    Some(_) => {
+                        return json!({
+                            "ok": false,
+                            "cmd": cmd,
+                            "error": format!("'tx_backoff_db' must be in 0..={}", ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
+                        });
+                    }
+                    None => 0.0,
+                };
                 // §97.119: the frame may only identify as this station (or a registered alias).
                 let mut identity = callsign.clone();
                 if let ohf_phy::OhfdPayload::ExtendedCall { call_suffix, .. } = &payload {
@@ -1351,27 +1388,45 @@ impl ApiInner {
                     payload,
                 };
                 let center_hz = svc.center_hz();
-                let (audio, tone0_hz, dur_sec) =
-                    match crate::ohfd::OhfdService::build_tx_audio(&frame, tier, center_hz, offset_hz) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            svc.record_error(e.clone());
-                            return json!({"ok": false, "cmd": cmd, "error": e});
-                        }
-                    };
+                let (audio, tone0_hz, dur_sec) = match crate::ohfd::OhfdService::build_tx_audio(
+                    &frame,
+                    tier,
+                    center_hz,
+                    offset_hz,
+                    tx_backoff_db,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        svc.record_error(e.clone());
+                        return json!({"ok": false, "cmd": cmd, "error": e});
+                    }
+                };
                 if let Err(e) = self.engine.check_ohfd_tx_allowed(tone0_hz + 0.5 * tier.bandwidth_hz()) {
                     return json!({"ok": false, "cmd": cmd, "error": e});
                 }
+                let Some(abort_flag) = svc.try_begin_tx() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "an OHFD transmission is already active"});
+                };
                 let svc_bg = Arc::clone(&svc);
                 match thread::Builder::new().name("ohfd-tx".into()).spawn(move || {
-                    if tx_fn(&audio) {
+                    struct TxSlotGuard(Arc<crate::ohfd::OhfdService>);
+                    impl Drop for TxSlotGuard {
+                        fn drop(&mut self) {
+                            self.0.finish_tx();
+                        }
+                    }
+                    let _guard = TxSlotGuard(Arc::clone(&svc_bg));
+                    if tx_fn(&audio, &abort_flag) {
                         svc_bg.record_tx();
+                    } else if abort_flag.load(Ordering::SeqCst) {
+                        svc_bg.record_error("OHFD TX aborted by operator".to_owned());
                     } else {
                         svc_bg.record_error("OHFD TX skipped (rig busy, held, or no TX backend)".to_owned());
                     }
                 }) {
                     Ok(handle) => svc.set_tx_thread(handle),
                     Err(e) => {
+                        svc.finish_tx();
                         let msg = format!("failed to spawn OHFD TX thread: {e}");
                         svc.record_error(msg.clone());
                         return json!({"ok": false, "cmd": cmd, "error": msg});
@@ -1385,7 +1440,25 @@ impl ApiInner {
                     "tone0_hz": tone0_hz,
                     "duration_sec": dur_sec,
                     "seq": seq,
+                    "power_dbm": power_dbm,
+                    "tx_backoff_db": tx_backoff_db,
                 })
+            }
+            "OHFD_ABORT" => {
+                let Some(svc) = self.ohfd.lock().unwrap().clone() else {
+                    return json!({"ok": false, "cmd": cmd, "error": "OHFD service is not active on this daemon"});
+                };
+                // Request first (atomically verifying an active slot), then stop the backend:
+                // the backend re-checks the flag when it claims the transmitter, so an abort
+                // landing before keying is never lost.
+                if !svc.request_tx_abort() {
+                    return json!({"ok": false, "cmd": cmd, "error": "no OHFD transmission is currently active"});
+                }
+                if let Some(abort_fn) = self.ohfd_abort_fn.lock().unwrap().clone() {
+                    abort_fn();
+                }
+                self.broadcast_status(None);
+                json!({"ok": true, "cmd": cmd, "aborted": true})
             }
             "SHUTDOWN" => {
                 if let Some(ref cb) = self.on_shutdown {
@@ -1504,6 +1577,7 @@ impl L2ApiServer {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
         });
@@ -1794,9 +1868,15 @@ impl L2ApiServer {
         self.inner.pskreporter_active.store(active, Ordering::Relaxed);
     }
 
-    pub fn set_ohfd(&self, svc: Arc<crate::ohfd::OhfdService>, tx_fn: OhfdTxFn) {
+    pub fn set_ohfd(
+        &self,
+        svc: Arc<crate::ohfd::OhfdService>,
+        tx_fn: OhfdTxFn,
+        abort_fn: OhfdAbortFn,
+    ) {
         *self.inner.ohfd.lock().unwrap() = Some(svc);
         *self.inner.ohfd_tx_fn.lock().unwrap() = Some(tx_fn);
+        *self.inner.ohfd_abort_fn.lock().unwrap() = Some(abort_fn);
     }
 
     /// Record the daemon's own iGate configuration state: whether APRS-IS upload has a passcode
@@ -1939,8 +2019,7 @@ impl L2ApiServer {
                 continue;
             }
             last_poll = Instant::now();
-            let st = inner.engine.get_status();
-            let key = ApiInner::status_change_fingerprint(&st);
+            let (st, key) = inner.poll_status_and_key();
             let should_send = {
                 let cache = inner.status_cache.lock().unwrap();
                 cache.0.as_deref() != Some(key.as_str())
@@ -1995,6 +2074,7 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
         };
@@ -2023,7 +2103,7 @@ mod tests {
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sent_c = Arc::clone(&sent);
         *api.ohfd.lock().unwrap() = Some(Arc::new(svc));
-        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64]| {
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64], _abort: &AtomicBool| {
             sent_c.fetch_add(1, Ordering::SeqCst);
             true
         }));
@@ -2074,6 +2154,118 @@ mod tests {
         assert_eq!(r["ok"], json!(false), "must refuse during a link session: {r}");
         assert!(r["error"].as_str().unwrap_or("").contains("link session"), "{r}");
         assert_eq!(sent.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ohfd_tx_applies_tx_backoff_db_and_rejects_invalid_values() {
+        let (api, engine) = make_test_api(false);
+        engine.set_registered_callsigns(&["N0UNIT"]);
+        let (_sent, dir) = attach_counting_ohfd(&api);
+        assert!(
+            api.decorate_status(engine.get_status()).ohfd_tx_backoff_supported,
+            "a daemon with OHFD must advertise tx_backoff_db support so clients can rely on it"
+        );
+        let captured_peak = Arc::new(Mutex::new(0.0_f64));
+        let cap_c = Arc::clone(&captured_peak);
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |audio: &[f64], _abort: &AtomicBool| {
+            let p = audio.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+            *cap_c.lock().unwrap() = p;
+            true
+        }));
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        // Invalid tx_backoff_db values must be rejected without transmitting.
+        for bad in [json!(-1.0), json!(30.5), json!("10"), json!(true)] {
+            let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30", "tx_backoff_db": bad}));
+            assert_eq!(r["ok"], json!(false), "must reject {bad}: {r}");
+        }
+        assert_eq!(*captured_peak.lock().unwrap(), 0.0);
+
+        // Valid 12 dB backoff scales audio by 10^(-12/20) ~= 0.2512 and echoes power_dbm + backoff.
+        let r = call(json!({
+            "cmd": "OHFD_TX",
+            "tier": "OHFD30",
+            "power_dbm": 37,
+            "tx_backoff_db": 12.0
+        }));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["power_dbm"], json!(37));
+        assert_eq!(r["tx_backoff_db"], json!(12.0));
+        wait_ohfd_tx_idle(&api);
+        let peak = *captured_peak.lock().unwrap();
+        let expected = 10.0_f64.powf(-12.0 / 20.0);
+        assert!(
+            (peak - expected).abs() < 1e-3,
+            "expected peak ~{expected:.4} at 12 dB backoff, got {peak:.4}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ohfd_abort_stops_active_tx_and_rejects_when_idle() {
+        let (api, engine) = make_test_api(false);
+        engine.set_registered_callsigns(&["N0UNIT"]);
+        let (_sent, dir) = attach_counting_ohfd(&api);
+        let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
+
+        // Idle abort is rejected cleanly.
+        let r = call(json!({"cmd": "OHFD_ABORT"}));
+        assert_eq!(r["ok"], json!(false), "idle OHFD_ABORT must fail: {r}");
+
+        // PR #100 review: model a backend that has not keyed yet when the abort arrives. The
+        // abort_fn (backend stop) can do nothing then, so the beacon must learn of the abort
+        // from the request flag the daemon hands to tx_fn, which it checks when it claims the
+        // transmitter (here: after `release`).
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let abort_fn_called = Arc::new(AtomicBool::new(false));
+        let started_tx = Arc::clone(&started);
+        let release_tx = Arc::clone(&release);
+        let abort_fn_c = Arc::clone(&abort_fn_called);
+        *api.ohfd_tx_fn.lock().unwrap() = Some(Arc::new(move |_audio: &[f64], abort: &AtomicBool| {
+            started_tx.store(true, Ordering::SeqCst);
+            let t0 = Instant::now();
+            while !release_tx.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // "Claim the transmitter": key only if no abort was requested.
+            !abort.load(Ordering::SeqCst)
+        }));
+        *api.ohfd_abort_fn.lock().unwrap() = Some(Arc::new(move || {
+            abort_fn_c.store(true, Ordering::SeqCst);
+        }));
+
+        let r = call(json!({"cmd": "OHFD_TX", "tier": "OHFD30"}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let t0 = Instant::now();
+        while !started.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "tx_fn never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let st_active = api.decorate_status(engine.get_status());
+        assert!(st_active.ohfd_tx_active, "ohfd_tx_active must be true while transmitting");
+        let (_, key_active) = api.poll_status_and_key();
+
+        // Abort mid-transmission
+        let r = call(json!({"cmd": "OHFD_ABORT"}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["aborted"], json!(true));
+        assert!(abort_fn_called.load(Ordering::SeqCst), "OHFD_ABORT must stop the backend");
+        release.store(true, Ordering::SeqCst);
+        wait_ohfd_tx_idle(&api);
+
+        let st_after = api.decorate_status(engine.get_status());
+        assert!(!st_after.ohfd_tx_active, "ohfd_tx_active must clear after abort");
+        let (_, key_idle) = api.poll_status_and_key();
+        assert_ne!(
+            key_active, key_idle,
+            "the poll loop's change fingerprint must see OHFD TX start/stop (no 2 s lag)"
+        );
+        assert_eq!(
+            st_after.ohfd_last_error.as_deref(),
+            Some("OHFD TX aborted by operator")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2373,6 +2565,7 @@ mod tests {
             pskreporter_active: AtomicBool::new(false),
             ohfd: Mutex::new(None),
             ohfd_tx_fn: Mutex::new(None),
+            ohfd_abort_fn: Mutex::new(None),
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
         };

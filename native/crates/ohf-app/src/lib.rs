@@ -32,7 +32,8 @@ pub use coaching::{
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
 pub use config::{
-    ClientConfig, ColormapKind, DaemonMode, PttKind, DEFAULT_MAX_FAILED_WAVS, DEFAULT_RAPID_QSO_CQ,
+    ClientConfig, ColormapKind, DaemonMode, OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS,
+    DEFAULT_RAPID_QSO_CQ,
 };
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
@@ -67,6 +68,133 @@ pub use waterfall::{
 mod tests {
     use super::*;
     use ohf_proto::{dbfs_to_u8, FftRow, AUDIO_FS_HZ};
+
+    /// Full `LinkStatus` with neutral values for tests (hoisted for reuse, PR #100 review).
+    pub(crate) fn blank_link_status() -> ohf_proto::LinkStatus {
+        ohf_proto::LinkStatus {
+            callsign: "K5PO".into(),
+            state: "IDLE".into(),
+            peer: None,
+            session_id: 0,
+            last_disconnect_reason: None,
+            tx_gear: "G2".into(),
+            tx_bps: 700,
+            narrow_only: false,
+            narrow_locked: false,
+            unattended: false,
+            regulatory_blocks: 0,
+            channel_busy: false,
+            ignore_busy: false,
+            session_carrier_hz: 1500.0,
+            narrow_slots_hz: vec![],
+            monitor_dgrams: false,
+            dial_freq_hz: Some(14_115_000.0),
+            cat_live: Some(true),
+            cat_rig_model: Some(2036),
+            cat_rig_name: Some("SmartSDR".into()),
+            tx_waiting_busy: false,
+            tx_waiting_desc: None,
+            tx_waiting_sec: None,
+            tx_hold: false,
+            tx_expire_sec: None,
+            busy_sensitivity: None,
+            busy_threshold_offset_db: None,
+            tx_pending: vec![],
+            tx_history: vec![],
+            rx_snr_db: None,
+            rx_evm_db: None,
+            tx_check: ohf_proto::TxCheckStatus {
+                state: "waiting".into(),
+                reports: 0,
+                best_evm_db: None,
+                best_peer: None,
+                best_gear: None,
+                best_utc: None,
+                hint: None,
+            },
+            rx_cfo_hz: 0.0,
+            hum_freq_hz: 0.0,
+            delay_spread_ms: 0.0,
+            doppler_coherence: 0.0,
+            tx_queue_bytes: 0,
+            pending_dgrams: 0,
+            pending_beacons: 0,
+            heard_count: 0,
+            in_flight_seq: None,
+            in_flight_rv: None,
+            frames_tx: 0,
+            frames_rx: 0,
+            harq_repairs_tx: 0,
+            harq_repairs_rx: 0,
+            bytes_tx_app: 0,
+            bytes_rx_app: 0,
+            bytes_tx_wire: 0,
+            stream_tx_acked: std::collections::BTreeMap::new(),
+            stream_tx_queued: std::collections::BTreeMap::new(),
+            stream_tx_unacked: std::collections::BTreeMap::new(),
+            capabilities: vec![],
+            peer_capabilities: vec![],
+            beacon_enabled: false,
+            beacon_grid: String::new(),
+            beacon_interval_sec: 0.0,
+            id_count: 0,
+            id_due_in_sec: 540.0,
+            cw_id_enabled: true,
+            cw_id_tx_count: 0,
+            calibrating_tx: false,
+            tx_gain: None,
+            rx_audio_drops: 0,
+            rx_queue_depth: 0,
+            rx_scans_shed: 0,
+            rx_scans_shed_recent: 0,
+            rx_channel_seq: 0,
+            rx_doppler_hz: 0.0,
+            rx_blanked_frac: 0.0,
+            rx_h_profile_db: vec![],
+            rx_h_profile_wide: false,
+            peer_report_seq: 0,
+            peer_rx_snr_db: None,
+            peer_rx_evm_db: None,
+            peer_tx_gear: None,
+            profile_id: "us-fcc".into(),
+            profile_name: "United States (FCC Part 97)".into(),
+            enforce_bandplan: false,
+            bandplan_advisory: None,
+            nav_remaining_sec: 0.0,
+            nav_source: None,
+            csma_backoff_sec: 0.0,
+            accept_inbound_connects: true,
+            joined_talkgroups: vec![],
+            relay_enabled: false,
+            relay_tx_count: 0,
+            qsy_state: "idle".into(),
+            qsy_qid: None,
+            qsy_target_hz: None,
+            qsy_old_hz: None,
+            qsy_remaining_sec: 0.0,
+            qsy_cross_band: false,
+            qsy_reason: None,
+            qsy_advisory: None,
+            qsy_auto_same_band: true,
+            qsy_auto_bands: vec![],
+            pskreporter_active: None,
+        ohfd_enabled: None,
+        ohfd_center_hz: None,
+        ohfd_rx_count: 0,
+        ohfd_tx_count: 0,
+        ohfd_tx_active: false,
+        ohfd_tx_backoff_supported: false,
+        ohfd_last_scan_ms: None,
+        ohfd_last_error: None,
+        ohfd_log_path: None,
+        igate_active: None,
+        igate_aprs_sent: 0,
+        igate_sondehub_sent: 0,
+        igate_psk_forwarded: 0,
+        igate_last_error: None,
+        igate_aprs_passcode_set: None,
+        }
+    }
 
     #[test]
     fn waterfall_ring_updates_spectrum_and_peak_hold() {
@@ -438,6 +566,8 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
+            ohfd_tx_backoff_supported: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -482,132 +612,11 @@ winlink_enabled = true
 
     #[test]
     fn dgram_and_stream_tx_badges_latch_and_ignore_non_dgram_or_restart_seq() {
-        use ohf_proto::{LinkStatus, ServerEvent, TxCheckStatus, TxHistoryItem, TxQueueItem};
-        use std::collections::BTreeMap;
+        use ohf_proto::{LinkStatus, ServerEvent, TxHistoryItem, TxQueueItem};
         use std::sync::Arc;
 
         fn blank_status() -> LinkStatus {
-            LinkStatus {
-                callsign: "K5PO".into(),
-                state: "IDLE".into(),
-                peer: None,
-                session_id: 0,
-                last_disconnect_reason: None,
-                tx_gear: "G2".into(),
-                tx_bps: 700,
-                narrow_only: false,
-                narrow_locked: false,
-                unattended: false,
-                regulatory_blocks: 0,
-                channel_busy: false,
-                ignore_busy: false,
-                session_carrier_hz: 1500.0,
-                narrow_slots_hz: vec![],
-                monitor_dgrams: false,
-                dial_freq_hz: Some(14_115_000.0),
-                cat_live: Some(true),
-                cat_rig_model: Some(2036),
-                cat_rig_name: Some("SmartSDR".into()),
-                tx_waiting_busy: false,
-                tx_waiting_desc: None,
-                tx_waiting_sec: None,
-                tx_hold: false,
-                tx_expire_sec: None,
-                busy_sensitivity: None,
-                busy_threshold_offset_db: None,
-                tx_pending: vec![],
-                tx_history: vec![],
-                rx_snr_db: None,
-                rx_evm_db: None,
-                tx_check: TxCheckStatus {
-                    state: "waiting".into(),
-                    reports: 0,
-                    best_evm_db: None,
-                    best_peer: None,
-                    best_gear: None,
-                    best_utc: None,
-                    hint: None,
-                },
-                rx_cfo_hz: 0.0,
-                hum_freq_hz: 0.0,
-                delay_spread_ms: 0.0,
-                doppler_coherence: 0.0,
-                tx_queue_bytes: 0,
-                pending_dgrams: 0,
-                pending_beacons: 0,
-                heard_count: 0,
-                in_flight_seq: None,
-                in_flight_rv: None,
-                frames_tx: 0,
-                frames_rx: 0,
-                harq_repairs_tx: 0,
-                harq_repairs_rx: 0,
-                bytes_tx_app: 0,
-                bytes_rx_app: 0,
-                bytes_tx_wire: 0,
-                stream_tx_acked: BTreeMap::new(),
-                stream_tx_queued: BTreeMap::new(),
-                stream_tx_unacked: BTreeMap::new(),
-                capabilities: vec![],
-                peer_capabilities: vec![],
-                beacon_enabled: false,
-                beacon_grid: String::new(),
-                beacon_interval_sec: 0.0,
-                id_count: 0,
-                id_due_in_sec: 540.0,
-                cw_id_enabled: true,
-                cw_id_tx_count: 0,
-                calibrating_tx: false,
-                tx_gain: None,
-                rx_audio_drops: 0,
-                rx_queue_depth: 0,
-                rx_scans_shed: 0,
-                rx_scans_shed_recent: 0,
-                rx_channel_seq: 0,
-                rx_doppler_hz: 0.0,
-                rx_blanked_frac: 0.0,
-                rx_h_profile_db: vec![],
-                rx_h_profile_wide: false,
-                peer_report_seq: 0,
-                peer_rx_snr_db: None,
-                peer_rx_evm_db: None,
-                peer_tx_gear: None,
-                profile_id: "us-fcc".into(),
-                profile_name: "United States (FCC Part 97)".into(),
-                enforce_bandplan: false,
-                bandplan_advisory: None,
-                nav_remaining_sec: 0.0,
-                nav_source: None,
-                csma_backoff_sec: 0.0,
-                accept_inbound_connects: true,
-                joined_talkgroups: vec![],
-                relay_enabled: false,
-                relay_tx_count: 0,
-                qsy_state: "idle".into(),
-                qsy_qid: None,
-                qsy_target_hz: None,
-                qsy_old_hz: None,
-                qsy_remaining_sec: 0.0,
-                qsy_cross_band: false,
-                qsy_reason: None,
-                qsy_advisory: None,
-                qsy_auto_same_band: true,
-                qsy_auto_bands: vec![],
-                pskreporter_active: None,
-            ohfd_enabled: None,
-            ohfd_center_hz: None,
-            ohfd_rx_count: 0,
-            ohfd_tx_count: 0,
-            ohfd_last_scan_ms: None,
-            ohfd_last_error: None,
-            ohfd_log_path: None,
-            igate_active: None,
-            igate_aprs_sent: 0,
-            igate_sondehub_sent: 0,
-            igate_psk_forwarded: 0,
-            igate_last_error: None,
-            igate_aprs_passcode_set: None,
-            }
+            blank_link_status()
         }
 
         let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
@@ -974,6 +983,8 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
+            ohfd_tx_backoff_supported: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,
@@ -1258,10 +1269,94 @@ winlink_enabled = true
         ));
         let (conn, log) = FakeDaemon::spawn(|_| serde_json::json!({"ok": true}));
         ctrl.attach_connection_for_test(conn);
+
+        // Connected before first LINK_STATUS arrives: non-zero backoff fails closed so a fast send
+        // cannot hit an older remote daemon at full drive.
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "OHFD_TX"),
+            "backed-off OHFD_TX must wait for initial LINK_STATUS before transmitting"
+        );
+        let wait_notice = ctrl.state.lock().unwrap().last_notice.clone().unwrap_or_default();
+        assert!(
+            wait_notice.contains("waiting for daemon status"),
+            "expected wait notice, got: {wait_notice}"
+        );
+
+        // Once daemon advertises backoff support, OHFD_TX proceeds with split SSID + backoff.
+        let mut supported_daemon = blank_link_status();
+        supported_daemon.ohfd_tx_backoff_supported = true;
+        ctrl.state.lock().unwrap().link_status = Some(supported_daemon.clone());
         ctrl.send_ohfd_beacon("OHFD30", None);
         let cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("OHFD_TX must be sent");
         assert_eq!(cmd["callsign"], serde_json::json!("NT7S"), "{cmd}");
         assert_eq!(cmd["ssid"], serde_json::json!(7), "{cmd}");
+        // Default config: pwr_dbm=40, ohfd_tx_backoff_db=10.0, mode=Auto -> power_dbm=30, backoff=10.0.
+        assert_eq!(cmd["power_dbm"], serde_json::json!(30), "{cmd}");
+        assert_eq!(cmd["tx_backoff_db"], serde_json::json!(10.0), "{cmd}");
+
+        // Fixed power override + custom backoff + OHFD_ABORT.
+        ctrl.set_ohfd_tx_backoff_db(15.0, false);
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_mode = OhfdTxPowerMode::Fixed;
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_dbm = 37;
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD60", None);
+        let cmd2 = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("second OHFD_TX");
+        assert_eq!(cmd2["power_dbm"], serde_json::json!(37), "{cmd2}");
+        assert_eq!(cmd2["tx_backoff_db"], serde_json::json!(15.0), "{cmd2}");
+
+        // Omit power mode omits power_dbm from JSON.
+        ctrl.state.lock().unwrap().config.ohfd_tx_power_mode = OhfdTxPowerMode::Omit;
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        let cmd3 = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("third OHFD_TX");
+        assert!(cmd3.get("power_dbm").is_none(), "Omit mode must omit power_dbm: {cmd3}");
+
+        // PR #100 review: a daemon that does not advertise backoff support would drop
+        // `tx_backoff_db` and key at full drive, so a backed-off OHFD TX must not be sent to it.
+        let mut old_daemon = blank_link_status();
+        old_daemon.ohfd_tx_backoff_supported = false;
+        ctrl.state.lock().unwrap().link_status = Some(old_daemon.clone());
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "OHFD_TX"),
+            "backed-off OHFD_TX must not reach a daemon that ignores tx_backoff_db"
+        );
+        let notice = ctrl.state.lock().unwrap().last_notice.clone().unwrap_or_default();
+        assert!(notice.contains("too old"), "operator must be told why: {notice}");
+        // 0 dB backoff is safe on an old daemon; a supporting daemon gets any backoff.
+        ctrl.set_ohfd_tx_backoff_db(0.0, false);
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        assert!(FakeDaemon::wait_for_cmd(&log, "OHFD_TX").is_some(), "0 dB TX must be sent");
+        ctrl.set_ohfd_tx_backoff_db(10.0, false);
+        old_daemon.ohfd_tx_backoff_supported = true;
+        old_daemon.ohfd_tx_active = true;
+        ctrl.state.lock().unwrap().link_status = Some(old_daemon);
+        log.lock().unwrap().clear();
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        let cmd4 = FakeDaemon::wait_for_cmd(&log, "OHFD_TX").expect("supporting daemon gets TX");
+        assert_eq!(cmd4["tx_backoff_db"], serde_json::json!(10.0), "{cmd4}");
+
+        ctrl.abort_ohfd_tx();
+        let abort_cmd = FakeDaemon::wait_for_cmd(&log, "OHFD_ABORT").expect("OHFD_ABORT must be sent");
+        assert_eq!(abort_cmd["cmd"], serde_json::json!("OHFD_ABORT"));
+
+        // Disconnect without clearing link_status must clear stale `ohfd_tx_active`.
+        ctrl.state.lock().unwrap().on_modem_disconnected("dropped", false);
+        assert!(
+            !ctrl
+                .state
+                .lock()
+                .unwrap()
+                .link_status
+                .as_ref()
+                .unwrap()
+                .ohfd_tx_active,
+            "disconnect must clear stale ohfd_tx_active"
+        );
     }
 
     #[test]
@@ -1524,6 +1619,8 @@ winlink_enabled = true
             ohfd_center_hz: None,
             ohfd_rx_count: 0,
             ohfd_tx_count: 0,
+            ohfd_tx_active: false,
+            ohfd_tx_backoff_supported: false,
             ohfd_last_scan_ms: None,
             ohfd_last_error: None,
             ohfd_log_path: None,

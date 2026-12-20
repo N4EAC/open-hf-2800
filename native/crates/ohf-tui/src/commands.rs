@@ -499,7 +499,7 @@ pub fn execute_input_line(
             match sub.as_str() {
                 "" | "status" | "log" => {
                     let st = ctrl.state.lock().unwrap();
-                    let (en, hz, rx, tx, scan_ms) = st
+                    let (en, hz, rx, tx, tx_act, scan_ms) = st
                         .link_status
                         .as_ref()
                         .map(|ls| {
@@ -508,10 +508,24 @@ pub fn execute_input_line(
                                 ls.ohfd_center_hz.unwrap_or(st.config.ohfd_center_hz),
                                 ls.ohfd_rx_count,
                                 ls.ohfd_tx_count,
+                                ls.ohfd_tx_active,
                                 ls.ohfd_last_scan_ms.unwrap_or(0.0),
                             )
                         })
-                        .unwrap_or((st.config.ohfd_enabled, st.config.ohfd_center_hz, 0, 0, 0.0));
+                        .unwrap_or((
+                            st.config.ohfd_enabled,
+                            st.config.ohfd_center_hz,
+                            0,
+                            0,
+                            false,
+                            0.0,
+                        ));
+                    let backoff = st.config.ohfd_tx_backoff_db_clamped();
+                    let est_w = ohf_proto::format_power_watts(st.config.estimated_ohfd_tx_watts());
+                    let pwr_s = match st.config.effective_ohfd_tx_power_dbm() {
+                        Some(p) => ohf_proto::format_ohfd_power_dbm(p),
+                        None => "N/A".to_owned(),
+                    };
                     let recent: Vec<String> = st
                         .ohfd_rx_log
                         .iter()
@@ -519,9 +533,11 @@ pub fn execute_input_line(
                         .take(3)
                         .map(|r| r.short_summary())
                         .collect();
+                    let drive_s = ohf_proto::format_ohfd_drive_db(backoff);
                     let mut msg = format!(
-                        "OHFD {} @ {hz:.0} Hz | RX {rx} TX {tx} | scan {scan_ms:.0} ms",
-                        if en { "ON" } else { "OFF" }
+                        "OHFD {}{} @ {hz:.0} Hz | drive {drive_s} (~{est_w}) | pwr {pwr_s} | RX {rx} TX {tx} | scan {scan_ms:.0} ms",
+                        if en { "ON" } else { "OFF" },
+                        if tx_act { " [TX ACTIVE]" } else { "" }
                     );
                     if !recent.is_empty() {
                         msg.push_str(" | ");
@@ -549,6 +565,90 @@ pub fn execute_input_line(
                         _ => CommandOutcome::Error("Usage: /ohfd freq <400..3200>".into()),
                     }
                 }
+                "backoff" | "drive" => {
+                    let Some(val) = rest.get(1) else {
+                        return CommandOutcome::Error(
+                            "Usage: /ohfd backoff <0..30>  (or /ohfd drive <-30..0>)".into(),
+                        );
+                    };
+                    let low = val.trim().to_ascii_lowercase();
+                    let raw = low.strip_suffix("db").unwrap_or(&low);
+                    match raw.parse::<f32>() {
+                        Ok(v) if v.is_finite() => {
+                            let backoff = if sub == "drive" {
+                                if (-ohf_proto::OHFD_MAX_TX_BACKOFF_DB..=0.0).contains(&v) {
+                                    if v == 0.0 { 0.0 } else { -v }
+                                } else {
+                                    return CommandOutcome::Error(
+                                        "Usage: /ohfd drive <-30..0> (dB attenuation)".into(),
+                                    );
+                                }
+                            } else if (0.0..=ohf_proto::OHFD_MAX_TX_BACKOFF_DB).contains(&v) {
+                                if v == 0.0 { 0.0 } else { v }
+                            } else {
+                                return CommandOutcome::Error(
+                                    "Usage: /ohfd backoff <0..30> (dB attenuation)".into(),
+                                );
+                            };
+                            let saved = ctrl.set_ohfd_tx_backoff_db(backoff, true);
+                            let est_w = ohf_proto::format_power_watts(
+                                ctrl.state.lock().unwrap().config.estimated_ohfd_tx_watts(),
+                            );
+                            let drive_s = ohf_proto::format_ohfd_drive_db(saved);
+                            CommandOutcome::Notice(format!(
+                                "OHFD TX drive set to {drive_s} (est. out ~{est_w})."
+                            ))
+                        }
+                        _ => CommandOutcome::Error(
+                            "Usage: /ohfd backoff <0..30>  (or /ohfd drive <-30..0>)".into(),
+                        ),
+                    }
+                }
+                "pwr" | "power" => {
+                    let Some(val) = rest.get(1) else {
+                        return CommandOutcome::Error(
+                            "Usage: /ohfd pwr <auto|na|-30..60>".into(),
+                        );
+                    };
+                    let low = val.trim().to_ascii_lowercase();
+                    match low.as_str() {
+                        "auto" => {
+                            ctrl.set_ohfd_tx_power_setting(ohf_app::OhfdTxPowerMode::Auto, None);
+                            let p = ctrl.state.lock().unwrap().config.auto_ohfd_tx_power_dbm();
+                            CommandOutcome::Notice(format!(
+                                "OHFD payload power set to Auto ({}).",
+                                ohf_proto::format_ohfd_power_dbm(p)
+                            ))
+                        }
+                        "na" | "n/a" | "none" | "omit" => {
+                            ctrl.set_ohfd_tx_power_setting(ohf_app::OhfdTxPowerMode::Omit, None);
+                            CommandOutcome::Notice("OHFD payload power set to N/A (omitted).".into())
+                        }
+                        _ => {
+                            let num = low.trim_end_matches("dbm");
+                            match num.parse::<i8>() {
+                                Ok(dbm) if (-30..=60).contains(&dbm) => {
+                                    let q = ohf_proto::quantize_ohfd_power_dbm(dbm);
+                                    ctrl.set_ohfd_tx_power_setting(
+                                        ohf_app::OhfdTxPowerMode::Fixed,
+                                        Some(q),
+                                    );
+                                    CommandOutcome::Notice(format!(
+                                        "OHFD payload power set to {}.",
+                                        ohf_proto::format_ohfd_power_dbm(q)
+                                    ))
+                                }
+                                _ => CommandOutcome::Error(
+                                    "Usage: /ohfd pwr <auto|na|-30..60>".into(),
+                                ),
+                            }
+                        }
+                    }
+                }
+                "abort" | "stop" => {
+                    ctrl.abort_ohfd_tx();
+                    CommandOutcome::Notice("Requested OHFD TX abort...".into())
+                }
                 "tx" => {
                     let (tier, note_start) = match rest.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
                         Some("OHFD30" | "D30" | "30") => ("OHFD30", 2),
@@ -569,7 +669,7 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested rolling 800 Hz OHFD IQ capture dump...".into())
                 }
                 _ => CommandOutcome::Error(
-                    "Usage: /ohfd [status|on|off|freq <Hz>|tx [OHFD30|OHFD60|OHFD120] [text]|dump]".into(),
+                    "Usage: /ohfd [status|on|off|freq <Hz>|backoff <0..30>|pwr <auto|na|-30..60>|tx [tier] [text]|abort|dump]".into(),
                 ),
             }
         }
@@ -1749,6 +1849,60 @@ mod tests {
         });
         match execute_input_line("/fileabort", &ctrl, 1500.0) {
             CommandOutcome::Notice(n) => assert!(n.contains("incoming (RX)"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // /ohfd backoff, drive, pwr, and abort commands
+        ctrl.state.lock().unwrap().config.pwr_dbm = 50; // 100 W
+        match execute_input_line("/ohfd backoff 13", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("-13 dB") && n.contains("5 W"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/ohfd drive -10DB", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains("-10 dB") && n.contains("10 W"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/ohfd drive 0", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => {
+                assert!(n.contains(" 0 dB") && !n.contains("-0 dB"), "got: {n}");
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        assert!(
+            !ctrl.state.lock().unwrap().config.ohfd_tx_backoff_db.is_sign_negative(),
+            "drive 0 must not store -0.0"
+        );
+        let _ = execute_input_line("/ohfd drive -10", &ctrl, 1500.0);
+        assert!(matches!(
+            execute_input_line("/ohfd backoff 45", &ctrl, 1500.0),
+            CommandOutcome::Error(_)
+        ));
+        match execute_input_line("/ohfd pwr 37", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("37 dBm (5 W)"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.effective_ohfd_tx_power_dbm(),
+            Some(37)
+        );
+        match execute_input_line("/ohfd pwr na", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("N/A"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        assert_eq!(
+            ctrl.state.lock().unwrap().config.effective_ohfd_tx_power_dbm(),
+            None
+        );
+        match execute_input_line("/ohfd pwr auto", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("40 dBm (10 W)"), "got: {n}"),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        match execute_input_line("/ohfd abort", &ctrl, 1500.0) {
+            CommandOutcome::Notice(n) => assert!(n.contains("abort"), "got: {n}"),
             other => panic!("expected Notice, got {other:?}"),
         }
 

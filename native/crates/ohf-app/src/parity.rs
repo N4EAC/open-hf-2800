@@ -34,6 +34,12 @@ pub enum UiFeature {
     DeepSnrOhfd,
     IgateFanout,
     PerBandTxGain,
+    /// PR #100: OHFD-only TX drive backoff and payload power selector.
+    OhfdTxDriveAndPower,
+    /// PR #100: stop an OHFD beacon mid-transmission without latching TX Hold.
+    OhfdTxAbort,
+    /// PR #100: rig nominal output power (`pwr_dbm`), which feeds OHFD Auto payload power.
+    RigNominalPower,
 }
 
 impl UiFeature {
@@ -64,6 +70,9 @@ impl UiFeature {
         Self::DeepSnrOhfd,
         Self::IgateFanout,
         Self::PerBandTxGain,
+        Self::OhfdTxDriveAndPower,
+        Self::OhfdTxAbort,
+        Self::RigNominalPower,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -94,6 +103,9 @@ impl UiFeature {
             Self::DeepSnrOhfd => "Deep-SNR OHFD30/60/120 Beacon & Telemetry (2600 Hz)",
             Self::IgateFanout => "Opt-In iGate Fan-Out (APRS-IS, SondeHub, PSKReporter OHFD)",
             Self::PerBandTxGain => "Per-Band Digital TX Gain (remembered & applied on band change)",
+            Self::OhfdTxDriveAndPower => "OHFD-Only TX Drive Backoff & Payload Power Selector",
+            Self::OhfdTxAbort => "OHFD Stop TX (abort an OHFD beacon mid-transmission)",
+            Self::RigNominalPower => "Rig Nominal Output Power (dBm / W)",
         }
     }
 }
@@ -191,7 +203,10 @@ mod tests {
                 | UiFeature::PskReporterSpotting
                 | UiFeature::DeepSnrOhfd
                 | UiFeature::IgateFanout
-                | UiFeature::PerBandTxGain => seen.contains(&f),
+                | UiFeature::PerBandTxGain
+                | UiFeature::OhfdTxDriveAndPower
+                | UiFeature::OhfdTxAbort
+                | UiFeature::RigNominalPower => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

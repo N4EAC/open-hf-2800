@@ -100,6 +100,19 @@ impl ColormapKind {
     }
 }
 
+/// How the `OHFD` payload `power_dbm` field is chosen on TX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OhfdTxPowerMode {
+    /// Derive from Station Setup `pwr_dbm` minus `ohfd_tx_backoff_db`, quantized to `OHFD_POWER_TABLE_DBM`.
+    #[default]
+    Auto,
+    /// Transmit an explicit operator-chosen `ohfd_tx_power_dbm` (`-30..=+60 dBm`).
+    Fixed,
+    /// Omit TX power (`N/A` on the wire).
+    Omit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -261,6 +274,16 @@ pub struct ClientConfig {
     /// Center frequency (Hz) of the 200 Hz Deep-SNR `OHFD` sub-band (default `2600.0`).
     #[serde(default = "default_ohfd_center_hz")]
     pub ohfd_center_hz: f32,
+    /// OHFD-only TX audio drive backoff in dB (`0.0..=30.0`, default `10.0` = `-10 dB` = 1/10 power).
+    /// Applied on top of per-band `tx_gain` without modifying normal OFDM TX drive.
+    #[serde(default = "default_ohfd_tx_backoff_db")]
+    pub ohfd_tx_backoff_db: f32,
+    /// How the `OHFD` payload `power_dbm` field is selected (`auto`, `fixed`, or `omit`).
+    #[serde(default)]
+    pub ohfd_tx_power_mode: OhfdTxPowerMode,
+    /// Explicit `OHFD` payload power in dBm (`-30..=+60`, used when `ohfd_tx_power_mode == Fixed`).
+    #[serde(default = "default_ohfd_tx_power_dbm")]
+    pub ohfd_tx_power_dbm: i8,
     /// Opt-in APRS-IS iGate upload (requires `OHF_APRS_PASSCODE` env var; never stored on disk).
     #[serde(default)]
     pub aprs_igate_enabled: bool,
@@ -378,6 +401,9 @@ impl Default for ClientConfig {
             rapid_qso_cq: default_rapid_qso_cq(),
             ohfd_enabled: true,
             ohfd_center_hz: default_ohfd_center_hz(),
+            ohfd_tx_backoff_db: default_ohfd_tx_backoff_db(),
+            ohfd_tx_power_mode: OhfdTxPowerMode::Auto,
+            ohfd_tx_power_dbm: default_ohfd_tx_power_dbm(),
             aprs_igate_enabled: false,
             aprs_host: default_aprs_host(),
             aprs_port: default_aprs_port(),
@@ -409,6 +435,12 @@ fn default_max_failed_wavs() -> usize {
 }
 fn default_ohfd_center_hz() -> f32 {
     ohf_proto::OHFD_DEFAULT_CENTER_HZ
+}
+fn default_ohfd_tx_backoff_db() -> f32 {
+    ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
+}
+fn default_ohfd_tx_power_dbm() -> i8 {
+    37
 }
 
 pub const DEFAULT_APRS_HOST: &str = "rotate.aprs2.net";
@@ -641,6 +673,45 @@ impl ClientConfig {
             self.tx_gain_by_band.insert(key, clamped);
         }
         clamped
+    }
+
+    /// Clamped OHFD-only TX audio backoff in dB (`0.0..=30.0`), normalizing `-0.0` to `0.0`.
+    pub fn ohfd_tx_backoff_db_clamped(&self) -> f32 {
+        let v = if self.ohfd_tx_backoff_db.is_finite() {
+            self.ohfd_tx_backoff_db
+                .clamp(0.0, ohf_proto::OHFD_MAX_TX_BACKOFF_DB)
+        } else {
+            ohf_proto::OHFD_DEFAULT_TX_BACKOFF_DB
+        };
+        if v == 0.0 { 0.0 } else { v }
+    }
+
+    /// Estimated OHFD RF output power in dBm assuming Station Setup `pwr_dbm` at `0 dB` drive
+    /// and linear SSB-DATA audio scaling (`pwr_dbm - ohfd_tx_backoff_db`).
+    pub fn estimated_ohfd_tx_dbm(&self) -> f64 {
+        (self.pwr_dbm.min(60) as f64) - (self.ohfd_tx_backoff_db_clamped() as f64)
+    }
+
+    /// Estimated OHFD RF output power in watts derived from `pwr_dbm` and `ohfd_tx_backoff_db`.
+    pub fn estimated_ohfd_tx_watts(&self) -> f64 {
+        ohf_proto::dbm_to_watts(self.estimated_ohfd_tx_dbm())
+    }
+
+    /// Quantized OHFD wire `power_dbm` (`OHFD_POWER_TABLE_DBM`) corresponding to the estimated drive.
+    pub fn auto_ohfd_tx_power_dbm(&self) -> i8 {
+        let est = self.estimated_ohfd_tx_dbm().round().clamp(-30.0, 60.0) as i8;
+        ohf_proto::quantize_ohfd_power_dbm(est)
+    }
+
+    /// Effective `power_dbm` placed into outgoing OHFD frames (`None` = N/A).
+    pub fn effective_ohfd_tx_power_dbm(&self) -> Option<i8> {
+        match self.ohfd_tx_power_mode {
+            OhfdTxPowerMode::Auto => Some(self.auto_ohfd_tx_power_dbm()),
+            OhfdTxPowerMode::Fixed => Some(ohf_proto::quantize_ohfd_power_dbm(
+                self.ohfd_tx_power_dbm.clamp(-30, 60),
+            )),
+            OhfdTxPowerMode::Omit => None,
+        }
     }
 
     /// Effective PSKReporter antenna description (`pskreporter_antenna`, falling back to `qsl_ant`),
@@ -1175,5 +1246,44 @@ mod tests {
         assert_eq!(cfg.effective_tx_gain_for_band(Some("15m")), cfg.tx_gain);
         assert_eq!(ClientConfig::normalize_tx_gain_band("?"), None);
         assert_eq!(ClientConfig::normalize_tx_gain_band("  "), None);
+    }
+
+    #[test]
+    fn ohfd_tx_backoff_and_power_estimation() {
+        let mut cfg = ClientConfig {
+            pwr_dbm: 50, // 100 W rig
+            ..Default::default()
+        };
+        // Default backoff is 10 dB -> ~10 W, Auto payload power -> 40 dBm.
+        assert_eq!(cfg.ohfd_tx_backoff_db_clamped(), 10.0);
+        assert!((cfg.estimated_ohfd_tx_watts() - 10.0).abs() < 1e-6);
+        assert_eq!(cfg.effective_ohfd_tx_power_dbm(), Some(40));
+
+        // 13 dB backoff -> ~5 W, Auto payload power -> 37 dBm.
+        cfg.ohfd_tx_backoff_db = 13.0;
+        assert!((cfg.estimated_ohfd_tx_watts() - 5.01187).abs() < 0.01);
+        assert_eq!(cfg.effective_ohfd_tx_power_dbm(), Some(37));
+
+        // Fixed mode pins reported power independently of backoff.
+        cfg.ohfd_tx_power_mode = OhfdTxPowerMode::Fixed;
+        cfg.ohfd_tx_power_dbm = 30; // 1 W
+        assert_eq!(cfg.effective_ohfd_tx_power_dbm(), Some(30));
+
+        // Omit mode sends None (N/A on wire).
+        cfg.ohfd_tx_power_mode = OhfdTxPowerMode::Omit;
+        assert_eq!(cfg.effective_ohfd_tx_power_dbm(), None);
+
+        // Clamping & legacy TOML defaults.
+        cfg.ohfd_tx_backoff_db = -5.0;
+        assert_eq!(cfg.ohfd_tx_backoff_db_clamped(), 0.0);
+        cfg.ohfd_tx_backoff_db = 99.0;
+        assert_eq!(cfg.ohfd_tx_backoff_db_clamped(), 30.0);
+        cfg.ohfd_tx_backoff_db = f32::NAN;
+        assert_eq!(cfg.ohfd_tx_backoff_db_clamped(), 10.0);
+
+        let legacy: ClientConfig = toml::from_str("callsign = \"NT7S\"\npwr_dbm = 50\n").unwrap();
+        assert_eq!(legacy.ohfd_tx_backoff_db, 10.0);
+        assert_eq!(legacy.ohfd_tx_power_mode, OhfdTxPowerMode::Auto);
+        assert_eq!(legacy.effective_ohfd_tx_power_dbm(), Some(40));
     }
 }
