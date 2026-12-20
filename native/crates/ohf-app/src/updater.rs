@@ -23,12 +23,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_REPO: &str = "NT7S/open-hf-2800";
+pub const GITHUB_REPO: &str = "N4EAC/open-hf-2800";
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/NT7S/open-hf-2800/releases?per_page=15";
-pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/NT7S/open-hf-2800/releases";
-const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/NT7S/open-hf-2800/releases/download/";
-const ALLOWED_HTML_PREFIX: &str = "https://github.com/NT7S/open-hf-2800/releases/";
+    "https://api.github.com/repos/N4EAC/open-hf-2800/releases?per_page=15";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/N4EAC/open-hf-2800/releases";
+const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/N4EAC/open-hf-2800/releases/download/";
+const ALLOWED_HTML_PREFIX: &str = "https://github.com/N4EAC/open-hf-2800/releases/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxPkgManager {
@@ -1633,7 +1633,7 @@ mod tests {
     const SAMPLE_V05_RELEASES_JSON: &[u8] = br#"[
       {
         "tag_name": "v0.5.1-beta.1",
-        "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/v0.5.1-beta.1",
+        "html_url": "https://github.com/N4EAC/open-hf-2800/releases/tag/v0.5.1-beta.1",
         "body": "Cross-platform one-click auto-updater",
         "draft": false,
         "prerelease": true,
@@ -1641,47 +1641,47 @@ mod tests {
         "assets": [
           {
             "name": "open-hf-2800-0.5.1-beta.1-windows-x64-setup.exe",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-windows-x64-setup.exe"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-windows-x64-setup.exe"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-windows-x64-portable.zip",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-windows-x64-portable.zip"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-windows-x64-portable.zip"
           },
           {
             "name": "Open-HF-2800-0.5.1-beta.1-x86_64.AppImage",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/Open-HF-2800-0.5.1-beta.1-x86_64.AppImage"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/Open-HF-2800-0.5.1-beta.1-x86_64.AppImage"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-linux-x86_64.deb",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-x86_64.deb"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-x86_64.deb"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-linux-x86_64.tar.gz",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-x86_64.tar.gz"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-x86_64.tar.gz"
           },
           {
             "name": "open-hf-2800-0.5.1beta1-1-x86_64.pkg.tar.zst",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1beta1-1-x86_64.pkg.tar.zst"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1beta1-1-x86_64.pkg.tar.zst"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-linux-arm64.deb",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-arm64.deb"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-arm64.deb"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-linux-arm64.tar.gz",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-arm64.tar.gz"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-linux-arm64.tar.gz"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-macos-arm64.tar.gz",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-macos-arm64.tar.gz"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-macos-arm64.tar.gz"
           },
           {
             "name": "open-hf-2800-0.5.1-beta.1-macos-arm64.dmg",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-macos-arm64.dmg"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/open-hf-2800-0.5.1-beta.1-macos-arm64.dmg"
           },
           {
             "name": "SHA256SUMS.txt",
-            "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.5.1-beta.1/SHA256SUMS.txt"
+            "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.1-beta.1/SHA256SUMS.txt"
           }
         ]
       }
@@ -1710,7 +1710,7 @@ mod tests {
         let sample = br#"[
           {
             "tag_name": "v0.4.0-beta.2",
-            "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/v0.4.0-beta.2",
+            "html_url": "https://github.com/N4EAC/open-hf-2800/releases/tag/v0.4.0-beta.2",
             "body": "Bug fixes for 40m CQ calling",
             "draft": false,
             "prerelease": true,
@@ -1718,21 +1718,21 @@ mod tests {
             "assets": [
               {
                 "name": "open-hf-2800-0.4.0-beta.2-windows-x64-setup.exe",
-                "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.4.0-beta.2/open-hf-2800-0.4.0-beta.2-windows-x64-setup.exe"
+                "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.4.0-beta.2/open-hf-2800-0.4.0-beta.2-windows-x64-setup.exe"
               },
               {
                 "name": "open-hf-2800-0.4.0-beta.2-windows-x64-portable.zip",
-                "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.4.0-beta.2/open-hf-2800-0.4.0-beta.2-windows-x64-portable.zip"
+                "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.4.0-beta.2/open-hf-2800-0.4.0-beta.2-windows-x64-portable.zip"
               },
               {
                 "name": "SHA256SUMS-windows-x64.txt",
-                "browser_download_url": "https://github.com/NT7S/open-hf-2800/releases/download/v0.4.0-beta.2/SHA256SUMS-windows-x64.txt"
+                "browser_download_url": "https://github.com/N4EAC/open-hf-2800/releases/download/v0.4.0-beta.2/SHA256SUMS-windows-x64.txt"
               }
             ]
           },
           {
             "tag_name": "v0.3.2",
-            "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/v0.3.2",
+            "html_url": "https://github.com/N4EAC/open-hf-2800/releases/tag/v0.3.2",
             "body": "Older release",
             "draft": false,
             "prerelease": false,
@@ -1740,7 +1740,7 @@ mod tests {
           },
           {
             "tag_name": "preview-0.5.0-beta.1",
-            "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/preview-0.5.0-beta.1",
+            "html_url": "https://github.com/N4EAC/open-hf-2800/releases/tag/preview-0.5.0-beta.1",
             "body": "Manual preview build ignored by auto-updater",
             "draft": false,
             "prerelease": true,
@@ -1748,7 +1748,7 @@ mod tests {
           },
           {
             "tag_name": "v9.9.9",
-            "html_url": "https://github.com/NT7S/open-hf-2800/releases/tag/v9.9.9",
+            "html_url": "https://github.com/N4EAC/open-hf-2800/releases/tag/v9.9.9",
             "draft": true,
             "prerelease": false,
             "assets": []
@@ -1862,7 +1862,7 @@ mod tests {
     fn asset_for_never_selects_sdk_archives_even_when_listed_first() {
         let mk = |name: &str| ReleaseAsset {
             name: name.into(),
-            url: format!("https://github.com/NT7S/open-hf-2800/releases/download/v0.5.4-beta.1/{name}"),
+            url: format!("https://github.com/N4EAC/open-hf-2800/releases/download/v0.5.4-beta.1/{name}"),
         };
         let info = ReleaseInfo {
             tag_name: "v0.5.4-beta.1".into(),
@@ -1931,6 +1931,21 @@ mod tests {
     }
 
     #[test]
+    fn fork_updater_rejects_upstream_assets() {
+        let upstream = String::from_utf8(SAMPLE_V05_RELEASES_JSON.to_vec()).unwrap()
+            .replace("N4EAC/open-hf-2800", "NT7S/open-hf-2800");
+        let outcome = select_update_from_releases_json(upstream.as_bytes(), "0.4.0", true).unwrap();
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert!(info.assets.is_empty());
+                assert!(info.setup_exe_url.is_none());
+                assert_eq!(info.html_url, GITHUB_RELEASES_PAGE);
+            }
+            other => panic!("expected filtered release, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_untrusted_download_urls() {
         let sample = br#"[{
             "tag_name": "v0.5.0",
@@ -1944,7 +1959,7 @@ mod tests {
               },
               {
                 "name": "Open-HF-2800-0.5.0-x86_64.AppImage",
-                "browser_download_url": "http://github.com/NT7S/open-hf-2800/releases/download/v0.5.0/Open-HF-2800-0.5.0-x86_64.AppImage"
+                "browser_download_url": "http://github.com/N4EAC/open-hf-2800/releases/download/v0.5.0/Open-HF-2800-0.5.0-x86_64.AppImage"
               }
             ]
         }]"#;

@@ -17,6 +17,12 @@ pub mod pipewire;
 #[cfg(feature = "hardware")]
 pub mod ptt;
 #[cfg(feature = "hardware")]
+pub mod tci;
+#[cfg(feature = "hardware")]
+pub mod tci_audio;
+#[cfg(feature = "hardware")]
+pub use tci::TciPtt;
+#[cfg(feature = "hardware")]
 pub mod rigctld;
 #[cfg(feature = "hardware")]
 pub mod udp;

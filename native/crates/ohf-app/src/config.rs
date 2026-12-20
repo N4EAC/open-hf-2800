@@ -24,6 +24,8 @@ pub enum DaemonMode {
 pub enum PttKind {
     Vox,
     Flrig,
+    Tci,
+    TciAudio,
     Rigctld,
     Civ,
     Kenwood,
@@ -36,6 +38,8 @@ impl PttKind {
         match self {
             Self::Vox => "vox",
             Self::Flrig => "flrig",
+            Self::Tci => "tci",
+            Self::TciAudio => "tci-audio",
             Self::Rigctld => "rigctld",
             Self::Civ => "civ",
             Self::Kenwood => "kenwood",
@@ -48,6 +52,8 @@ impl PttKind {
         match self {
             Self::Vox => "VOX / SignaLink / External App (TCP 8300 PTT)",
             Self::Flrig => "FLRIG (XML-RPC)",
+            Self::Tci => "TCI control (separate audio)",
+            Self::TciAudio => "AetherSDR TCI audio + control",
             Self::Rigctld => "Hamlib rigctld",
             Self::Civ => "Icom CI-V Serial",
             Self::Kenwood => "Kenwood / Flex / Elecraft CAT",
@@ -141,6 +147,9 @@ pub struct ClientConfig {
     #[serde(default)]
     pub tx_gain_by_band: BTreeMap<String, f32>,
     pub ptt_kind: PttKind,
+    pub tci_host: String,
+    pub tci_port: u16,
+    pub tci_receiver: u8,
     pub flrig_host: String,
     pub flrig_port: u16,
     pub rigctld_host: String,
@@ -324,6 +333,9 @@ impl Default for ClientConfig {
             tx_gain: 0.50,
             tx_gain_by_band: BTreeMap::new(),
             ptt_kind: PttKind::Vox,
+            tci_host: "127.0.0.1".into(),
+            tci_port: 40001,
+            tci_receiver: 0,
             flrig_host: "127.0.0.1".into(),
             flrig_port: 12345,
             rigctld_host: "127.0.0.1".into(),
@@ -786,10 +798,11 @@ impl ClientConfig {
     /// Whether the supervised daemon gets its dial frequency from CAT (so `--freq-hz` is not
     /// passed). The simulated UDP backend never uses CAT.
     pub fn uses_cat_dial_freq(&self) -> bool {
-        matches!(
-            self.ptt_kind,
-            PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
-        ) && !self.audio_backend.trim().eq_ignore_ascii_case("udp")
+        self.ptt_kind == PttKind::TciAudio
+            || (matches!(
+                self.ptt_kind,
+                PttKind::Tci | PttKind::Flrig | PttKind::Rigctld | PttKind::Civ | PttKind::Kenwood
+            ) && !self.audio_backend.trim().eq_ignore_ascii_case("udp"))
     }
 
     /// Warning when the saved PSKReporter toggle disagrees with how the running daemon was started

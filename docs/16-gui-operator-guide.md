@@ -62,6 +62,8 @@ The older Python reference daemon (`ohf-daemon`) and CLI scripts (`ohf-chat`, `o
 
 ## 2. First-Run Setup & Calibration (`Setup & Calibration` Tab)
 
+**N4EAC fork — AetherSDR TCI:** Select **AetherSDR TCI audio + control** under **Radio connection (CAT / PTT / TCI)** for RX and TX audio without local DAX devices. Both GUI and TUI use the same saved host, port, and receiver. See [TCI audio setup and validation](22-tci-station-setup.md).
+
 Before transmitting, verify your transceiver settings using Section 3 of the [Operator Setup Guide](08-operator-setup-guide.md) (**`USB-DATA`**, `2.8–3.0 kHz` filter, **NB / NR / COMP / ANF OFF**, **`AGC-SLOW`**, OS playback volume near **100%** with output power set at the rig, and rig **TOT = 3 min** enabled).
 
 On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and immediately scans your local audio and serial devices. Work top-to-bottom:

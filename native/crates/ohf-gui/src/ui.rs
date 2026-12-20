@@ -3623,7 +3623,8 @@ impl OhfGuiApp {
             // STEP 2: Audio Interfaces
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("2. USB-DATA Audio Interfaces").strong());
+                    ui.label(RichText::new("2. Audio transport & drive").strong());
+                    if cfg.ptt_kind != PttKind::TciAudio {
                     if ui
                         .add_enabled(!devices_probing, egui::Button::new("Refresh Devices").small())
                         .clicked()
@@ -3649,16 +3650,41 @@ impl OhfGuiApp {
                                 .color(Color32::from_rgb(245, 200, 100)),
                         );
                     }
+                    }
                 });
                 egui::Grid::new("setup_step2").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    if cfg.ptt_kind == PttKind::TciAudio {
+                        ui.label("Audio transport:");
+                        ui.label(format!("TCI {}:{} / receiver {} — 48 kHz RX + TX", cfg.tci_host, cfg.tci_port, cfg.tci_receiver));
+                        ui.end_row();
+                    } else {
                     ui.label("RX Audio Input:");
                     audio_device_picker(ui, "ain_pick", &mut cfg.audio_in, &audio_in_list, devices_probing);
                     ui.end_row();
 
                     ui.label("TX Audio Output:");
-                    audio_device_picker(ui, "aout_pick", &mut cfg.audio_out, &audio_out_list, devices_probing);
+                    ui.vertical(|ui| {
+                        audio_device_picker(ui, "aout_pick", &mut cfg.audio_out, &audio_out_list, devices_probing);
+                        ui.label(RichText::new("Missing DAX TX? Enable the SDR application's TX audio endpoint, then refresh devices. RX and TX may use different device names.")
+                            .size(11.0).color(Color32::GRAY));
+                    });
                     ui.end_row();
 
+                    }
+                    let gain_lbl = match active_band.as_deref() {
+                        Some(b) => format!("Digital TX Gain ({b}, remembered per band):"),
+                        None => "Digital TX Gain (keep OS mixer ~100%, set power at rig):".to_owned(),
+                    };
+                    ui.label(gain_lbl);
+                    let (gain_resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cfg.tx_gain);
+                    if gain_changed || gain_resp.drag_stopped() {
+                        cfg.set_tx_gain_for_band(active_band.as_deref(), cfg.tx_gain);
+                        live_gain_update = Some((cfg.tx_gain, gain_force || gain_resp.drag_stopped()));
+                    }
+                    ui.end_row();
+                });
+                ui.collapsing("Advanced channel access", |ui| {
+                    egui::Grid::new("setup_channel_access").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("BUSY Sensitivity:");
                     ui.horizontal(|ui| {
                         let low = cfg.busy_sensitivity.eq_ignore_ascii_case("low");
@@ -3755,17 +3781,7 @@ impl OhfGuiApp {
                     });
                     ui.end_row();
 
-                    let gain_lbl = match active_band.as_deref() {
-                        Some(b) => format!("Digital TX Gain ({b}, remembered per band):"),
-                        None => "Digital TX Gain (keep OS mixer ~100%, set power at rig):".to_owned(),
-                    };
-                    ui.label(gain_lbl);
-                    let (gain_resp, gain_changed, gain_force) = tx_gain_slider(ui, &mut cfg.tx_gain);
-                    if gain_changed || gain_resp.drag_stopped() {
-                        cfg.set_tx_gain_for_band(active_band.as_deref(), cfg.tx_gain);
-                        live_gain_update = Some((cfg.tx_gain, gain_force || gain_resp.drag_stopped()));
-                    }
-                    ui.end_row();
+                    });
                 });
             });
 
@@ -3773,7 +3789,7 @@ impl OhfGuiApp {
 
             // STEP 3: CAT & PTT
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("3. CAT & PTT Control").strong());
+                ui.label(RichText::new("3. Radio connection (CAT / PTT / TCI)").strong());
                 egui::Grid::new("setup_step3").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("PTT Driver:");
                     egui::ComboBox::from_id_salt("ptt_kind")
@@ -3782,6 +3798,8 @@ impl OhfGuiApp {
                         .show_ui(ui, |ui| {
                             for k in [
                                 PttKind::Vox,
+                                PttKind::TciAudio,
+                                PttKind::Tci,
                                 PttKind::Flrig,
                                 PttKind::Rigctld,
                                 PttKind::Civ,
@@ -3795,6 +3813,22 @@ impl OhfGuiApp {
                     ui.end_row();
 
                     match cfg.ptt_kind {
+                        PttKind::Tci | PttKind::TciAudio => {
+                            ui.label("TCI Host / Port:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut cfg.tci_host).desired_width(130.0));
+                                ui.add(egui::DragValue::new(&mut cfg.tci_port).range(1..=65535));
+                            });
+                            ui.end_row();
+                            ui.label("TCI Receiver:");
+                            ui.add(egui::DragValue::new(&mut cfg.tci_receiver).range(0..=1));
+                            ui.end_row();
+                            ui.label("Audio routing:");
+                            ui.label(if cfg.ptt_kind == PttKind::TciAudio {
+                                "RX and TX stream over TCI at 48 kHz. No DAX or audio devices required."
+                            } else { "Select RX/TX audio devices above. TCI control uses separate audio." });
+                            ui.end_row();
+                        }
                         PttKind::Flrig => {
                             ui.label("FLRIG Host / Port:");
                             ui.horizontal(|ui| {
@@ -6076,8 +6110,12 @@ fn audio_device_picker(
                     }
                 }
             });
+        egui::CollapsingHeader::new("Enter a device name manually")
+            .id_salt((salt, "manual"))
+            .default_open(missing)
+            .show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("or type a name:").size(11.0));
+            ui.label(RichText::new("Device name:").size(11.0));
             ui.add(
                 egui::TextEdit::singleline(value)
                     .desired_width(300.0)
@@ -6090,6 +6128,7 @@ fn audio_device_picker(
                  not the (hw:N,M) card number, which changes after a replug or reboot.",
             );
         });
+            });
         if missing {
             ui.label(
                 RichText::new(asel::missing_hint(value, list))

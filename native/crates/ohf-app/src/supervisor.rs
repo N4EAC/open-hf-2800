@@ -622,7 +622,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             cfg.callsign.trim().to_ascii_uppercase()
         },
         "--backend".into(),
-        cfg.audio_backend.clone(),
+        if cfg.ptt_kind == PttKind::TciAudio { "tci".into() } else { cfg.audio_backend.clone() },
         "--tx-gain".into(),
         format!("{:.2}", cfg.tx_gain.clamp(0.05, 1.0)),
         "--ptt".into(),
@@ -641,11 +641,11 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         cfg.rx_dir.clone(),
     ];
 
-    if !cfg.audio_in.trim().is_empty() {
+    if cfg.ptt_kind != PttKind::TciAudio && !cfg.audio_in.trim().is_empty() {
         args.push("--audio-in".into());
         args.push(cfg.audio_in.trim().into());
     }
-    if !cfg.audio_out.trim().is_empty() {
+    if cfg.ptt_kind != PttKind::TciAudio && !cfg.audio_out.trim().is_empty() {
         args.push("--audio-out".into());
         args.push(cfg.audio_out.trim().into());
     }
@@ -817,6 +817,13 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
     }
 
     match cfg.ptt_kind {
+        PttKind::Tci | PttKind::TciAudio => {
+            args.extend([
+                "--tci-host".into(), cfg.tci_host.clone(),
+                "--tci-port".into(), cfg.tci_port.to_string(),
+                "--tci-receiver".into(), cfg.tci_receiver.to_string(),
+            ]);
+        }
         PttKind::Flrig => {
             args.push("--flrig-host".into());
             args.push(cfg.flrig_host.clone());
@@ -1410,13 +1417,45 @@ mod tests {
     }
 
     #[test]
+    fn tci_settings_round_trip_and_reach_daemon() {
+        let cfg = ClientConfig {
+            ptt_kind: PttKind::Tci,
+            tci_host: "192.0.2.10".into(),
+            tci_port: 40002,
+            tci_receiver: 1,
+            ..Default::default()
+        };
+        let cfg: ClientConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        let args = build_daemon_args(&cfg, None);
+        for (key, value) in [("--ptt", "tci"), ("--tci-host", "192.0.2.10"), ("--tci-port", "40002"), ("--tci-receiver", "1")] {
+            assert!(args.windows(2).any(|pair| pair[0] == key && pair[1] == value));
+        }
+        assert!(!args.iter().any(|arg| arg == "--freq-hz"));
+    }
+
+    #[test]
+    fn tci_audio_routes_without_soundcard_arguments_even_with_legacy_udp_setting() {
+        let cfg = ClientConfig {
+            ptt_kind: PttKind::TciAudio, audio_backend: "udp".into(),
+            audio_in: "Old DAX RX".into(), audio_out: "Old DAX TX".into(),
+            tci_host: "192.0.2.10".into(), tci_receiver: 1, ..Default::default()
+        };
+        let cfg: ClientConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.windows(2).any(|p| p[0] == "--backend" && p[1] == "tci"));
+        assert!(args.windows(2).any(|p| p[0] == "--ptt" && p[1] == "tci-audio"));
+        assert!(!args.iter().any(|p| matches!(p.as_str(), "--audio-in" | "--audio-out" | "--freq-hz")));
+        assert!(cfg.uses_cat_dial_freq());
+    }
+
+    #[test]
     fn manual_freq_flag_omitted_for_cat_modes_and_passed_for_vox_rts_udp() {
         let mut cfg = ClientConfig {
             manual_freq_hz: 14_115_000.0,
             ..Default::default()
         };
 
-        for cat_kind in [PttKind::Rigctld, PttKind::Flrig, PttKind::Civ, PttKind::Kenwood] {
+        for cat_kind in [PttKind::TciAudio, PttKind::Tci, PttKind::Rigctld, PttKind::Flrig, PttKind::Civ, PttKind::Kenwood] {
             cfg.ptt_kind = cat_kind;
             cfg.audio_backend = "sounddevice".into();
             let args = build_daemon_args(&cfg, None);

@@ -266,6 +266,7 @@ impl SetupField {
             Self::RemoteApiPort => cfg.remote_api_port.to_string(),
             Self::RemoteTelemetryPort => cfg.remote_telemetry_port.to_string(),
             Self::AudioIn => {
+                if cfg.ptt_kind == PttKind::TciAudio { return "TCI RX 48 kHz (no device)".into(); }
                 if cfg.audio_in.is_empty() {
                     "(system default)".into()
                 } else {
@@ -273,6 +274,7 @@ impl SetupField {
                 }
             }
             Self::AudioOut => {
+                if cfg.ptt_kind == PttKind::TciAudio { return "TCI TX 48 kHz (no device)".into(); }
                 if cfg.audio_out.is_empty() {
                     "(system default)".into()
                 } else {
@@ -289,6 +291,7 @@ impl SetupField {
                         format!("{}:{}", cfg.rigctld_host, cfg.rigctld_port)
                     }
                 }
+                PttKind::Tci | PttKind::TciAudio => format!("{}:{}/{}", cfg.tci_host, cfg.tci_port, cfg.tci_receiver),
                 PttKind::Flrig => format!("{}:{}", cfg.flrig_host, cfg.flrig_port),
                 PttKind::Civ => cfg.civ_port.clone(),
                 PttKind::Kenwood => cfg.kenwood_port.clone(),
@@ -350,8 +353,10 @@ const fn yes_no(v: bool) -> &'static str {
     }
 }
 
-const ALL_PTT_KINDS: [PttKind; 7] = [
+const ALL_PTT_KINDS: [PttKind; 9] = [
     PttKind::Vox,
+    PttKind::TciAudio,
+    PttKind::Tci,
     PttKind::Flrig,
     PttKind::Rigctld,
     PttKind::Civ,
@@ -1217,6 +1222,11 @@ impl TuiApp {
 
     fn activate_setup_field(&mut self, field: SetupField) {
         let mut st = self.ctrl.state.lock().unwrap();
+        if st.config.ptt_kind == PttKind::TciAudio && matches!(field, SetupField::AudioIn | SetupField::AudioOut) {
+            drop(st);
+            self.set_notice("TCI carries RX and TX audio; no operating-system device is used.", false);
+            return;
+        }
         match field {
             SetupField::PskReporterEnabled => {
                 st.config.pskreporter_enabled = !st.config.pskreporter_enabled;
@@ -1467,6 +1477,22 @@ impl TuiApp {
                             }
                         } else {
                             st.config.rigctld_host = trimmed.to_owned();
+                        }
+                    }
+                    PttKind::Tci | PttKind::TciAudio => {
+                        // host:port[/receiver], e.g. localhost:40001/1.
+                        let (endpoint, receiver) = trimmed.rsplit_once('/').unwrap_or((trimmed, "0"));
+                        if let Some((host, port)) = endpoint.rsplit_once(':') {
+                            match (port.parse::<u16>(), receiver.parse::<u8>()) {
+                                (Ok(port), Ok(rx)) if port > 0 && rx <= 1 && !host.is_empty() => {
+                                    st.config.tci_host = host.to_owned();
+                                    st.config.tci_port = port;
+                                    st.config.tci_receiver = rx;
+                                }
+                                _ => err = Some("Expected TCI host:port/receiver (receiver 0 or 1)".into()),
+                            }
+                        } else {
+                            err = Some("Expected TCI host:port/receiver (receiver 0 or 1)".into());
                         }
                     }
                     PttKind::Flrig => {
@@ -2160,6 +2186,22 @@ mod tests {
             log.lock().unwrap().iter().any(|v| v["auto_bands"] == serde_json::json!(["15m"])),
             "auto_bands edit must push SET_QSY_CONFIG"
         );
+    }
+
+    #[test]
+    fn tci_audio_setup_keeps_soundcard_names_unused() {
+        let cfg = ClientConfig { ptt_kind: PttKind::TciAudio,
+            audio_in: "saved RX".into(), audio_out: "saved TX".into(), ..Default::default() };
+        assert!(SetupField::AudioIn.value_from(&cfg).contains("TCI RX"));
+        assert!(SetupField::AudioOut.value_from(&cfg).contains("TCI TX"));
+        assert!(ALL_PTT_KINDS.contains(&PttKind::TciAudio));
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        let mut app = TuiApp::new(ctrl.clone(), false);
+        app.activate_setup_field(SetupField::AudioIn);
+        app.activate_setup_field(SetupField::AudioOut);
+        let state = ctrl.state.lock().unwrap();
+        assert_eq!(state.config.audio_in, "saved RX");
+        assert_eq!(state.config.audio_out, "saved TX");
     }
 
     #[test]

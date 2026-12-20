@@ -80,7 +80,8 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
         is_out: bool,
         default_in: bool,
         default_out: bool,
-        default_sr: u32,
+        input_sr: u32,
+        output_sr: u32,
     }
 
     let mut raw: Vec<RawDev> = Vec::new();
@@ -89,18 +90,15 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
         .map_err(|e| AudioError::Host(e.to_string()))?;
     for (idx, dev) in devices.enumerate() {
         let name = dev.name().unwrap_or_else(|_| format!("dev-{idx}"));
-        let in_cfg = dev.default_input_config().ok();
-        let out_cfg = dev.default_output_config().ok();
+        let in_cfg = pick_stream_config(&dev, true).ok();
+        let out_cfg = pick_stream_config(&dev, false).ok();
         let is_in = in_cfg.is_some();
         let is_out = out_cfg.is_some();
         if !is_in && !is_out {
             continue;
         }
-        let default_sr = in_cfg
-            .as_ref()
-            .map(|c| c.sample_rate().0)
-            .or_else(|| out_cfg.as_ref().map(|c| c.sample_rate().0))
-            .unwrap_or(AUDIO_FS_HZ);
+        let input_sr = in_cfg.as_ref().map(|(c, _)| c.sample_rate.0).unwrap_or(AUDIO_FS_HZ);
+        let output_sr = out_cfg.as_ref().map(|(c, _)| c.sample_rate.0).unwrap_or(AUDIO_FS_HZ);
         let default_in = is_in && default_in_name.as_deref() == Some(name.as_str());
         let default_out = is_out && default_out_name.as_deref() == Some(name.as_str());
         raw.push(RawDev {
@@ -111,7 +109,8 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
             is_out,
             default_in,
             default_out,
-            default_sr,
+            input_sr,
+            output_sr,
         });
     }
 
@@ -153,7 +152,7 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
                 id: id.clone(),
                 name: d.name.clone(),
                 is_default: d.default_in,
-                sample_rates: vec![d.default_sr],
+                sample_rates: vec![d.input_sr],
                 hostapi: (!d.hostapi.is_empty()).then(|| d.hostapi.clone()),
                 index: Some(d.index),
             });
@@ -163,7 +162,7 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
                 id: id.clone(),
                 name: d.name.clone(),
                 is_default: d.default_out,
-                sample_rates: vec![d.default_sr],
+                sample_rates: vec![d.output_sr],
                 hostapi: (!d.hostapi.is_empty()).then(|| d.hostapi.clone()),
                 index: Some(d.index),
             });
@@ -190,6 +189,7 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
 }
 
 enum AudioTarget {
+    Tci(Arc<crate::tci_audio::TciAudioSession>),
     Cpal(Device),
     #[cfg(target_os = "linux")]
     AlsaPipeWire {
@@ -254,11 +254,7 @@ fn resolve_device(host: &Host, selector: Option<&str>, is_input: bool) -> Result
         .map_err(|e| AudioError::Host(e.to_string()))?
         .enumerate()
         .filter_map(|(idx, d)| {
-            let ok = if is_input {
-                d.default_input_config().is_ok()
-            } else {
-                d.default_output_config().is_ok()
-            };
+            let ok = pick_stream_config(&d, is_input).is_ok();
             if !ok {
                 return None;
             }
@@ -316,11 +312,21 @@ fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, 
         device.default_input_config()
     } else {
         device.default_output_config()
-    }
-    .map_err(|e| AudioError::Config(e.to_string()))?;
+    };
+    let ranges = if is_input {
+        device.supported_input_configs().map(|r| r.collect())
+    } else {
+        device.supported_output_configs().map(|r| r.collect())
+    };
+    select_stream_config(default_cfg, ranges)
+}
 
+/// A failed default query does not rule out usable advertised stream configurations.
+fn select_stream_config(
+    default_cfg: Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError>,
+    ranges: Result<Vec<cpal::SupportedStreamConfigRange>, cpal::SupportedStreamConfigsError>,
+) -> Result<(StreamConfig, SampleFormat), AudioError> {
     let target_sr = SampleRate(AUDIO_FS_HZ);
-    let mut best: Option<(StreamConfig, SampleFormat, i32)> = None;
 
     let try_ranges = |ranges: Vec<cpal::SupportedStreamConfigRange>| {
         let mut chosen: Option<(StreamConfig, SampleFormat, i32)> = None;
@@ -357,17 +363,16 @@ fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, 
         chosen
     };
 
-    if is_input {
-        if let Ok(ranges) = device.supported_input_configs() {
-            best = try_ranges(ranges.collect());
+    let ranges_error = ranges.as_ref().err().map(ToString::to_string);
+    if let Ok(ranges) = ranges {
+        if let Some((cfg, fmt, _)) = try_ranges(ranges) {
+            return Ok((cfg, fmt));
         }
-    } else if let Ok(ranges) = device.supported_output_configs() {
-        best = try_ranges(ranges.collect());
     }
-
-    if let Some((cfg, fmt, _)) = best {
-        return Ok((cfg, fmt));
-    }
+    let default_cfg = default_cfg.map_err(|e| AudioError::Config(format!(
+        "default configuration: {e}; supported configurations: {}",
+        ranges_error.as_deref().unwrap_or("no usable F32/I16/U16 configuration")
+    )))?;
     let fmt = default_cfg.sample_format();
     Ok((default_cfg.config(), fmt))
 }
@@ -537,6 +542,7 @@ impl SincResampler {
 
 /// Configuration for [`SoundcardRigBackend`].
 pub struct SoundcardConfig {
+    pub tci_audio: Option<Arc<crate::tci_audio::TciAudioSession>>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub ptt: Option<Arc<dyn PttDriver>>,
@@ -552,6 +558,7 @@ pub struct SoundcardConfig {
 impl Default for SoundcardConfig {
     fn default() -> Self {
         Self {
+            tci_audio: None,
             input_device: None,
             output_device: None,
             ptt: None,
@@ -1413,9 +1420,13 @@ pub struct SoundcardRigBackend {
 
 impl SoundcardRigBackend {
     pub fn open(cfg: SoundcardConfig) -> Result<Self, AudioError> {
-        let host = cpal::default_host();
-        let in_target = resolve_audio_target(&host, cfg.input_device.as_deref(), true)?;
-        let out_target = resolve_audio_target(&host, cfg.output_device.as_deref(), false)?;
+        let (in_target, out_target) = if let Some(session) = &cfg.tci_audio {
+            (AudioTarget::Tci(session.clone()), AudioTarget::Tci(session.clone()))
+        } else {
+            let host = cpal::default_host();
+            (resolve_audio_target(&host, cfg.input_device.as_deref(), true)?,
+             resolve_audio_target(&host, cfg.output_device.as_deref(), false)?)
+        };
 
         let closed = Arc::new(AtomicBool::new(false));
         let tx_active = Arc::new(AtomicBool::new(false));
@@ -1424,7 +1435,13 @@ impl SoundcardRigBackend {
 
         let abort_wd = Arc::clone(&tx_abort);
         let cv_wd = Arc::clone(&tx_abort_cv);
-        let raw_ptt = cfg.ptt.unwrap_or_else(|| Arc::new(VoxPtt));
+        // Streaming and PTT must share one TCI client; AetherSDR only accepts
+        // TX audio from the connection that owns the TX_CHRONO session.
+        let raw_ptt: Arc<dyn PttDriver> = if let Some(session) = cfg.tci_audio {
+            session
+        } else {
+            cfg.ptt.unwrap_or_else(|| Arc::new(VoxPtt))
+        };
         let ptt = Arc::new(
             PttWatchdog::new(
                 raw_ptt,
@@ -1575,6 +1592,15 @@ impl SoundcardRigBackend {
             .spawn(move || {
                 let make_handler = make_callback_handler;
                 match in_target {
+                    AudioTarget::Tci(session) => {
+                        session.set_rx(Some(make_handler(AUDIO_FS_HZ)));
+                        let _ = in_init_tx.send(Ok(()));
+                        while !closed_in.load(Ordering::Acquire) && session.is_live() {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        session.set_rx(None);
+                    }
+
                     AudioTarget::Cpal(in_dev) => {
                         let (in_cfg, in_fmt) = match pick_stream_config(&in_dev, true) {
                             Ok(v) => v,
@@ -1725,6 +1751,27 @@ impl SoundcardRigBackend {
         let out_stream_thread = thread::Builder::new()
             .name("ohf-rig-out".into())
             .spawn(move || match out_target {
+                AudioTarget::Tci(session) => {
+                    let tx = tx_out_thread.clone();
+                    let mut mono = Vec::new();
+                    let mut tap = Vec::new();
+                    session.set_tx(Some(Box::new(move |samples, channels| {
+                        tx.fill_f32(samples, channels, &mut mono, &mut tap);
+                    })));
+                    let _ = out_init_tx.send(Ok(()));
+                    while !closed_out.load(Ordering::Acquire) && session.is_live() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    session.set_tx(None);
+                    if !closed_out.load(Ordering::Acquire) {
+                        eprintln!("[ohf-tci] {}", session.error());
+                        tx_out_thread.stream_error.store(true, Ordering::SeqCst);
+                        tx_out_thread.tx_abort.store(true, Ordering::SeqCst);
+                        tx_out_thread.clear_job();
+                        tx_out_thread.notify_waiters();
+                    }
+                }
+
                 AudioTarget::Cpal(out_dev) => {
                     let mut stream_opt = match build_cpal_output_stream(&out_dev, &tx_out_thread) {
                         Ok((s, _)) => Some(s),
@@ -2067,7 +2114,7 @@ impl SoundcardRigBackend {
                 // counting a frame that never went out (another burst owns the shared flags).
                 return BurstOutcome { started: false, keyed: false, aborted: true };
             }
-            aborted = self.tx_stopped.load(Ordering::SeqCst);
+            aborted = self.tx_stopped.load(Ordering::SeqCst) || self.tx_out.stream_error.load(Ordering::SeqCst);
             self.tx_abort.store(aborted, Ordering::SeqCst);
             if let Some(req) = beacon_abort {
                 // Publish ownership, then re-check the beacon's own abort request (both SeqCst).
@@ -2119,12 +2166,15 @@ impl SoundcardRigBackend {
                 false
             } else {
                 ptt_attempted = true;
-                keyed = true;
+                keyed = self.ptt.set_ptt(true).unwrap_or(false);
                 if publish {
-                    self.last_tx_keyed.store(true, Ordering::SeqCst);
+                    self.last_tx_keyed.store(keyed, Ordering::SeqCst);
                 }
-                let _ = self.ptt.set_ptt(true);
-                true
+                if !keyed {
+                    aborted = true;
+                    self.tx_abort.store(true, Ordering::SeqCst);
+                }
+                keyed
             }
         };
 
@@ -2247,9 +2297,13 @@ impl L2RigBackend for SoundcardRigBackend {
                 self.last_tx_aborted.store(true, Ordering::SeqCst);
                 false
             } else {
-                self.last_tx_keyed.store(true, Ordering::SeqCst);
-                let _ = self.ptt.set_ptt(true);
-                true
+                let keyed = self.ptt.set_ptt(true).unwrap_or(false);
+                self.last_tx_keyed.store(keyed, Ordering::SeqCst);
+                if !keyed {
+                    self.tx_abort.store(true, Ordering::SeqCst);
+                    self.last_tx_aborted.store(true, Ordering::SeqCst);
+                }
+                keyed
             }
         };
 
@@ -2617,6 +2671,39 @@ fn apply_narrow_slots(
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn supported_output_survives_failed_default_query() {
+        let range = cpal::SupportedStreamConfigRange::new(
+            2, SampleRate(44100), SampleRate(48000),
+            cpal::SupportedBufferSize::Unknown, SampleFormat::F32,
+        );
+        let (cfg, fmt) = select_stream_config(
+            Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported), Ok(vec![range]),
+        ).unwrap();
+        assert_eq!(cfg.sample_rate.0, 48000);
+        assert_eq!(cfg.channels, 2);
+        assert_eq!(fmt, SampleFormat::F32);
+    }
+
+    #[test]
+    fn absent_direction_is_not_invented() {
+        assert!(select_stream_config(
+            Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported), Ok(vec![]),
+        ).is_err());
+    }
+
+    #[test]
+    fn default_configuration_is_fallback_when_ranges_fail() {
+        let default = cpal::SupportedStreamConfig::new(
+            1, SampleRate(44100), cpal::SupportedBufferSize::Unknown, SampleFormat::I16,
+        );
+        let (cfg, fmt) = select_stream_config(
+            Ok(default), Err(cpal::SupportedStreamConfigsError::InvalidArgument),
+        ).unwrap();
+        assert_eq!(cfg.sample_rate.0, 44100);
+        assert_eq!(fmt, SampleFormat::I16);
+    }
 
     /// Opens a backend on ALSA's `null` PCM (real-time sink, no hardware); `None` when unavailable.
     fn open_null_backend() -> Option<SoundcardRigBackend> {

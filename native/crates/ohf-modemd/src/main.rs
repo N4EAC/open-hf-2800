@@ -120,6 +120,13 @@ struct Cli {
     rigctld_serial_speed: u32,
     #[arg(long, default_value = "127.0.0.1")]
     flrig_host: String,
+    /// TCI WebSocket control endpoint (audio still uses the selected soundcard).
+    #[arg(long, default_value = "127.0.0.1")]
+    tci_host: String,
+    #[arg(long, default_value_t = 40001)]
+    tci_port: u16,
+    #[arg(long, default_value_t = 0)]
+    tci_receiver: u8,
     #[arg(long, default_value_t = 12345)]
     flrig_port: u16,
     #[arg(long, default_value = "/dev/ttyUSB0")]
@@ -402,6 +409,9 @@ fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String
             cli.rigctld_port,
             1.5,
         ))),
+        "tci" => ohf_rig::TciPtt::connect(&cli.tci_host, cli.tci_port, cli.tci_receiver)
+            .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
+            .map_err(|e| format!("TCI connection failed: {e}")),
         "flrig" => Ok(Arc::new(FlrigPtt::new(&cli.flrig_host, cli.flrig_port))),
         "rts" => SerialPtt::open(&cli.serial_port, SerialPin::Rts)
             .map(|p| Arc::new(p) as Arc<dyn PttDriver>)
@@ -726,7 +736,16 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        let ptt = match build_ptt(&cli, &rigctld_host) {
+        let tci_audio = if cli.backend.eq_ignore_ascii_case("tci") || cli.ptt.eq_ignore_ascii_case("tci-audio") {
+            match ohf_rig::tci_audio::TciAudioSession::connect(&cli.tci_host, cli.tci_port, cli.tci_receiver) {
+                Ok(session) => Some(session),
+                Err(error) => { eprintln!("[ohf-modemd] TCI audio init failed: {error}"); return ExitCode::FAILURE; }
+            }
+        } else { None };
+        let ptt_result = if let Some(session) = &tci_audio {
+            Ok(session.clone() as Arc<dyn PttDriver>)
+        } else { build_ptt(&cli, &rigctld_host) };
+        let ptt = match ptt_result {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[ohf-modemd] {e}");
@@ -751,6 +770,7 @@ fn main() -> ExitCode {
             None
         };
         let scfg = SoundcardConfig {
+            tci_audio,
             input_device: in_dev,
             output_device: out_dev,
             ptt: Some(ptt),
